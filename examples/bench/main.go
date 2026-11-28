@@ -1,0 +1,184 @@
+// Bench times fixed workloads in the base initramfs: user code, the kernel's
+// memory paths and the block device. Each line of the result is one workload,
+// timed on the host between two markers that the guest prints.
+//
+//	go run ./examples/bench
+//	go run ./examples/bench cpu                  # only the workloads of one group
+//	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
+//
+// The disk workloads use two temporary files below os.TempDir.
+package main
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/adrianliechti/go-unkernel"
+)
+
+// A workload is a shell command run by busybox ash. MiB is the amount of
+// data it moves, if a rate makes sense for it.
+type workload struct {
+	group, name string
+	mib         int
+	command     string
+}
+
+var workloads = []workload{
+	// User code: these run almost entirely on kwemu.
+	{"cpu", "loop", 0, `i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done`},
+	{"cpu", "sort", 0, `$B seq 100000 | $B sort -r > /dev/null`},
+	{"cpu", "gzip", 0, `$B seq 250000 | $B gzip | $B gunzip > /dev/null`},
+	{"cpu", "sha256", 20, `$B head -c 20971520 /dev/zero | $B sha256sum > /dev/null`},
+	{"cpu", "spawn x300", 0, `i=0; while [ $i -lt 300 ]; do $B true; i=$((i+1)); done`},
+
+	// Memory: the kernel clears, copies and maps pages.
+	{"mem", "syscall x600k", 0, `$B dd if=/dev/zero of=/dev/null bs=1 count=300000 status=none`},
+	{"mem", "zero", 4096, `$B dd if=/dev/zero of=/dev/null bs=1M count=4096 status=none`},
+	{"mem", "fault x131k", 512, `$B dd if=/dev/zero of=/dev/null bs=512M count=1 status=none`},
+	{"mem", "pipe", 1024, `$B dd if=/dev/zero bs=64k count=16384 status=none | $B cat > /dev/null`},
+	{"mem", "tmpfs write", 512, `$B dd if=/dev/zero of=/tmp/f bs=1M count=512 status=none`},
+	{"mem", "tmpfs read", 512, `$B dd if=/tmp/f of=/dev/null bs=1M status=none`},
+	{"mem", "tmpfs copy", 512, `$B cp /tmp/f /tmp/g; $B rm /tmp/f /tmp/g`},
+
+	// Disk: /dev/wda is a raw file, /dev/wdb the kernel's ext4 data disk.
+	{"disk", "raw write", 512, `$B dd if=/dev/zero of=/dev/wda bs=1M count=512 conv=fsync status=none`},
+	{"disk", "raw read", 512, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/dev/wda of=/dev/null bs=1M count=512 status=none`},
+	{"disk", "direct 4k read x20k", 78, `$B dd if=/dev/wda of=/dev/null bs=4k count=20000 iflag=direct status=none`},
+	{"disk", "direct 4k write x20k", 78, `$B dd if=/dev/zero of=/dev/wda bs=4k count=20000 oflag=direct status=none`},
+	{"disk", "fsync x200", 0, `i=0; while [ $i -lt 200 ]; do $B dd if=/dev/zero of=/dev/wda bs=4k count=1 seek=$i conv=fsync status=none; i=$((i+1)); done`},
+	{"disk", "ext4 write", 256, `$B dd if=/dev/zero of=/mnt/big bs=1M count=256 conv=fsync status=none`},
+	{"disk", "ext4 read", 256, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/mnt/big of=/dev/null bs=1M status=none`},
+	{"disk", "ext4 fsync x200", 0, `i=0; while [ $i -lt 200 ]; do echo data > /mnt/s$i; $B fsync /mnt/s$i; i=$((i+1)); done; $B rm /mnt/s*`},
+	{"disk", "ext4 create x3000", 0, `$B mkdir /mnt/d; i=0; while [ $i -lt 3000 ]; do echo data > /mnt/d/f$i; i=$((i+1)); done; $B sync`},
+	{"disk", "ext4 remove", 0, `$B rm -rf /mnt/d /mnt/big; $B sync`},
+}
+
+const prelude = `#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t devtmpfs dev /dev
+$B mount -t proc proc /proc
+$B mount -t tmpfs tmp /tmp
+$B mount -t ext4 /dev/wdb /mnt || echo "no data disk"
+echo "@@ boot"
+`
+
+func main() {
+	modes := map[string]unkernel.SyncMode{"full": unkernel.SyncFull, "ordered": unkernel.SyncOrdered, "none": unkernel.SyncNone}
+	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
+	flag.Parse()
+	mode, ok := modes[*name]
+	if !ok {
+		log.Fatalf("unknown sync mode %q", *name)
+	}
+	if err := run(flag.Args(), mode); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(groups []string, mode unkernel.SyncMode) error {
+	var script strings.Builder
+	script.WriteString(prelude)
+	for i, w := range workloads {
+		if len(groups) == 0 || slices.Contains(groups, w.group) {
+			fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, w.command, i)
+		}
+	}
+	script.WriteString("exec $B poweroff -f\n")
+
+	dir, err := os.MkdirTemp("", "unkernel-bench-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	raw, err := disk(filepath.Join(dir, "raw"), 1<<30, nil)
+	if err != nil {
+		return err
+	}
+	defer raw.File.Close()
+	raw.Sync = mode
+	template, err := unkernel.Section(unkernel.Bundle, "unkernel.datadisk")
+	if err != nil {
+		return err
+	}
+	data, err := disk(filepath.Join(dir, "data.ext4"), 4<<30, template)
+	if err != nil {
+		return err
+	}
+	defer data.File.Close()
+	data.Sync = mode
+
+	t := &timer{start: time.Now()}
+	err = unkernel.Run(context.Background(), unkernel.Config{
+		Kernel:    unkernel.Bundle,
+		Console:   t,
+		Disks:     []unkernel.Disk{raw, data},
+		InitFiles: map[string][]byte{"init": []byte(script.String())},
+	})
+	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
+	return err
+}
+
+func disk(path string, size int64, template []byte) (unkernel.Disk, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return unkernel.Disk{}, err
+	}
+	if err = f.Truncate(size); err == nil && template != nil {
+		err = unkernel.Seed(f, template)
+	}
+	if err != nil {
+		f.Close()
+		return unkernel.Disk{}, err
+	}
+	return unkernel.Disk{File: f, Size: size}, nil
+}
+
+// timer reads the guest console and prints the time between markers.
+type timer struct {
+	start, began time.Time
+	line         []byte
+}
+
+func (t *timer) Write(p []byte) (int, error) {
+	now := time.Now()
+	t.line = append(t.line, p...)
+	for {
+		i := bytes.IndexByte(t.line, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		line := strings.TrimSpace(string(t.line[:i]))
+		t.line = t.line[i+1:]
+		var n int
+		switch {
+		case line == "@@ boot":
+			fmt.Printf("%-22s %8.3f s\n", "boot", now.Sub(t.start).Seconds())
+		case scan(line, "@@ start %d", &n):
+			t.began = now
+		case scan(line, "@@ end %d", &n):
+			w, d := workloads[n], now.Sub(t.began).Seconds()
+			if w.mib > 0 {
+				fmt.Printf("%-22s %8.3f s %8.0f MiB/s\n", w.name, d, float64(w.mib)/d)
+			} else {
+				fmt.Printf("%-22s %8.3f s\n", w.name, d)
+			}
+		case line != "":
+			// Anything else is an error message from the guest.
+			fmt.Println("guest:", line)
+		}
+	}
+}
+
+func scan(line, format string, n *int) bool {
+	_, err := fmt.Sscanf(line, format, n)
+	return err == nil
+}

@@ -1,0 +1,71 @@
+// Network connects a guest and the host in both directions: the guest calls
+// an HTTP server that only exists on its private network, and the host
+// reaches a guest port through a published address.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+
+	"github.com/adrianliechti/go-unkernel"
+)
+
+const (
+	hostService = 8000             // on the gateway, visible to the guest only
+	published   = "127.0.0.1:8080" // on the host, forwarded to guestPort
+	guestPort   = 80
+)
+
+// With no distro disk attached, the kernel's own /init sets up /dev, /proc
+// and /sys and then starts busybox init. Replacing the inittab runs this
+// script at that point, where /usr/lib/kw/net can configure eth0 over DHCP.
+var script = fmt.Sprintf(`/usr/lib/kw/net
+echo "guest received: $(wget -qO- http://%s:%d/)"
+echo "guest is serving on port %d"
+while true; do
+	printf 'HTTP/1.0 200 OK\r\n\r\nhello from the guest\n' | nc -l -p %d >/dev/null
+done
+`, unkernel.GatewayIP, hostService, guestPort, guestPort)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	network, err := unkernel.NewNetwork(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer network.Close()
+
+	// Guest to host: a listener on the virtual gateway.
+	ln, err := network.Listen(hostService)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "hello from the host")
+	}))
+
+	// Host to guest: forward a host address to a port inside the guest.
+	if err := network.Publish("tcp", published, guestPort); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Try: curl http://%s (Ctrl-C to stop)\n", published)
+
+	err = unkernel.Run(ctx, unkernel.Config{
+		Kernel:  unkernel.Bundle,
+		Console: os.Stdout,
+		Network: network,
+		InitFiles: map[string][]byte{
+			"etc/inittab": []byte("::sysinit:/bin/sh /serve\n"),
+			"serve":       []byte(script),
+		},
+	})
+	if err != nil && ctx.Err() == nil {
+		log.Fatal(err)
+	}
+}

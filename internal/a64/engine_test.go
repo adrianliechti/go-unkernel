@@ -1,0 +1,502 @@
+//go:build arm64 || amd64
+
+package a64
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+// A machine is a guest without a kernel: memory, page tables, one struct
+// kw_cpu and one struct kw_regs.
+type machine struct {
+	t    *testing.T
+	ram  []byte
+	e    *Engine
+	next uint64 // next free physical page
+}
+
+const (
+	testCPU  = 0x1000
+	testRegs = 0x2000
+	testPGD  = 0x10000
+	codeVA   = 0x400000
+	dataVA   = 0x800000
+	stackVA  = 0x7ff000
+)
+
+func newMachine(t *testing.T) *machine {
+	m := &machine{t: t, ram: make([]byte, 16<<20), next: testPGD + 0x1000}
+	e, err := New(m.ram, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	m.e = e
+	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuPGD:], testPGD)
+	m.mapPage(codeVA, pteR|pteX)
+	m.mapPage(dataVA, pteR|pteW|pteD)
+	m.mapPage(stackVA, pteR|pteW|pteD)
+	m.setReg(31, stackVA+0x800)
+	return m
+}
+
+// mapPage maps a fresh page at va and returns its physical address.
+func (m *machine) mapPage(va uint64, flags uint64) uint64 {
+	table := uint64(testPGD)
+	for level := 3; level > 0; level-- {
+		at := table + (va>>(12+9*uint(level))&511)*8
+		pte := binary.LittleEndian.Uint64(m.ram[at:])
+		if pte == 0 {
+			pte = m.next>>12<<10 | pteV
+			m.next += 0x1000
+			binary.LittleEndian.PutUint64(m.ram[at:], pte)
+		}
+		table = pte >> 10 << 12
+	}
+	phys := m.next
+	m.next += 0x1000
+	binary.LittleEndian.PutUint64(m.ram[table+(va>>12&511)*8:], phys>>12<<10|flags|pteV|pteU|pteA)
+	return phys
+}
+
+func (m *machine) phys(va uint64) uint64 {
+	ppn, ok := m.e.walk(va, pteV)
+	if !ok {
+		m.t.Fatalf("%#x is not mapped", va)
+	}
+	return ppn<<12 | va&0xfff
+}
+
+func (m *machine) setReg(g int, v uint64) {
+	off := 8 * g
+	if g == 31 {
+		off = regSP
+	}
+	binary.LittleEndian.PutUint64(m.ram[testRegs+off:], v)
+}
+
+func (m *machine) reg(g int) uint64 {
+	off := 8 * g
+	if g == 31 {
+		off = regSP
+	}
+	return binary.LittleEndian.Uint64(m.ram[testRegs+off:])
+}
+
+func (m *machine) pc() uint64 { return binary.LittleEndian.Uint64(m.ram[testRegs+regPC:]) }
+
+// run executes the program until its system call and returns the
+// instructions it retired before that.
+func (m *machine) run(code ...uint32) uint64 {
+	m.e.pgd = testPGD
+	at := m.phys(codeVA)
+	for i, w := range code {
+		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+	}
+	const budget = 1 << 20
+	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+	if _, event := m.e.Run(testCPU, testRegs, true); event != evSyscall {
+		m.t.Fatalf("event %d at %#x", event, m.pc())
+	}
+	return budget - binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:]) - 1
+}
+
+func (m *machine) want(what string, got, want uint64) {
+	m.t.Helper()
+	if got != want {
+		m.t.Errorf("%s = %#x, want %#x", what, got, want)
+	}
+}
+
+const svc = 0xd4000001
+
+func TestLoop(t *testing.T) {
+	m := newMachine(t)
+	n := m.run(
+		0xd2800000, // mov x0, #0
+		0xd2800c81, // mov x1, #100
+		0x90002002, // adrp x2, dataVA
+		0x8b010000, // loop: add x0, x0, x1
+		0xf9000440, // str x0, [x2, #8]
+		0xf9400443, // ldr x3, [x2, #8]
+		0xf1000421, // subs x1, x1, #1
+		0x54ffff81, // b.ne loop
+		svc)
+	m.want("pc", m.pc(), codeVA+0x24)
+	m.want("x0", m.reg(0), 5050)
+	m.want("x1", m.reg(1), 0)
+	m.want("x2", m.reg(2), dataVA)
+	m.want("x3", m.reg(3), 5050)
+	m.want("data", binary.LittleEndian.Uint64(m.ram[m.phys(dataVA+8):]), 5050)
+	m.want("instructions", n, 3+5*100)
+}
+
+func TestMemoryRegisters(t *testing.T) {
+	m := newMachine(t)
+	n := m.run(
+		0xd28000f0, // mov x16, #7
+		0xd28000b9, // mov x25, #5
+		0x8b19021a, // add x26, x16, x25
+		0xa9bf6bf9, // stp x25, x26, [sp, #-16]!
+		0xa8c173fb, // ldp x27, x28, [sp], #16
+		0x94000002, // bl f
+		svc,
+		0x8b1c0360, // f: add x0, x27, x28
+		0xd65f03c0) // ret
+	m.want("pc", m.pc(), codeVA+0x1c)
+	m.want("x16", m.reg(16), 7)
+	m.want("x26", m.reg(26), 12)
+	m.want("x27", m.reg(27), 5)
+	m.want("x28", m.reg(28), 12)
+	m.want("x0", m.reg(0), 17)
+	m.want("x30", m.reg(30), codeVA+0x18)
+	m.want("sp", m.reg(31), stackVA+0x800)
+	m.want("instructions", n, 8)
+}
+
+// The frame pointer is a register like the others to the guest, wherever
+// the host keeps it.
+func TestFramePointer(t *testing.T) {
+	m := newMachine(t)
+	n := m.run(
+		0xd28000bd, // mov x29, #5
+		0xa9bf7bfd, // stp x29, x30, [sp, #-16]!
+		0x910003fd, // mov x29, sp
+		0xf90007bd, // str x29, [x29, #8]
+		0xf94007a1, // ldr x1, [x29, #8]
+		0xa8c17bfd, // ldp x29, x30, [sp], #16
+		svc)
+	m.want("x29", m.reg(29), 5)
+	m.want("x1", m.reg(1), stackVA+0x800-16)
+	m.want("x30", m.reg(30), stackVA+0x800-16)
+	m.want("sp", m.reg(31), stackVA+0x800)
+	m.want("instructions", n, 6)
+}
+
+// A call and return that repeat must stay in translated code: the jump
+// cache that the code looks at is the one that Run fills.
+func TestJumpCache(t *testing.T) {
+	m := newMachine(t)
+	m.run(
+		0xd2807d01, // mov x1, #1000
+		0x94000004, // loop: bl f
+		0xf1000421, // subs x1, x1, #1
+		0x54ffffc1, // b.ne loop
+		svc,
+		0x91000400, // f: add x0, x0, #1
+		0xd65f03c0) // ret
+	m.want("x0", m.reg(0), 1000)
+	if n := m.e.Stats.Enters; n > 20 {
+		t.Errorf("%d entries into translated code", n)
+	}
+}
+
+// Page 0 is not mapped, and an engine whose tables nothing was put in yet
+// must not take it for a page it knows: a load from it, a store to it and a
+// jump to it are the reference's to fault on.
+func TestNullPage(t *testing.T) {
+	for name, c := range map[string]struct {
+		inst uint32
+		pc   uint64
+	}{
+		"load":  {0xf9400020, codeVA + 4}, // ldr x0, [x1]
+		"store": {0xf9000020, codeVA + 4}, // str x0, [x1]
+		"jump":  {0xd61f0020, 0},          // br x1
+	} {
+		m := newMachine(t)
+		m.e.pgd = testPGD
+		at := m.phys(codeVA)
+		for i, w := range []uint32{0xd2800001, c.inst, svc} { // mov x1, #0
+			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+		}
+		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		if _, event := m.e.Run(testCPU, testRegs, true); event >= 0 || m.pc() != c.pc {
+			t.Errorf("%s: event %d at %#x, want the reference's turn at %#x", name, event, m.pc(), c.pc)
+		}
+	}
+}
+
+// A flush of a page drops what is known of that page and of no other: code
+// goes on running after a flush of data, and is read again after a flush of
+// its own page, which is how the kernel says that it changed.
+func TestFlush(t *testing.T) {
+	m := newMachine(t)
+	program := func(v uint32) []uint32 {
+		return []uint32{
+			0xd2800000 | v<<5, // mov x0, #v
+			0x90002002,        // adrp x2, dataVA
+			0xf9000440,        // str x0, [x2, #8]
+			0xf9400443,        // ldr x3, [x2, #8]
+			svc}
+	}
+	m.run(program(1)...)
+	m.want("x3", m.reg(3), 1)
+	finds := m.e.Stats.Finds
+
+	m.e.Flush(dataVA, dataVA+0x1000)
+	m.run(program(1)...)
+	m.want("x3 after a flush of data", m.reg(3), 1)
+	if m.e.Stats.Finds != finds || m.e.Stats.CodeFlushes != 0 {
+		t.Errorf("a flush of data made the engine look for code again: %d finds, %d flushes of code", m.e.Stats.Finds-finds, m.e.Stats.CodeFlushes)
+	}
+	// The data page moves: the flush is what makes the engine see it.
+	moved := m.mapPage(dataVA, pteR|pteW|pteD)
+	m.e.Flush(dataVA, dataVA+0x1000)
+	m.run(program(1)...)
+	m.want("x3 from the new page", m.reg(3), 1)
+	m.want("the new page", binary.LittleEndian.Uint64(m.ram[moved+8:]), 1)
+
+	// Other code in the same place, and the flush that announces it.
+	at := m.phys(codeVA)
+	for i, w := range program(2) {
+		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+	}
+	m.e.Flush(codeVA, codeVA+0x1000)
+	m.run(program(2)...)
+	m.want("x3 from the new code", m.reg(3), 2)
+	if m.e.Stats.CodeFlushes != 1 || m.e.Stats.Drops != 1 {
+		t.Errorf("%d flushes of code and %d pages dropped, want 1 and 1", m.e.Stats.CodeFlushes, m.e.Stats.Drops)
+	}
+	// A long range, and everything.
+	m.e.Flush(codeVA, codeVA+64<<12)
+	m.run(program(2)...)
+	m.want("x3 after a flush of a range", m.reg(3), 2)
+	m.e.Flush(0, 0)
+	m.run(program(3)...)
+	m.want("x3 after a flush of everything", m.reg(3), 3)
+}
+
+// Code that the guest writes while it runs: a page that it may both store
+// to and run from, as a compiler in the guest has.
+const jitVA = 0x600000
+
+// Instructions of the tests below.
+const (
+	movX9Jit = 0xd2a00c09 // mov x9, #jitVA
+	ret      = 0xd65f03c0
+	icIvauX9 = 0xd50b7529
+	dcCvauX9 = 0xd50b7b29
+)
+
+// movW11 loads an instruction word into w11.
+func movW11(inst uint32) []uint32 {
+	return []uint32{0x52800000 | inst&0xffff<<5 | 11, 0x72a00000 | inst>>16<<5 | 11}
+}
+
+// code writes instructions where the guest has va, as the kernel would.
+func (m *machine) code(va uint64, code ...uint32) {
+	m.e.pgd = testPGD
+	at := m.phys(va)
+	for i, w := range code {
+		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+	}
+}
+
+// start runs the guest from pc until its system call. The engine leaves to
+// the reference the first store into a page that it has code from; there is
+// no reference here, so step makes it.
+func (m *machine) start(pc uint64) {
+	m.t.Helper()
+	m.e.pgd = testPGD
+	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], pc)
+	for i := 0; ; i++ {
+		_, event := m.e.Run(testCPU, testRegs, i == 0)
+		if event == evSyscall {
+			return
+		}
+		if i == 100 || !m.step() {
+			m.t.Fatalf("event %d at %#x", event, m.pc())
+		}
+	}
+}
+
+// step runs the instruction at the guest's pc as the reference would, if it
+// is str wt, [xn, #imm].
+func (m *machine) step() bool {
+	pc := m.pc()
+	inst := binary.LittleEndian.Uint32(m.ram[m.phys(pc):])
+	if inst&0xffc00000 != 0xb9000000 {
+		return false
+	}
+	to := m.reg(int(inst>>5&31)) + uint64(inst>>10&0xfff)*4
+	binary.LittleEndian.PutUint32(m.ram[m.phys(to):], uint32(m.reg(int(inst&31))))
+	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], pc+4)
+	return true
+}
+
+func (m *machine) jitPage() *page { return m.e.pages[m.phys(jitVA)>>12] }
+
+// A store into a page with translated code costs the blocks whose code it
+// changed, and no others.
+func TestStoreIntoCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	m.code(jitVA, 0xd2800020, ret)       // f: mov x0, #1
+	m.code(jitVA+0x100, 0xd2800041, ret) // g: mov x1, #2
+	calls := []uint32{
+		movX9Jit,
+		0x9104012a, // add x10, x9, #0x100
+		0xd63f0120, // blr x9
+		0xd63f0140, // blr x10
+		svc}
+	m.code(codeVA, calls...)
+	m.start(codeVA)
+	m.want("x0", m.reg(0), 1)
+	m.want("x1", m.reg(1), 2)
+	f, g := m.jitPage().block(0), m.jitPage().block(0x100)
+	if f == nil || g == nil || f.entry == 0 || g.entry == 0 {
+		t.Fatal("the two functions have no blocks")
+	}
+
+	// The guest gives g other code, and data to a place that is no code.
+	m.code(codeVA, cat32(
+		[]uint32{movX9Jit},
+		movW11(0xd28000e1),   // mov x1, #7
+		[]uint32{0xb901012b}, // str w11, [x9, #0x100]
+		[]uint32{0xb908012b}, // str w11, [x9, #0x800]
+		calls[1:])...)
+	m.e.Flush(codeVA, codeVA+0x1000) // the kernel wrote that
+	m.start(codeVA)
+	m.want("x0 after the store", m.reg(0), 1)
+	m.want("x1 after the store", m.reg(1), 7)
+	pg := m.jitPage()
+	if pg.block(0) != f {
+		t.Error("the block that the store did not touch was made again")
+	}
+	if b := pg.block(0x100); b == nil || b == g || b.entry == 0 {
+		t.Error("the block that the store changed is the old one, or none")
+	}
+	if pg.loose || len(pg.writable) != 0 {
+		t.Error("the page is still loose after code ran from it")
+	}
+	// What ran last is what a store finds next: the engine hears of it.
+	loosened := m.e.Stats.Loosened
+	m.start(codeVA)
+	m.want("x1 after the same store again", m.reg(1), 7)
+	if m.e.Stats.Loosened == loosened {
+		t.Error("a store into a page that code ran from again went unseen")
+	}
+	if pg.block(0) != f {
+		t.Error("a store of what was there already cost a block")
+	}
+}
+
+func cat32(parts ...[]uint32) (all []uint32) {
+	for _, p := range parts {
+		all = append(all, p...)
+	}
+	return
+}
+
+// Code changes a block of its own page that ran before, and runs it.
+func TestStoreIntoOwnPage(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	m.code(jitVA, 0x14000010)           // b target
+	m.code(jitVA+0x40, 0xd28000a0, svc) // target: mov x0, #5
+	m.code(jitVA+0x80, cat32(
+		movW11(0xd2800120), // mov x0, #9
+		[]uint32{
+			0x10fffdcc, // adr x12, target
+			0xb900018b, // str w11, [x12]
+			0x17ffffec, // b target
+		})...)
+	m.start(jitVA)
+	m.want("x0", m.reg(0), 5)
+	m.start(jitVA) // and once more, by the branch that now goes straight there
+	m.want("x0", m.reg(0), 5)
+	m.start(jitVA + 0x80)
+	m.want("x0 from the code it wrote", m.reg(0), 9)
+	// The first entry's branch went straight to the old code.
+	m.start(jitVA)
+	m.want("x0 by the branch to what was replaced", m.reg(0), 9)
+	if m.e.Stats.Unlinks == 0 || m.e.Stats.Drops != 1 {
+		t.Errorf("%d branches unlinked and %d blocks dropped, want some and 1", m.e.Stats.Unlinks, m.e.Stats.Drops)
+	}
+}
+
+// A branch inside a page that goes straight to a block must not go on
+// reaching the block's code once the guest has replaced it: neither a
+// branch made to go there later, nor one that did from the start because
+// the block was there first.
+func TestChainIntoReplaced(t *testing.T) {
+	for _, first := range []uint64{jitVA, jitVA + 0x40} {
+		m := newMachine(t)
+		m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+		m.code(jitVA, 0xd2800020, 0x1400000f) // a: mov x0, #1; b c
+		m.code(jitVA+0x40, 0xd2800041, svc)   // c: mov x1, #2
+		m.start(first)
+		m.start(jitVA)
+		m.start(jitVA)
+		m.want("x1", m.reg(1), 2)
+		a := m.jitPage().block(0)
+		m.code(codeVA, cat32(
+			[]uint32{movX9Jit},
+			movW11(0xd2800121), // mov x1, #9
+			[]uint32{
+				0xb900412b, // str w11, [x9, #0x40]
+				0xd61f0120, // br x9
+			})...)
+		m.start(codeVA)
+		m.want("x0", m.reg(0), 1)
+		m.want("x1 from the code that replaced c", m.reg(1), 9)
+		if m.jitPage().block(0) != a {
+			t.Error("the block that branches was made again")
+		}
+		if m.e.Stats.Unlinks == 0 {
+			t.Error("no branch was unlinked")
+		}
+	}
+}
+
+// IC IVAU makes the engine look at code that got there without a store of
+// the guest's: the kernel's, which counts on the guest to say so. And the
+// instructions that clean the caches are the guest's to run without the
+// reference, as long as the address is one it may read.
+func TestCacheInstructions(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	m.code(jitVA, 0xd2800020, ret) // f: mov x0, #1
+	m.code(codeVA,
+		movX9Jit,
+		dcCvauX9,
+		icIvauX9,
+		0xd63f0120, // blr x9
+		svc)
+	m.start(codeVA)
+	m.want("x0", m.reg(0), 1)
+	f := m.jitPage().block(0)
+	if m.e.Stats.Why != [4]uint64{} {
+		t.Errorf("the reference was asked: %v", m.e.Stats.Why)
+	}
+	if !m.e.KwemuStale {
+		t.Error("IC IVAU left nothing for the reference to hear of")
+	}
+	m.start(codeVA)
+	if m.jitPage().block(0) != f {
+		t.Error("IC IVAU of code that did not change cost its block")
+	}
+	m.code(jitVA, 0xd2800060) // mov x0, #3, as the kernel would write it
+	m.start(codeVA)
+	m.want("x0 after IC IVAU", m.reg(0), 3)
+	if m.jitPage().block(0) == f {
+		t.Error("the block of the code that changed is still there")
+	}
+
+	// An address that is not mapped: the reference's fault to raise.
+	m.code(codeVA, 0xd2a02009, dcCvauX9, svc) // mov x9, #0x1000000: nothing is there
+	m.e.Flush(codeVA, codeVA+0x1000)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+	if _, event := m.e.Run(testCPU, testRegs, true); event >= 0 || m.pc() != codeVA+4 {
+		t.Errorf("dc cvau of an address that is not mapped: event %d at %#x", event, m.pc())
+	}
+	// IC IVAU of one is nothing.
+	m.code(codeVA, 0xd2a02009, icIvauX9, svc)
+	m.e.Flush(codeVA, codeVA+0x1000)
+	m.start(codeVA)
+	m.want("pc", m.pc(), codeVA+12)
+}

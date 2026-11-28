@@ -1,0 +1,29 @@
+version: '3'
+
+tasks:
+  # ../loop-docker includes this file and calls the task by this name.
+  unkernel:download:
+    desc: Update bundle/ to the latest unkernel release
+    silent: true
+    cmds:
+      - |
+        set -eu
+        repo=pithings/unkernel
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+
+        curl -fsSL "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json"
+        tag=$(jq -er .tag_name "$tmp/release.json")
+        sha256() {
+          jq -er --arg name "$1" '.assets[] | select(.name == $name) | .digest | ltrimstr("sha256:")' "$tmp/release.json"
+        }
+        # Resolve both digests before touching bundle/, so a missing one aborts the update.
+        tgz_sha=$(sha256 unkernel.tgz)
+        debian_sha=$(sha256 debian.erofs)
+
+        curl -fsSL "https://github.com/$repo/releases/download/$tag/unkernel.tgz" -o "$tmp/unkernel.tgz"
+        echo "$tgz_sha  $tmp/unkernel.tgz" | shasum -a 256 -c - >/dev/null
+        tar -xzf "$tmp/unkernel.tgz" -C "$tmp"
+        echo "$tag $debian_sha" > "$tmp/package/release.txt"
+        mv "$tmp"/package/{LICENSE,LICENSE-MIT,THIRD-PARTY.md,dist/unkernel.wasm,release.txt} bundle/
+        echo "bundle/ is at $tag"
