@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,7 +13,10 @@ import (
 )
 
 // Use a listener on the virtual gateway, so this exercises DHCP, the
-// Ethernet device and TCP even on hosts with no Internet access.
+// Ethernet device and TCP even on hosts with no Internet access. The guest
+// also reaches a server on the host's loopback, by address and by name, and
+// two services on one port at addresses of their own. The host reaches a
+// port of the guest.
 func TestGuestNetwork(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
@@ -30,6 +35,38 @@ func TestGuestNetwork(t *testing.T) {
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "GUEST-NETWORK-OK") })}
 	defer server.Close()
 	go server.Serve(ln)
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onHost := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "HOST-LOOPBACK-OK") })}
+	defer onHost.Close()
+	go onHost.Serve(local)
+	_, port, _ := net.SplitHostPort(local.Addr().String())
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		at, err := n.ListenAt(ip, 8080)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "SERVICE-AT-"+ip) })}
+		defer service.Close()
+		go service.Serve(at)
+	}
+	fromGuest := make(chan string, 1)
+	go func() {
+		// The guest listens once it has called the services. Until then it
+		// boots while the host is already trying to reach it.
+		for ctx.Err() == nil {
+			if conn, err := n.Dial(ctx, 7000); err == nil {
+				reply, _ := io.ReadAll(conn)
+				conn.Close()
+				fromGuest <- string(reply)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		fromGuest <- ctx.Err().Error()
+	}()
 	var output bytes.Buffer
 	init := `#!/bin/busybox sh
 set -e
@@ -38,6 +75,11 @@ trap '/bin/busybox halt -f' EXIT
 /bin/busybox ip link set eth0 up
 /bin/busybox udhcpc -f -q -n -t 3 -T 1 -i eth0 -s /configure
 /bin/busybox wget -qO- http://192.168.127.1:8080/test
+/bin/busybox wget -qO- http://` + HostIP + ":" + port + `/
+/bin/busybox nslookup host.containers.internal ` + GatewayIP + `
+/bin/busybox wget -qO- http://192.0.2.1:8080/
+/bin/busybox wget -qO- http://192.0.2.2:8080/
+echo GUEST-PORT-OK | /bin/busybox nc -l -p 7000
 exec /bin/busybox poweroff -f
 `
 	configure := `#!/bin/busybox sh
@@ -49,7 +91,12 @@ case "$1" in
 esac
 `
 	err = Run(ctx, Config{Kernel: Bundle, Network: n, Console: &output, InitFiles: map[string][]byte{"init": []byte(init), "configure": []byte(configure)}})
-	if err != nil || !strings.Contains(output.String(), "GUEST-NETWORK-OK") {
-		t.Fatalf("guest network: %v\n%s", err, output.String())
+	for _, want := range []string{"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + HostIP, "SERVICE-AT-192.0.2.1", "SERVICE-AT-192.0.2.2"} {
+		if err != nil || !strings.Contains(output.String(), want) {
+			t.Fatalf("guest network without %s: %v\n%s", want, err, output.String())
+		}
+	}
+	if reply := <-fromGuest; reply != "GUEST-PORT-OK\n" {
+		t.Fatalf("dialing the guest: %q", reply)
 	}
 }

@@ -78,7 +78,10 @@ They also show the three places to hook into the boot:
 `NewNetwork` gives the guest a user-mode network with DHCP, DNS and outbound access through the host. The guest is `192.168.127.2` (`GuestIP`) and the host side is the gateway `192.168.127.1` (`GatewayIP`).
 
 - `Listen(port)` opens a TCP listener on the gateway, which only this guest can reach.
+- `ListenAt("192.0.2.1", 80)` opens one at any address outside the guest's subnet, which the guest reaches through the gateway. Several addresses can serve the same port.
 - `Publish("tcp", "127.0.0.1:8080", 80)` forwards a host TCP or UDP address to a guest port.
+- `Dial(ctx, 80)` connects to a guest port from this process, without a port on the host.
+- The guest reaches the host's own loopback at `192.168.127.254` (`HostIP`), which its DNS server also knows as `host.containers.internal` and `host.docker.internal`. Whatever listens on the host's loopback is thereby open to the guest.
 
 The network stack logs through logrus at info level. Call `logrus.SetLevel(logrus.WarnLevel)` to quiet it.
 
