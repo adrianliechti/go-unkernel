@@ -60,6 +60,15 @@ func (m *machine) mapPage(va uint64, flags uint64) uint64 {
 	return phys
 }
 
+// pteAt returns where in memory the table entry of a mapped page is.
+func (m *machine) pteAt(va uint64) uint64 {
+	table := uint64(testPGD)
+	for level := 3; level > 0; level-- {
+		table = binary.LittleEndian.Uint64(m.ram[table+(va>>(12+9*uint(level))&511)*8:]) >> 10 << 12
+	}
+	return table + (va>>12&511)*8
+}
+
 func (m *machine) phys(va uint64) uint64 {
 	ppn, ok := m.e.walk(va, pteV)
 	if !ok {
@@ -194,28 +203,159 @@ func TestJumpCache(t *testing.T) {
 }
 
 // Page 0 is not mapped, and an engine whose tables nothing was put in yet
-// must not take it for a page it knows: a load from it, a store to it and a
-// jump to it are the reference's to fault on.
+// must not take it for a page it knows: a load from it and a store to it
+// are page faults, which the engine reports as the reference would, and a
+// jump to it is the reference's to fault on.
 func TestNullPage(t *testing.T) {
 	for name, c := range map[string]struct {
-		inst uint32
-		pc   uint64
+		inst   uint32
+		pc     uint64
+		event  int
+		access uint32
 	}{
-		"load":  {0xf9400020, codeVA + 4}, // ldr x0, [x1]
-		"store": {0xf9000020, codeVA + 4}, // str x0, [x1]
-		"jump":  {0xd61f0020, 0},          // br x1
+		"load":  {0xf9400020, codeVA + 4, evFault, accessRead},  // ldr x0, [x1]
+		"store": {0xf9000020, codeVA + 4, evFault, accessWrite}, // str x0, [x1]
+		"jump":  {0xd61f0020, 0x10, -1, 0},                      // br x1
 	} {
 		m := newMachine(t)
 		m.e.pgd = testPGD
 		at := m.phys(codeVA)
-		for i, w := range []uint32{0xd2800001, c.inst, svc} { // mov x1, #0
+		for i, w := range []uint32{0xd2800201, c.inst, svc} { // mov x1, #0x10
+			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+		}
+		const budget = 1 << 20
+		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		_, event := m.e.Run(testCPU, testRegs, true)
+		if event != c.event || m.pc() != c.pc {
+			t.Errorf("%s: event %d at %#x, want %d at %#x", name, event, m.pc(), c.event, c.pc)
+		}
+		if event != evFault {
+			continue
+		}
+		ev := m.ram[testCPU+cpuEvent:]
+		if kind, access, addr := binary.LittleEndian.Uint32(ev), binary.LittleEndian.Uint32(ev[4:]), binary.LittleEndian.Uint64(ev[8:]); kind != evFault || access != c.access || addr != 0x10 {
+			t.Errorf("%s: the event is of kind %d, access %d at %#x", name, kind, access, addr)
+		}
+		// The instruction that faults is not one that ran.
+		if left := binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:]); left != budget-1 {
+			t.Errorf("%s: %d instructions counted, want 1", name, budget-left)
+		}
+	}
+}
+
+// A store to a page that the guest may read but not write, or may write but
+// has not written to yet, is a page fault for the kernel to mend, and when
+// it has, the store is made.
+func TestWriteFault(t *testing.T) {
+	for name, flags := range map[string]uint64{"read-only": pteR, "clean": pteR | pteW} {
+		m := newMachine(t)
+		const va = dataVA + 0x5000
+		phys := m.mapPage(va, flags)
+		m.e.pgd = testPGD
+		at := m.phys(codeVA)
+		for i, w := range []uint32{
+			0xd2800ee0, // mov x0, #0x77
+			0x90002021, // adrp x1, dataVA+0x4000
+			0x91400421, // add x1, x1, #1, lsl #12
+			0xf9000420, // str x0, [x1, #8]
+			svc} {
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
 		}
 		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
 		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
-		if _, event := m.e.Run(testCPU, testRegs, true); event >= 0 || m.pc() != c.pc {
-			t.Errorf("%s: event %d at %#x, want the reference's turn at %#x", name, event, m.pc(), c.pc)
+		_, event := m.e.Run(testCPU, testRegs, true)
+		ev := m.ram[testCPU+cpuEvent:]
+		if access, addr := binary.LittleEndian.Uint32(ev[4:]), binary.LittleEndian.Uint64(ev[8:]); event != evFault || m.pc() != codeVA+12 || access != accessWrite || addr != va+8 {
+			t.Fatalf("%s: event %d at %#x, access %d at %#x", name, event, m.pc(), access, addr)
 		}
+		// What the kernel does about it, and its flush of the page.
+		table := m.pteAt(va)
+		binary.LittleEndian.PutUint64(m.ram[table:], binary.LittleEndian.Uint64(m.ram[table:])|pteW|pteD)
+		m.e.Flush(va, va+0x1000)
+		if _, event := m.e.Run(testCPU, testRegs, true); event != evSyscall {
+			t.Fatalf("%s: event %d at %#x after the page was made writable", name, event, m.pc())
+		}
+		m.want(name+": the stored value", binary.LittleEndian.Uint64(m.ram[phys+8:]), 0x77)
+	}
+}
+
+// A time slice ends when the next block does not fit in what is left of
+// it, without the reference; a budget that counts instructions is exact,
+// and the reference runs the ones that are left.
+func TestBudget(t *testing.T) {
+	loop := []uint32{
+		0x91000400, // loop: add x0, x0, #1
+		0x91000421, // add x1, x1, #1
+		0x17fffffe} // b loop
+	for _, budget := range []uint64{sliceBudget, sliceBudget + 1000, 7} {
+		m := newMachine(t)
+		m.e.pgd = testPGD
+		at := m.phys(codeVA)
+		for i, w := range loop {
+			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
+		}
+		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		steps, event := m.e.Run(testCPU, testRegs, true)
+		left := binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:])
+		count := binary.LittleEndian.Uint64(m.ram[testCPU+cpuICount:])
+		ran := m.reg(0) + m.reg(1) + m.reg(0) // two adds and a branch each turn, the branch with the first
+		switch {
+		case budget >= sliceBudget:
+			if event != evBudget || left != 0 || count == 0 || count > budget || budget-count >= maxBlock || m.pc() != codeVA {
+				t.Errorf("budget %d: event %d at %#x, %d left, %d counted", budget, event, m.pc(), left, count)
+			}
+		default:
+			if event >= 0 || left+count != budget || steps != left || steps == 0 {
+				t.Errorf("budget %d: event %d, %d left, %d counted, %d for the reference", budget, event, left, count, steps)
+			}
+		}
+		if count != ran && count != ran-1 && count != ran+1 {
+			t.Errorf("budget %d: %d instructions counted, the registers say about %d", budget, count, ran)
+		}
+	}
+}
+
+// LD1 and ST1 of whole registers across two pages, with the base register
+// moved on.
+func TestStraddleStructures(t *testing.T) {
+	m := newMachine(t)
+	m.e.pgd = testPGD
+	m.mapPage(dataVA+0x1000, pteR|pteW|pteD)
+	lo, hi := m.phys(dataVA), m.phys(dataVA+0x1000)
+	for i := range 0x1000 {
+		m.ram[lo+uint64(i)], m.ram[hi+uint64(i)] = byte(i*7+1), byte(i*5+3)
+	}
+	const from, to = dataVA + 0x1000 - 24, dataVA + 0x1000 - 40
+	m.setReg(1, from)
+	m.setReg(2, to)
+	m.run(
+		0x4cdf2020, // ld1 {v0.16b-v3.16b}, [x1], #64
+		0x4c9f2040, // st1 {v0.16b-v3.16b}, [x2], #64
+		svc)
+	m.want("x1", m.reg(1), from+64)
+	m.want("x2", m.reg(2), to+64)
+	var want [64]byte
+	for i := range want {
+		if i < 24 {
+			want[i] = byte((0x1000-24+i)*7 + 1)
+		} else {
+			want[i] = byte((i-24)*5 + 3)
+		}
+	}
+	for i := range 4 {
+		if got := m.ram[testRegs+regV+16*i:][:16]; string(got) != string(want[16*i:][:16]) {
+			t.Errorf("v%d = %x, want %x", i, got, want[16*i:][:16])
+		}
+	}
+	var got [64]byte
+	copy(got[copy(got[:40], m.ram[lo+0x1000-40:lo+0x1000]):], m.ram[hi:])
+	if got != want {
+		t.Errorf("stored %x, want %x", got, want)
+	}
+	if m.e.Stats.Straddles != 2 {
+		t.Errorf("%d accesses across two pages made by the engine, want 2", m.e.Stats.Straddles)
 	}
 }
 

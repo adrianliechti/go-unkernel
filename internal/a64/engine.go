@@ -35,9 +35,9 @@ const (
 const fpcrMask = 0x07c00000
 
 const (
-	tlbBits = 16 // 256 MiB of the guest's pages at once
+	tlbBits = 18 // 1 GiB of the guest's pages at once
 	tlbSize = 1 << tlbBits
-	jcBits  = 16
+	jcBits  = 18
 	jcSize  = 1 << jcBits // sets of two
 	xSize   = 1 << 14
 )
@@ -87,6 +87,13 @@ type tlbEntry struct{ rtag, radd, wtag, wadd uint64 }
 
 const noPage = ^uint64(0)
 
+// noTag says whether tag, in the table entry that guest page vpn has, is
+// that of no page: noPage, or the zero of an entry that nothing was put in
+// yet, which is a page's tag only in the entry of page 0.
+func noTag(tag, vpn uint64) bool {
+	return tag == noPage || tag == 0 && vpn&(tlbSize-1) != 0
+}
+
 // A jcEntry is a set of the jump cache: where the blocks of two guest pcs
 // start, the one found last first.
 type jcEntry struct{ pc, host, pc2, host2 uint64 }
@@ -98,7 +105,9 @@ type state struct {
 	jc  [jcSize]jcEntry
 }
 
-func jcIndex(pc uint64) uint64 { return (pc ^ pc>>14) >> 2 & (jcSize - 1) }
+// jcIndex is the set of the jump cache for a pc: its low bits as they are,
+// so that translated code has the set after two instructions.
+func jcIndex(pc uint64) uint64 { return pc >> 2 & (jcSize - 1) }
 
 // noPC is what an empty place in set i of the jump cache has for a pc. No
 // block starts at an odd address, and neither value is looked for in the
@@ -109,6 +118,10 @@ func noPC(i uint64) uint64 {
 	}
 	return 1
 }
+
+// A set that nothing was put in yet is all zero, which is as good as empty
+// in every set but the first: address 0 is looked for there, and so the
+// first set is made empty when the engine starts.
 
 func emptySet(i uint64) jcEntry { return jcEntry{pc: noPC(i), pc2: noPC(i)} }
 
@@ -236,8 +249,18 @@ const (
 // Events of kw_run (enum kw_event_kind) that the engine reports itself, and
 // where struct kw_cpu keeps the last event's details.
 const (
+	evBudget  = 0
 	evSyscall = 1
+	evFault   = 2
 	cpuEvent  = 40
+
+	accessRead  = 0
+	accessWrite = 1
+
+	// A budget of this much or more is a time slice, which may end a few
+	// instructions early; a smaller one counts instructions, as a
+	// debugger's single step does, and ends exactly.
+	sliceBudget = 4096
 )
 
 type exitDesc struct {
@@ -258,6 +281,7 @@ type Stats struct {
 	Blocks, Insts, Words uint64 // translated
 	Untranslated         uint64 // blocks whose first instruction is the reference's
 	Enters, Events       uint64
+	Faults, Slices       uint64 // page faults and ends of a time slice that went to the kernel without the reference
 	Misses, Fills        uint64
 	Straddles            uint64
 	Links                uint64
@@ -309,6 +333,13 @@ type Engine struct {
 	ran           [1 << 10]uint64
 	ranUsed       []uint16 // words of ran that are not zero
 
+	// fault is the page fault that fill found the access of an exit to
+	// be, if faulted is set: the kernel gets it as the reference would
+	// report it, without the reference's running the instruction.
+	faulted     bool
+	faultAccess uint32
+	faultAddr   uint64
+
 	// KwemuStale says that code changed, or that the guest said so,
 	// without the reference's hearing of it: before it next runs an
 	// instruction it has to be told to look at its decoded code again.
@@ -331,13 +362,13 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	e := &Engine{ram: ram, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.Stats.Steps = map[uint32]uint64{}
 	e.pgd, e.exclRef = noPage, noPage
-	// Empty is not zero: a zero entry would be the guest's page 0.
-	for i := range e.st.tlb {
-		e.st.tlb[i] = tlbEntry{rtag: noPage, wtag: noPage}
-	}
-	for i := range e.st.jc {
-		e.st.jc[i] = emptySet(uint64(i))
-	}
+	// The tables are large, so that a guest with much memory in use and
+	// much code finds what it looks for, and most of them is never
+	// touched: memory that is still zero is empty everywhere but in the
+	// first entry of each, where zero is the guest's page 0 and the code
+	// at address 0.
+	e.st.tlb[0] = tlbEntry{rtag: noPage, wtag: noPage}
+	e.st.jc[0] = emptySet(0)
 	for i := range e.xtab {
 		e.xtab[i].vpn = noPage
 	}
@@ -471,28 +502,46 @@ const (
 // walk translates a guest address for an access that the page tables allow
 // as they are. Whatever it refuses, the reference decides.
 func (e *Engine) walk(va uint64, need uint64) (ppn uint64, ok bool) {
+	ppn, how := e.walkHow(va, need)
+	return ppn, how == walkOK
+}
+
+// How a walk ended.
+const (
+	walkOK    = iota
+	walkFault // no page, or one that does not allow the access: a page fault, plainly
+	walkOdd   // anything else, which the reference judges
+)
+
+// walkHow is walk, and says of an address that it does not translate
+// whether that is the page fault that the kernel expects to mend: an entry
+// that is not valid, or a page without what the access needs.
+func (e *Engine) walkHow(va uint64, need uint64) (ppn uint64, how int) {
 	if va>>48 != 0 {
-		return 0, false
+		return 0, walkOdd
 	}
 	table := e.pgd
 	for level := 3; ; level-- {
 		at := e.physBase + table + (va>>(12+9*uint(level))&511)*8
 		if at+8 > uint64(len(e.ram)) || at < e.physBase {
-			return 0, false
+			return 0, walkOdd
 		}
 		pte := e.u64(at)
 		if pte&pteV == 0 {
-			return 0, false
+			return 0, walkFault
 		}
 		ppn = pte >> 10 & (1<<44 - 1)
 		if level == 0 {
-			if pte&need != need || e.physBase+ppn<<12+1<<12 > uint64(len(e.ram)) {
-				return 0, false
+			switch {
+			case e.physBase+ppn<<12+1<<12 > uint64(len(e.ram)):
+				return 0, walkOdd
+			case pte&need != need:
+				return 0, walkFault
 			}
-			return ppn, true
+			return ppn, walkOK
 		}
 		if pte&(pteR|pteW|pteX) != 0 {
-			return 0, false
+			return 0, walkOdd
 		}
 		table = ppn << 12
 	}
@@ -540,7 +589,7 @@ func (e *Engine) notePage(ppn uint64) *page {
 	e.pages[ppn] = pg
 	host := uint64(e.ramBase) + e.physBase + ppn<<12
 	for _, i := range e.tlbUsed {
-		if t := &e.st.tlb[i]; t.wtag != noPage && t.wtag<<12+t.wadd == host {
+		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == host {
 			t.wtag = noPage
 		}
 	}
@@ -756,7 +805,7 @@ func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
 func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	vpn := va >> 12
 	t := &e.st.tlb[vpn&(tlbSize-1)]
-	if t.rtag == noPage && t.wtag == noPage {
+	if noTag(t.rtag, vpn) && noTag(t.wtag, vpn) {
 		e.tlbUsed = append(e.tlbUsed, uint32(vpn&(tlbSize-1)))
 	}
 	need := uint64(pteV | pteR | pteU | pteA)
@@ -770,17 +819,29 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 			}
 			return false
 		}
-		ppn, ok := e.walk(va, need)
-		if ok {
-			if t.rtag != noPage && t.rtag != vpn {
+		ppn, how := e.walkHow(va, need)
+		switch {
+		case how == walkOK:
+			if !noTag(t.rtag, vpn) && t.rtag != vpn {
 				e.Stats.PageEvictions++
 			}
 			t.rtag, t.radd = vpn, uint64(e.ramBase)+e.physBase+ppn<<12-vpn<<12
+		case how == walkFault && !dcClean(inst):
+			// Whether cleaning a cache faults is the reference's to
+			// say; a load from no page does.
+			e.faulted, e.faultAccess, e.faultAddr = true, accessRead, va
 		}
-		return ok
+		return how == walkOK
 	}
-	ppn, ok := e.walk(va, need|pteW|pteD)
-	if !ok {
+	ppn, how := e.walkHow(va, need|pteW|pteD)
+	if how == walkFault {
+		// A store to a page that is not there, not writable or not
+		// written to yet: the kernel mends that. A store exclusive gets
+		// here only with the monitor, so it is a store like any other.
+		e.faulted, e.faultAccess, e.faultAddr = true, accessWrite, va
+		return false
+	}
+	if how != walkOK {
 		if !m.excl || e.exclRef == vpn {
 			return false
 		}
@@ -818,7 +879,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 			pg.writable = append(pg.writable, vpn)
 		}
 	}
-	if t.wtag != noPage && t.wtag != vpn {
+	if !noTag(t.wtag, vpn) && t.wtag != vpn {
 		e.Stats.PageEvictions++
 	}
 	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.physBase+ppn<<12-vpn<<12
@@ -913,6 +974,14 @@ run:
 				case xICache:
 					e.icache(st.pre[slotAux])
 				case xBudget:
+					if budget >= sliceBudget {
+						// The slice ends here, a block short: the
+						// kernel looks at its timers and interrupts,
+						// and the block runs with the next one.
+						e.Stats.Slices++
+						event = evBudget
+						break run
+					}
 					e.Stats.Why[1]++
 					steps = st.pre[slotBudget]
 					break run
@@ -930,10 +999,16 @@ run:
 				break
 			}
 			e.Stats.Misses++
+			e.faulted = false
 			if entry = e.fill(regs, d); entry == 0 {
-				e.Stats.Why[3]++
 				st.pre[slotBudget] += d.refund
 				pc = e.pcOf(d)
+				if e.faulted {
+					e.Stats.Faults++
+					event = evFault
+				} else {
+					e.Stats.Why[3]++
+				}
 				break run
 			}
 			e.Stats.Fills++
@@ -943,14 +1018,25 @@ run:
 	e.syncOut(regs)
 	binary.LittleEndian.PutUint64(regs[regPC:], pc)
 	left := st.pre[slotBudget]
+	spent := budget - left
+	if event == evBudget {
+		left = 0 // what the kernel finds after this event
+	}
 	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuBudget:], left)
-	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuICount:], e.u64(uint64(cpu)+cpuICount)+budget-left)
+	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuICount:], e.u64(uint64(cpu)+cpuICount)+spent)
 	if event >= 0 {
-		// As the reference fills struct kw_event for a system call.
+		// As the reference fills struct kw_event: the kind, and for a
+		// page fault how the page was reached for and an address in it.
 		ev := e.ram[uint64(cpu)+cpuEvent:][:24]
 		clear(ev)
 		binary.LittleEndian.PutUint32(ev, uint32(event))
-		e.Stats.Events++
+		switch event {
+		case evFault:
+			binary.LittleEndian.PutUint32(ev[4:], e.faultAccess)
+			binary.LittleEndian.PutUint64(ev[8:], e.faultAddr)
+		case evSyscall:
+			e.Stats.Events++
+		}
 		return 0, event
 	}
 	// Of several instructions only the first can be a store: translate.

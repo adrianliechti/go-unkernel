@@ -275,6 +275,199 @@ func (t *translator) crypto(inst uint32) bool {
 	return true
 }
 
+// crcFold is what CRC-32 needs to take 64 bits at once: x^96 divided by the
+// polynomial, without the x^64 of the quotient, the coefficient of x^k being
+// bit 63-k as in every value of this checksum.
+var crcFold = func() (u uint64) {
+	var r uint64
+	for i := 96; i >= 0; i-- {
+		r <<= 1
+		if i == 96 {
+			r |= 1
+		}
+		if r>>32&1 != 0 {
+			r ^= 0x104c11db7
+			if i < 64 {
+				u |= 1 << (63 - uint(i))
+			}
+		}
+	}
+	return
+}()
+
+// crc32 leaves in rax the CRC-32 of general register rn with the low bits
+// bits of rm added to it. The host has an instruction for the other
+// polynomial only, so this is two carry-less multiplications: the first
+// gives the quotient of the 64 bits by the polynomial, the second what that
+// quotient leaves of them. Fewer bits than 64 go in at the top, and what
+// they do not reach of the old value is added to the result.
+func (t *translator) crc32(bits uint8, rn, rm uint8) {
+	t.load(false, rax, rn, false)
+	t.load(true, rcx, rm, false)
+	switch bits {
+	case 8:
+		t.movzx8(rcx, xr(rcx))
+	case 16:
+		t.movzx16(rcx, xr(rcx))
+	case 32:
+		t.mov(false, rcx, xr(rcx))
+	}
+	t.alu(xXor, true, rax, xr(rcx))
+	if bits < 32 {
+		t.mov(true, rdx, xr(rax))
+		t.shift(xShr, true, xr(rdx), bits)
+	}
+	if bits < 64 {
+		t.shift(xShl, true, xr(rax), 64-bits)
+	}
+	t.sse(0x66, true, 0, xr(rax), 0x6e) // movq xmm0, rax
+	t.movAbs(rcx, crcFold)
+	t.sse(0x66, true, 1, xr(rcx), 0x6e)
+	t.ins(0x66, false, 1, xr(0), 0x0f, 0x3a, 0x44) // pclmulqdq
+	t.raw(0)
+	t.sse(0x66, true, 1, xr(rcx), 0x7e) // movq rcx, xmm1
+	t.shift(xShl, true, xr(rcx), 1)
+	t.alu(xXor, true, rax, xr(rcx)) // the quotient
+	t.shift(xShr, true, xr(rax), 32)
+	t.sse(0x66, true, 0, xr(rax), 0x6e)
+	t.movAbs(rcx, 0xedb88320<<1)
+	t.sse(0x66, true, 1, xr(rcx), 0x6e)
+	t.ins(0x66, false, 0, xr(1), 0x0f, 0x3a, 0x44)
+	t.raw(0)
+	t.sse(0x66, true, 0, xr(rax), 0x7e)
+	t.shift(xShr, true, xr(rax), 32)
+	if bits < 32 {
+		t.alu(xXor, true, rax, xr(rdx))
+	}
+}
+
+// sha3 translates SHA-512 and the instructions of SHA-3 with general
+// registers: a host has neither. Everything is read before anything is
+// written, since the result may be one of the operands.
+func (t *translator) sha3(inst uint32) bool {
+	rd, rn, rm, ra := uint8(inst&31), uint8(inst>>5&31), uint8(inst>>16&31), uint8(inst>>10&31)
+	lo, hi := func(r uint8) opnd { return vreg(r, 0) }, func(r uint8) opnd { return vreg(r, 8) }
+	// big leaves in dst the three rotations of src that make one of the
+	// large sigmas, a < b < c.
+	big := func(dst, src, a, b, c uint8) {
+		t.mov(true, dst, xr(src))
+		t.shift(xRor, true, xr(dst), c-b)
+		t.alu(xXor, true, dst, xr(src))
+		t.shift(xRor, true, xr(dst), b-a)
+		t.alu(xXor, true, dst, xr(src))
+		t.shift(xRor, true, xr(dst), a)
+	}
+	// small leaves in dst one of the small sigmas of src: two rotations
+	// and a shift.
+	small := func(dst, src, tmp, a, b, by uint8) {
+		t.mov(true, dst, xr(src))
+		t.shift(xRor, true, xr(dst), a)
+		t.mov(true, tmp, xr(src))
+		t.shift(xRor, true, xr(tmp), b)
+		t.alu(xXor, true, dst, xr(tmp))
+		t.mov(true, tmp, xr(src))
+		t.shift(xShr, true, xr(tmp), by)
+		t.alu(xXor, true, dst, xr(tmp))
+	}
+	low, high := uint8(rax), uint8(rcx) // where the two halves of the result are
+	switch {
+	case inst&0xffe0fc00 == 0xce608000: // sha512h: two rounds' worth of E
+		t.mov(true, rax, hi(rm))
+		t.mov(true, rcx, lo(rn))
+		t.mov(true, rdx, hi(rn))
+		t.alu(xXor, true, rcx, xr(rdx)) // the choice between n's halves by m's high one
+		t.alu(xAnd, true, rcx, xr(rax))
+		t.alu(xXor, true, rcx, xr(rdx))
+		t.alu(xAdd, true, rcx, hi(rd))
+		big(rdx, rax, 14, 18, 41)
+		t.alu(xAdd, true, rcx, xr(rdx)) // the high half
+		t.mov(true, rdx, xr(rcx))
+		t.alu(xAdd, true, rdx, lo(rm))
+		t.mov(true, rsi, lo(rn))
+		t.alu(xXor, true, rax, xr(rsi)) // the choice between m's high half and n's low one
+		t.alu(xAnd, true, rax, xr(rdx))
+		t.alu(xXor, true, rax, xr(rsi))
+		t.alu(xAdd, true, rax, lo(rd))
+		big(rsi, rdx, 14, 18, 41)
+		t.alu(xAdd, true, rax, xr(rsi))
+	case inst&0xffe0fc00 == 0xce608400: // sha512h2: and of A
+		high = rdx
+		t.mov(true, rax, lo(rm))
+		t.mov(true, rcx, hi(rm))
+		t.mov(true, rdx, lo(rn))
+		t.mov(true, rsi, xr(rdx)) // the majority of n's low half and m's two
+		t.alu(xXor, true, rsi, xr(rcx))
+		t.alu(xAnd, true, rsi, xr(rax))
+		t.alu(xAnd, true, rdx, xr(rcx))
+		t.alu(xXor, true, rdx, xr(rsi))
+		t.alu(xAdd, true, rdx, hi(rd))
+		big(rsi, rax, 28, 34, 39)
+		t.alu(xAdd, true, rdx, xr(rsi)) // the high half
+		t.mov(true, rsi, xr(rax))       // the majority of it and m's two
+		t.alu(xAnd, true, rsi, xr(rcx))
+		t.alu(xXor, true, rax, xr(rcx))
+		t.alu(xAnd, true, rax, xr(rdx))
+		t.alu(xXor, true, rax, xr(rsi))
+		t.alu(xAdd, true, rax, lo(rd))
+		big(rsi, rdx, 28, 34, 39)
+		t.alu(xAdd, true, rax, xr(rsi))
+	case inst&0xffe0fc00 == 0xce608800: // sha512su1
+		low, high = rdx, rax
+		t.mov(true, rsi, lo(rn))
+		small(rdx, rsi, rcx, 19, 61, 6)
+		t.alu(xAdd, true, rdx, lo(rd))
+		t.alu(xAdd, true, rdx, lo(rm))
+		t.mov(true, rsi, hi(rn))
+		small(rax, rsi, rcx, 19, 61, 6)
+		t.alu(xAdd, true, rax, hi(rd))
+		t.alu(xAdd, true, rax, hi(rm))
+	case inst&0xfffffc00 == 0xcec08000: // sha512su0
+		low, high = rcx, rdx
+		t.mov(true, rsi, lo(rn))
+		small(rdx, rsi, rcx, 1, 8, 7)
+		t.mov(true, rax, hi(rd))
+		t.alu(xAdd, true, rdx, xr(rax))
+		small(rcx, rax, rsi, 1, 8, 7)
+		t.alu(xAdd, true, rcx, lo(rd))
+	case inst&0xffe0fc00 == 0xce608c00: // rax1: n with m rotated left by one
+		for i, half := range [...]func(uint8) opnd{lo, hi} {
+			dst := [...]uint8{rax, rcx}[i]
+			t.mov(true, dst, half(rm))
+			t.shift(xRol, true, xr(dst), 1)
+			t.alu(xXor, true, dst, half(rn))
+		}
+	case inst&0xffe08000 == 0xce000000: // eor3
+		for i, half := range [...]func(uint8) opnd{lo, hi} {
+			dst := [...]uint8{rax, rcx}[i]
+			t.mov(true, dst, half(rn))
+			t.alu(xXor, true, dst, half(rm))
+			t.alu(xXor, true, dst, half(ra))
+		}
+	case inst&0xffe08000 == 0xce200000: // bcax: n with what of m is not in a
+		for i, half := range [...]func(uint8) opnd{lo, hi} {
+			dst := [...]uint8{rax, rcx}[i]
+			t.mov(true, dst, half(ra))
+			t.not(true, xr(dst))
+			t.alu(xAnd, true, dst, half(rm))
+			t.alu(xXor, true, dst, half(rn))
+		}
+	case inst&0xffe00000 == 0xce800000: // xar: n with m, rotated right
+		for i, half := range [...]func(uint8) opnd{lo, hi} {
+			dst := [...]uint8{rax, rcx}[i]
+			t.mov(true, dst, half(rn))
+			t.alu(xXor, true, dst, half(rm))
+			if by := uint8(inst >> 10 & 63); by != 0 {
+				t.shift(xRor, true, xr(dst), by)
+			}
+		}
+	default:
+		return false
+	}
+	t.movTo(true, lo(rd), low)
+	t.movTo(true, hi(rd), high)
+	return true
+}
+
 // simd translates an AdvSIMD instruction, or reports false.
 func (t *translator) simd(inst uint32) bool {
 	rd, rn, rm := uint8(inst&31), uint8(inst>>5&31), uint8(inst>>16&31)
@@ -285,6 +478,8 @@ func (t *translator) simd(inst uint32) bool {
 		return t.long(inst)
 	case inst&0xff200c00 == 0x5e000000, inst&0xfffe0c00 == 0x5e280800, inst&0xfffe0c00 == 0x4e280800:
 		return t.crypto(inst)
+	case inst>>24 == 0xce:
+		return t.sha3(inst)
 	case inst&0x9f200400 == 0x0e200400: // three registers of one kind
 		t.vload(0, rn)
 		t.vload(1, rm)
@@ -296,6 +491,12 @@ func (t *translator) simd(inst uint32) bool {
 			ok = t.px(psub[size], 0, 1)
 		case op == 0x11 && u:
 			ok = t.px(pcmpeq[size], 0, 1)
+		case op == 0x11: // cmtst: where n and m share a bit
+			t.p(0xdb, 0, 1) // pand
+			t.p(0xef, 1, 1)
+			ok = t.px(pcmpeq[size], 0, 1)
+			t.ones(1)
+			t.p(0xef, 0, 1)
 		case op == 0x06 && !u: // cmgt
 			ok = t.px(pcmpgt[size], 0, 1)
 		case op == 0x07 && !u: // cmge: not m > n
@@ -339,9 +540,42 @@ func (t *translator) simd(inst uint32) bool {
 			}
 			t.p(0x67, 0, 1)
 			ok = t.halves(q)
+		case (op == 0x14 || op == 0x15) && size == 2:
+			// maxp, minp of doublewords: the even ones with the odd ones
+			pick := pmins
+			switch {
+			case op == 0x14 && u:
+				pick = pmaxu
+			case op == 0x14:
+				pick = pmaxs
+			case u:
+				pick = pminu
+			}
+			t.p(0x6f, 2, 0)
+			t.shufps(0, 1, 0x88)
+			t.shufps(2, 1, 0xdd)
+			ok = t.px(pick[size], 0, 2) && t.halves(q)
 		case op == 0x17 && !u && (size == 1 || size == 2): // addp
 			t.p38(byte(size), 0, 1) // phaddw, phaddd
 			ok = t.halves(q)
+		case op == 0x17 && !u && size == 0:
+			// addp of bytes: each word becomes the sum of its two, and
+			// the words are packed, n's first.
+			t.ones(2)
+			t.p38(0x1c, 2, 2) // pabsb: bytes of one
+			t.ones(3)
+			t.pshift(0x71, 2, 3, 8)
+			for x := range uint8(2) {
+				t.p38(0x04, x, 2) // pmaddubsw
+				t.p(0xdb, x, 3)
+			}
+			t.p(0x67, 0, 1)
+			ok = t.halves(q)
+		case op == 0x17 && !u && q: // addp of quadwords
+			t.p(0x6f, 2, 0)
+			t.p(0x6c, 0, 1) // punpcklqdq
+			t.p(0x6d, 2, 1) // punpckhqdq
+			t.p(0xd4, 0, 2)
 		default:
 			return false
 		}
@@ -370,6 +604,33 @@ func (t *translator) simd(inst uint32) bool {
 			if !t.px(pcmpgt[size], 0, 1) {
 				return false
 			}
+		case op == 0x05 && !u && size == 0:
+			// cnt: the bits of each byte, counted side by side
+			for half := int32(0); half < 16; half += 8 {
+				if half != 0 && !q {
+					t.movImm(true, vreg(rd, 8), 0)
+					break
+				}
+				t.mov(true, rax, vreg(rn, half))
+				t.mov(true, rcx, xr(rax))
+				t.shift(xShr, true, xr(rcx), 1)
+				t.movAbs(rsi, 0x5555555555555555)
+				t.alu(xAnd, true, rcx, xr(rsi))
+				t.alu(xSub, true, rax, xr(rcx)) // of each two bits
+				t.movAbs(rsi, 0x3333333333333333)
+				t.mov(true, rcx, xr(rax))
+				t.shift(xShr, true, xr(rcx), 2)
+				t.alu(xAnd, true, rcx, xr(rsi))
+				t.alu(xAnd, true, rax, xr(rsi))
+				t.alu(xAdd, true, rax, xr(rcx)) // of each four
+				t.mov(true, rcx, xr(rax))
+				t.shift(xShr, true, xr(rcx), 4)
+				t.alu(xAdd, true, rax, xr(rcx))
+				t.movAbs(rsi, 0x0f0f0f0f0f0f0f0f)
+				t.alu(xAnd, true, rax, xr(rsi))
+				t.movTo(true, vreg(rd, half), rax)
+			}
+			return true
 		case op == 0x05 && u && size == 0: // not
 			t.vload(0, rn)
 			t.ones(1)
@@ -490,10 +751,110 @@ func (t *translator) simd(inst uint32) bool {
 			if !t.halves(q) {
 				return false
 			}
+		case (op == 1 || op == 5) && size == 2: // of doublewords
+			if op == 1 {
+				t.shufps(0, 1, 0x88)
+			} else {
+				t.shufps(0, 1, 0xdd)
+			}
+			t.halves(q)
+		case op == 1 && q: // of quadwords, as zip
+			t.p(0x6c, 0, 1)
+		case op == 5 && q:
+			t.p(0x6d, 0, 1)
 		default:
 			return false
 		}
 		t.vstore(q, rd)
+
+	case inst&0xbfe08400 == 0x2e000000: // ext: bytes of n from one on, then m's
+		from := uint8(inst >> 11 & 0xf)
+		if !q {
+			if from > 7 {
+				return false
+			}
+			t.mov(true, rax, vreg(rn, 0))
+			if from != 0 {
+				t.mov(true, rcx, vreg(rm, 0))
+				t.shrd(true, xr(rax), rcx, 8*from)
+			}
+			t.setV(rd)
+			return true
+		}
+		t.vload(0, rm)
+		t.vload(1, rn)
+		t.ins(0x66, false, 0, xr(1), 0x0f, 0x3a, 0x0f) // palignr
+		t.raw(from)
+		t.vstore(true, rd)
+
+	case inst&0x9f000400 == 0x0f000000 && (size == 1 || size == 2):
+		// mul, mla, mls by one element of m
+		op := inst >> 12 & 0xf
+		if !(op == 8 && !u || (op == 0 || op == 4) && u) {
+			return false
+		}
+		index, bytes := inst>>11&1<<1|inst>>21&1, uint8(4)
+		if size == 1 {
+			index, bytes, rm = index<<1|inst>>20&1, 2, rm&15
+		}
+		t.loadSized(rax, vreg(rm, int32(index)*int32(bytes)), bytes)
+		t.sse(0x66, false, 1, xr(rax), 0x6e) // movd xmm1, eax
+		if size == 1 {
+			t.sse(0xf2, false, 1, xr(1), 0x70) // pshuflw: the word four times
+			t.raw(0)
+		}
+		t.sse(0x66, false, 1, xr(1), 0x70) // pshufd: and in every element
+		t.raw(0)
+		t.vload(0, rn)
+		if size == 1 {
+			t.p(0xd5, 0, 1) // pmullw
+		} else {
+			t.p38(0x40, 0, 1) // pmulld
+		}
+		if op != 8 {
+			sum := padd
+			if op == 4 {
+				sum = psub
+			}
+			t.vload(1, rd)
+			t.px(sum[size], 1, 0)
+			t.p(0x6f, 0, 1)
+		}
+		t.vstore(q, rd)
+
+	case inst&0xdf20fc00 == 0x5e208400 && size == 3: // add, sub of two 64-bit scalars
+		t.mov(true, rax, vreg(rn, 0))
+		if u {
+			t.alu(xSub, true, rax, vreg(rm, 0))
+		} else {
+			t.alu(xAdd, true, rax, vreg(rm, 0))
+		}
+		t.setV(rd)
+
+	case inst&0xfffffc00 == 0x5ef1b800: // addp of the two halves, to a scalar
+		t.mov(true, rax, vreg(rn, 0))
+		t.alu(xAdd, true, rax, vreg(rn, 8))
+		t.setV(rd)
+
+	case inst&0xdfc00400 == 0x5f400400: // shifts of a 64-bit scalar by a constant
+		hb := inst >> 16 & 0x7f
+		right, left := uint8(128-hb), uint8(hb-64)
+		t.mov(true, rax, vreg(rn, 0))
+		switch op := inst >> 11 & 0x1f; {
+		case op == 0x0a && !u: // shl
+			if left != 0 {
+				t.shift(xShl, true, xr(rax), left)
+			}
+		case op == 0 && u && right == 64: // ushr of everything
+			t.movAbs(rax, 0)
+		case op == 0 && u:
+			t.shift(xShr, true, xr(rax), right)
+		case op == 0: // sshr
+			t.shift(xSar, true, xr(rax), min(right, 63))
+		default:
+			return false
+		}
+		t.setV(rd)
 
 	case inst&0x9fe08400 == 0x0e000400: // moves of one element
 		imm5, imm4 := inst>>16&31, inst>>11&0xf

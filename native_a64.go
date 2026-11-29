@@ -55,6 +55,7 @@ func (x a64Engine) close() {
 		s := x.e.Stats
 		fmt.Fprintf(os.Stderr, "native: %d blocks of %d instructions in %d words, %d not translated; %d entries, %d system calls, %d misses (%d filled, %d across pages), %d links, %d resets\n",
 			s.Blocks, s.Insts, s.Words, s.Untranslated, s.Enters, s.Events, s.Misses, s.Fills, s.Straddles, s.Links, s.Resets)
+		fmt.Fprintf(os.Stderr, "native: %d page faults and %d ends of a time slice went to the kernel without kwemu\n", s.Faults, s.Slices)
 		fmt.Fprintf(os.Stderr, "native: %d pages with code written to or flushed, %d of them changed, %d blocks dropped for it, %d branches unlinked\n",
 			s.Loosened, s.Changed, s.Drops, s.Unlinks)
 		fmt.Fprintf(os.Stderr, "native: back to kwemu: %d at a block's start, %d budget, %d inside a block, %d unfilled; %d flushes (%d full, %d of code), %d finds, %d pages compared; %d jump and %d page entries displaced\n",

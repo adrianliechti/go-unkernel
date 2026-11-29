@@ -126,39 +126,39 @@ It compiles what the kernel uses and no more: one memory, one table, no tables o
 
 unkernel runs guest programs on kwemu, an AArch64 emulator inside the kernel: it decodes their code, interprets it, and would compile what stays hot to WebAssembly for the host to compile again. `Run` does not let it. It translates guest code straight to the host's machine code instead (`internal/a64`), a block at a time, on AArch64 and x86-64 hosts:
 
-- A load or store first looks the guest address up in a table of the pages seen so far, and then runs on the host address. The table holds 65,536 pages, 256 MiB of the guest's memory at a time.
+- A load or store first looks the guest address up in a table of the pages seen so far, and then runs on the host address. The table holds 262,144 pages, 1 GiB of the guest's memory at a time, and takes memory only for the part of it that is used.
 - A branch inside a page jumps to the translation of its target. Calls, returns and branches to another page go through a cache of where blocks start.
 - On AArch64 an instruction that only computes on registers is copied. The host has eight registers fewer for the guest than the guest has, so eight guest registers live in memory, and an instruction that names one loads or stores it around the copy. They are x11 to x18, the ones that code names least; the registers whose numbers the host needs for itself take the host registers that these leave free. Flags, floating point and AdvSIMD run on the processor itself.
-- On x86-64 every instruction is rewritten. Eight of the guest's registers, the ones that code names most (x0 to x4, x8, x19 and the stack pointer), are in host registers; the others stay in memory. The guest's flags are kept as x86 flags. Floating point is SSE2's while the guest's FPCR is 0, and a result that the two architectures could disagree on (a NaN, a denormal, a conversion out of range) is not kept. AdvSIMD has translations for what C libraries and checksums run most.
+- On x86-64 every instruction is rewritten. Eight of the guest's registers, the ones that code names most (x0 to x4, x8, x19 and the stack pointer), are in host registers; the others stay in memory. The guest's flags are kept as x86 flags. Floating point is SSE2's while the guest's FPCR is 0, and a result that the two architectures could disagree on (a NaN, a denormal, a conversion out of range) is not kept. AdvSIMD has translations for what C libraries, checksums and a Java virtual machine run most.
 - A translation does not depend on the address that the guest has the code at. Linux loads a program at another address in every process, and all of them run the one translation of each physical page.
 - A guest may store into a page that it also runs code from, as a program that compiles while it runs does all the time. The translator hears of the first such store and then lets the guest write as it likes. When code next runs from the page it compares the page with what the page's blocks were made from: the blocks whose own instructions changed are made again, and the others stay. `ic ivau` asks for the same look at code that the kernel wrote, and neither it nor the instructions that clean the data cache need kwemu.
 
-kwemu stays the reference. The kernel's `kw_run` asks the host first (`native.go`), and the translator hands back, one instruction at a time, whatever it does not translate or cannot finish: an access that faults, an instruction outside its set, the last instructions of a time slice. So faults, signals and illegal instructions are kwemu's.
+kwemu stays the reference. The kernel's `kw_run` asks the host first (`native.go`), and the translator hands back, one instruction at a time, whatever it does not translate or cannot judge: an instruction outside its set, an access that the page tables do not plainly allow or forbid, a jump to where no code is. Three things it tells the kernel itself, in kwemu's words: a system call, a page fault on a load or store whose page is not there or does not allow it, and the end of a time slice, which it calls when the next block no longer fits. A budget below 4096 instructions, which is how a debugger single-steps, is still counted out exactly by kwemu.
 
 On an Apple M4 and on a virtual machine with four cores of an AMD EPYC (Genoa):
 
 | Workload | M4 | EPYC |
 | --- | ---: | ---: |
-| busybox `ash` counting to 300,000 | 1.05 s | 2.6 s |
-| `seq 100000 \| sort -r` | 0.23 s | 0.51 s |
-| `seq 250000 \| gzip \| gunzip` | 0.23 s | 0.51 s |
-| `sha256sum` of 20 MiB | 0.23 s | 0.50 s |
+| busybox `ash` counting to 300,000 | 0.97 s | 2.4 s |
+| `seq 100000 \| sort -r` | 0.21 s | 0.49 s |
+| `seq 250000 \| gzip \| gunzip` | 0.21 s | 0.48 s |
+| `sha256sum` of 20 MiB | 0.20 s | 0.45 s |
 | 600,000 system calls | 0.070 s | 0.113 s |
 | 300 processes started | 0.033 s | 0.078 s |
 | 1 GiB through a pipe | 0.209 s | 0.275 s |
-| Postgres in loop-docker, until it accepts connections | 1.6 to 1.9 s | 5.1 to 5.4 s |
-| `zstd -19` of 16 MB in loop-docker | 7.1 to 7.6 s | 24.5 s |
-| Elasticsearch 9.5 in loop-docker, until it has started | about 68 s | not measured |
+| Postgres in loop-docker, until it accepts connections | 1.6 to 1.8 s | 4.4 to 5.0 s |
+| `zstd -19` of 16 MB in loop-docker | 6.9 to 7.2 s | 21.5 to 22 s |
+| Elasticsearch 9.5 in loop-docker, until it has started | 56 to 58 s | 185 to 210 s |
 
 With `UNKERNEL_NATIVE=0` in the environment kwemu interprets everything, many times slower. That is the reference: `TestNative` boots the same guest both ways and compares what it prints. `TestNativeInstructions` does that with unkernel's own instruction tests, which hash the result of every form of an instruction; it needs their programs, built for AArch64 Linux, in the directory that `UNKERNEL_A64_TESTS` names.
 
 What it does not do yet:
 
 - macOS on AArch64 and Linux on x86-64 are tested. The Linux build for AArch64 passes its tests run inside a guest, where it also boots a guest of its own. The Windows builds and the macOS build for x86-64 compile and have never run, neither the kernel's compiler nor the translators.
-- A guest that makes machine code as it runs, such as a Java virtual machine, is still slow: Elasticsearch needs about 70 s to start on the M4. All its threads share the guest's one CPU. The code that it makes and runs fills the translator's 96 MiB five times during a start, and every time all translations go. And a store exclusive to a page that the kernel has yet to make writable goes to kwemu together with the load before it, over a million times.
+- A guest that makes machine code as it runs, such as a Java virtual machine, is still slow: Elasticsearch needs about a minute to start on the M4 and more than three on the EPYC, nearly all of it in translated code. All its threads share the guest's one CPU, the compiler's among them: with the first of the virtual machine's two compilers only (`-XX:TieredStopAtLevel=1` in `ES_JAVA_OPTS`) the start on the M4 takes 35 s. Its interpreter jumps through the cache of where blocks start for every bytecode, and the code that it makes and runs fills the translator's 96 MiB three times during a start, after which all translations are made again.
 - A system call still crosses from the kernel's compiled code into Go and from there into translated code, and the same way back. In a loop of nothing but system calls that is about a quarter of the time.
 - On AArch64, floating-point and AdvSIMD instructions that use no general register are copied without a check that they are allocated. A guest that executes an unallocated one stops the whole process with an illegal instruction, where kwemu would send the guest a signal. The x86-64 translator has no such gap: what it does not know is kwemu's.
-- On x86-64 most of the guest's registers are still in memory, every load and store costs about ten host instructions for the look-up of its address, and much of AdvSIMD still goes to kwemu. SHA-256 and AES run on the processor's own instructions for them where it has them, and go to kwemu where it does not; SHA-1 and SHA-512 always do.
+- On x86-64 most of the guest's registers are still in memory, every load and store costs about nine host instructions for the look-up of its address, and the AdvSIMD instructions that none of the workloads above ran still go to kwemu, one at a time. SHA-256 and AES run on the processor's own instructions for them where it has them, and go to kwemu where it does not. SHA-512, the instructions of SHA-3 and CRC-32 are worked out in general registers and by carry-less multiplication; SHA-1 always goes to kwemu.
 
 `UNKERNEL_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
 

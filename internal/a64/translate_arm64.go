@@ -79,10 +79,9 @@ func (t *translator) arrive() {
 // A set of the cache has two entries, so that two targets which share a set
 // do not replace each other at every turn.
 func (t *translator) probe() {
-	t.emit(0xca403800 | rT0<<16 | rT0<<5 | rT1)                // eor x17, x16, x16, lsr #14
-	t.emit(0xd3400000 | 2<<16 | (jcBits+1)<<10 | rT1<<5 | rT1) // ubfx x17, x17, #2, #jcBits: jcIndex
-	t.emit(0x8b001400 | rT1<<16 | rSt<<5 | rT1)                // add x17, x27, x17, lsl #5
-	t.emit(0x91400000 | tlbSize*32>>12<<10 | rT1<<5 | rT1)     // add x17, x17, #(the size of the table)
+	t.emit(0x91400000 | tlbSize*32>>12<<10 | rSt<<5 | rT2)     // add x26, x27, #(the size of the table)
+	t.emit(0xd3400000 | 2<<16 | (jcBits+1)<<10 | rT0<<5 | rT1) // ubfx x17, x16, #2, #jcBits: jcIndex
+	t.emit(0x8b001400 | rT1<<16 | rT2<<5 | rT1)                // add x17, x26, x17, lsl #5
 	t.ldrX(rT2, rT1, 0)
 	t.emit(0xca000000 | rT0<<16 | rT2<<5 | rT2) // eor x26, x26, x16
 	second := t.cbnz(rT2)
@@ -196,18 +195,18 @@ func (t *translator) getReg(g uint8, scratch uint32) uint32 {
 // first says that rT0 is the first byte's address, not yet the last's.
 func (t *translator) check(src uint32, size int, write bool, inst uint32, resume int) {
 	t.emit(0x92740000 | (tlbBits-1)<<10 | src<<5 | rT1) // and x17, src, #(tlbSize-1)<<12
+	last := src                                         // the register with the address of the last byte
 	if size > 1 {
 		t.addImm(rT0, src, int64(size-1))
-		src = rT0
+		last = rT0
 	}
-	t.emit(0xd34cfc00 | src<<5 | rT0)           // lsr x16, src, #12
 	t.emit(0x8b401c00 | rT1<<16 | rSt<<5 | rT1) // add x17, x27, x17, lsr #7
 	off := int64(0)
 	if write {
 		off = 16
 	}
 	t.ldpX(rT2, rT1, rT1, off)
-	t.emit(0xca000000 | rT0<<16 | rT2<<5 | rT2) // eor x26, x26, x16
+	t.emit(0xca400000 | last<<16 | 12<<10 | rT2<<5 | rT2) // eor x26, x26, last, lsr #12
 	t.late = append(t.late, late{kind: lateMiss, branch: t.cbnz(rT2), k: t.n, pc: t.pc, inst: inst, resume: resume})
 }
 
@@ -229,6 +228,7 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		base = func(scratch uint32) uint32 { return t.getReg(m.base, scratch) }
 	}
 	rm := uint32(rZR)
+	direct := uint32(rZR) // the register with the guest address, if the access can use it
 	dataScratch := [...]uint32{rT0, rT2}
 	if m.regoff {
 		// add x16, base, rm, extend #shift
@@ -243,8 +243,15 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 			b = rT0
 		}
 		t.check(b, int(m.total), m.store, inst, resume)
+		// The address is one of the guest's registers as it is: the
+		// access adds what the table has to it by itself.
+		if b != rT0 && m.kind != mPair && m.kind != mLiteral {
+			direct = b
+		}
 	}
-	t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
+	if direct == rZR {
+		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
+	}
 	if m.regoff {
 		// The index again, now that rT1 is the base.
 		rm = t.getReg(m.rm, rT0)
@@ -290,6 +297,11 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		}
 		t.emit(w)
 	default:
+		if direct != rZR {
+			// The same load or store, of [direct, x17].
+			t.emit(0x38206800 | inst&(3<<30|1<<26|3<<22) | rT1<<16 | direct<<5 | rt)
+			break
+		}
 		w := inst&^(31<<5|31) | rT1<<5 | rt
 		if inst>>24&1 == 0 && inst>>21&1 == 0 {
 			if inst>>10&3 == 1 {
@@ -395,6 +407,15 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 			}
 		} else {
 			ok = t.atomic(inst)
+			if m, _ := access(inst); ok && m.structs {
+				// One that spans two pages is made by the engine,
+				// with what it adds to the base register.
+				for i := lates; i < len(t.late); i++ {
+					if t.late[i].kind == lateMiss {
+						t.late[i].after = t.pos()
+					}
+				}
+			}
 		}
 		if !ok {
 			t.w, t.late = t.w[:mark], t.late[:lates]

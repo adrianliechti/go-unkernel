@@ -208,8 +208,6 @@ func (t *translator) arrive(to opnd) {
 func (t *translator) probe() {
 	const jc = tlbSize * 32 // from state.tlb to state.jc
 	t.mov(true, rcx, xr(rax))
-	t.shift(xShr, true, xr(rcx), 14)
-	t.alu(xXor, true, rcx, xr(rax))
 	t.shift(xShl, true, xr(rcx), 3)
 	t.aluImm(xAnd, false, xr(rcx), (jcSize-1)<<5) // jcIndex, times the size of a set
 	t.alu(xCmp, true, rax, xmi(xSt, rcx, 0, jc))
@@ -251,13 +249,25 @@ func (t *translator) taken(at int, target uint64) {
 // check turns the guest address in rax into the host's, for an access of
 // size bytes. It uses rcx and rdx.
 func (t *translator) check(size int, write bool, inst uint32, resume int) {
-	if size > 1 {
-		t.lea(true, rcx, xm(rax, int32(size-1)))
+	t.checkAt(rax, 0, size, write, inst, resume)
+}
+
+// checkAt is check for the guest address in host register a plus disp, and
+// returns where the host has its first byte. A register other than rax is
+// one of the guest's and stays as it is: the access then adds it, and the
+// displacement, to what the table has for the page.
+func (t *translator) checkAt(a uint8, disp int32, size int, write bool, inst uint32, resume int) opnd {
+	if last := disp + int32(size) - 1; last != 0 {
+		t.lea(true, rcx, xm(a, last))
 	} else {
-		t.mov(true, rcx, xr(rax))
+		t.mov(true, rcx, xr(a))
 	}
 	t.shift(xShr, true, xr(rcx), 12)
-	t.mov(true, rdx, xr(rax))
+	if disp != 0 {
+		t.lea(true, rdx, xm(a, disp))
+	} else {
+		t.mov(true, rdx, xr(a))
+	}
 	t.shift(xShr, true, xr(rdx), 7)
 	t.aluImm(xAnd, false, xr(rdx), (tlbSize-1)<<5)
 	off := int32(0)
@@ -266,7 +276,12 @@ func (t *translator) check(size int, write bool, inst uint32, resume int) {
 	}
 	t.alu(xCmp, true, rcx, xmi(xSt, rdx, 0, off))
 	t.late = append(t.late, late{kind: lateMiss, at: t.jcc(ccNE), k: t.n, pc: t.pc, inst: inst, resume: resume})
-	t.alu(xAdd, true, rax, xmi(xSt, rdx, 0, off+8))
+	if a == rax {
+		t.alu(xAdd, true, rax, xmi(xSt, rdx, 0, off+8))
+		return xm(rax, disp)
+	}
+	t.mov(true, rax, xmi(xSt, rdx, 0, off+8))
+	return xmi(rax, a, 0, disp)
 }
 
 // loadSized reads 1, 2, 4 or 8 bytes with the rest of dst clear.
@@ -303,6 +318,7 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		return true
 	}
 	resume := len(t.b)
+	first, checked := xm(rax, 0), false // where the host has the first byte
 	switch {
 	case m.kind == mLiteral:
 		t.pcConst(rax, t.pc+uint64(m.lit))
@@ -328,16 +344,24 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 			t.lea(true, rax, xmi(rax, rcx, m.shift, 0))
 		}
 	default:
-		if h, ok := held(m.base, true); ok && m.disp != 0 {
-			t.lea(true, rax, xm(h, int32(m.disp)))
-			break
+		// The base as it is, in its own register if it has one: unless
+		// this loads two registers and the first of them is the base.
+		a := uint8(rax)
+		if h, ok := held(m.base, true); ok && !(m.kind == mPair && !m.store && !m.vec && m.rt == m.base) {
+			a = h
+		} else {
+			t.load(true, rax, m.base, true)
 		}
-		t.load(true, rax, m.base, true)
-		if m.disp != 0 {
-			t.lea(true, rax, xm(rax, int32(m.disp)))
-		}
+		first, checked = t.checkAt(a, int32(m.disp), int(m.total), m.store, inst, resume), true
 	}
-	t.check(int(m.total), m.store, inst, resume)
+	if !checked {
+		t.check(int(m.total), m.store, inst, resume)
+	}
+	el := func(off int32) opnd {
+		at := first
+		at.disp += off
+		return at
+	}
 
 	// What a load does with the bits above the data: see straddle.
 	signed, wide := false, true
@@ -353,12 +377,12 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 	data := [...]uint8{m.rt, m.rt2}
 	var direct [2]bool
 	for i := range int(m.total / m.elem) {
-		r, at := data[i], xm(rax, int32(i)*int32(m.elem))
+		r, at := data[i], el(int32(i)*int32(m.elem))
 		v := xm(xRegs, regV+16*int32(r))
 		scratch := [...]uint8{rcx, rdx}[i]
 		switch {
 		case m.vec && m.elem == 16:
-			high := xm(rax, int32(i)*16+8)
+			high := el(int32(i)*16 + 8)
 			if m.store {
 				t.mov(true, rcx, v)
 				t.movTo(true, at, rcx)
@@ -1076,6 +1100,11 @@ func (t *translator) dpReg(inst uint32) bool {
 			if direct {
 				return true
 			}
+		case op >= 16 && op <= 19 && hostCLMUL: // crc32
+			if (op == 19) != sf {
+				return false
+			}
+			t.crc32(uint8(8)<<(op&3), rn, rm)
 		case op >= 20 && op <= 23: // crc32c, the host's own
 			if (op == 23) != sf {
 				return false
@@ -1109,6 +1138,14 @@ func (t *translator) dpReg(inst uint32) bool {
 		case op == 1 && !sf: // rev16
 			t.bswap(false, rax)
 			t.shift(xRor, false, xr(rax), 16)
+		case op == 1: // rev16 of 64 bits: neighbours swap
+			t.movAbs(rsi, 0x00ff00ff00ff00ff)
+			t.mov(true, rcx, xr(rax))
+			t.shift(xShr, true, xr(rcx), 8)
+			t.alu(xAnd, true, rcx, xr(rsi))
+			t.alu(xAnd, true, rax, xr(rsi))
+			t.shift(xShl, true, xr(rax), 8)
+			t.alu(xOr, true, rax, xr(rcx))
 		case op == 0: // rbit: neighbours swap, then pairs, then nibbles, then bytes
 			for i, mask := range [...]uint64{0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f} {
 				if !sf {
@@ -1387,6 +1424,15 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 			}
 		} else {
 			ok = t.atomic(inst)
+			if m, _ := access(inst); ok && m.structs {
+				// One that spans two pages is made by the engine,
+				// with what it adds to the base register.
+				for i := lates; i < len(t.late); i++ {
+					if t.late[i].kind == lateMiss {
+						t.late[i].after = len(t.b)
+					}
+				}
+			}
 		}
 	case 5, 13:
 		ok = t.dpReg(inst)

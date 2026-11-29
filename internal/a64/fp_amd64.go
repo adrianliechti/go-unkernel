@@ -170,6 +170,16 @@ func (t *translator) fp(inst uint32) bool {
 			return true
 		}
 		t.setV(rd)
+	case inst&0xffbe7c00 == 0x1e244000: // frintn, frintp, frintm, frintz: no result is inexact
+		t.fpDefault()
+		t.sse(pre, false, 0, vreg(rn, 0), 0x10)
+		round := byte(0x0a) // roundss; roundsd follows it
+		if double {
+			round = 0x0b
+		}
+		t.ins(0x66, false, 0, xr(0), 0x0f, 0x3a, round)
+		t.raw([...]byte{0, 2, 1, 3}[inst>>15&3] | 8)
+		t.commit(double, rd, true)
 	case inst&0xfffffc00 == 0x1e22c000, inst&0xfffffc00 == 0x1e624000: // fcvt to double, to single
 		t.fpDefault()
 		t.sse(pre, false, 0, vreg(rn, 0), 0x5a)
@@ -345,6 +355,22 @@ func (t *translator) fp(inst uint32) bool {
 	case inst&0x9ff80c00 == 0x0f000400: // movi, mvni, fmov of a vector
 		op, cmode := inst>>29&1, inst>>12&0xf
 		v, ok := simdImm(op, cmode, inst>>16&7<<5|inst>>5&31)
+		if !ok && cmode < 12 && cmode&1 != 0 {
+			// orr, bic with a constant: what movi would make of it
+			v, _ = simdImm(0, cmode&^1, inst>>16&7<<5|inst>>5&31)
+			how := uint8(xOr)
+			if op != 0 {
+				v, how = ^v, xAnd
+			}
+			t.movAbs(rax, v)
+			t.aluTo(how, true, vreg(rd, 0), rax)
+			if inst>>30&1 != 0 {
+				t.aluTo(how, true, vreg(rd, 8), rax)
+			} else {
+				t.movImm(true, vreg(rd, 8), 0)
+			}
+			return true
+		}
 		if !ok || cmode == 0xf && op != 0 && inst>>30&1 == 0 {
 			return false
 		}
