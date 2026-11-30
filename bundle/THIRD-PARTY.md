@@ -3,6 +3,17 @@
 
 # Third-party software
 
+## Roomette kernel bundle
+
+- Linux is GPL-2.0-only with the Linux syscall exception. Roomette builds it from the stable kernel and the patch series in this repository. [Linux licensing rules](https://docs.kernel.org/process/license-rules.html) · [Roomette patches](../tools/kernel/patches/linux/series)
+- The ARM64 BusyBox executable is Alpine's `busybox-static`, distributed under GPL version 2. [License](LICENSE) · [Alpine build recipe and patches](https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox)
+- The initramfs contains boot scripts and C utilities derived from unkernel under their source notices. Its static `kwbox` includes musl and compiler-rt. Their notices also ship in the guest under `/usr/share/licenses/roomette/`. [Guest sources](../tools/kernel/guest) · [musl copyright](../tools/kernel/guest/licenses/musl-COPYRIGHT) · [compiler-rt license](../tools/kernel/guest/licenses/compiler-rt-LICENSE.txt)
+- The Wasm linker is a build tool. Its LLVM source and patches carry LLVM's licensing terms. [LLVM license](https://llvm.org/LICENSE.txt) · [Linker patches](../tools/kernel/patches/llvm)
+
+## Original unkernel distribution notice
+
+The following notice records the components of unkernel's own distributions, including its browser renderer and optional distro images. [Original notice at the imported revision](https://github.com/pithings/unkernel/blob/df6d726178d9f37b141a8f3af5f355cc36590f67/THIRD-PARTY.md)
+
 What unkernel's build outputs carry that is not unkernel's own, under which
 license, and the notices those licenses ask to travel with it. The outputs
 are the npm package [`unkernel`](https://www.npmjs.com/package/unkernel),
@@ -11,23 +22,23 @@ GPL-2.0-or-later ([LICENSE](LICENSE)), its SDK and page MIT
 ([LICENSE-MIT](LICENSE-MIT)); the source of everything below, and how it is
 built, is at <https://github.com/pithings/unkernel>.
 
-## The kernel bundle (`unkernel.wasm`)
+### The kernel bundle (`unkernel.wasm`)
 
 - **Linux** 7.3, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
-  the stable tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
+  the stable tag from kernel.org plus [kernel/patches/linux](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/kernel/patches/linux),
   whose `arch/wasm` grew from [linux-wasm](https://github.com/joelseverin/linux-wasm)
   by Joel Severin.
 - **BusyBox** 1.37.0, GPL-2.0: Alpine Linux's `busybox-static` package
-  (pinned in [guest/base/pins.sh](guest/base/pins.sh)), in the base
+  (pinned in [guest/base/pins.sh](https://github.com/pithings/unkernel/blob/df6d726178d9f37b141a8f3af5f355cc36590f67/guest/base/pins.sh)), in the base
   initramfs. Its source is at <https://busybox.net> and in Alpine's
   [aports](https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/busybox).
 
-## The guest GL renderer (`virgl.mjs`, `virgl.wasm`)
+### The guest GL renderer (`virgl.mjs`, `virgl.wasm`)
 
 [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) 1.3.0
-with [gl/patches/virglrenderer](gl/patches/virglrenderer), compiled to wasm
+with [gl/patches/virglrenderer](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/gl/patches/virglrenderer), compiled to wasm
 by [Emscripten](https://emscripten.org/) 6.0.13 with unkernel's glue
-([gl/wasm](gl/wasm), GPL-2.0-or-later). The module as a whole is
+([gl/wasm](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/gl/wasm), GPL-2.0-or-later). The module as a whole is
 distributed under GPL-2.0-or-later; the parts below keep their own licenses.
 
 - **virglrenderer**, MIT, much of it derived from
@@ -94,11 +105,11 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 ```
 
-## The guest Vulkan translator (`kwvk-naga.wasm`)
+### The guest Vulkan translator (`kwvk-naga.wasm`)
 
-unkernel's SPIR-V to WGSL translator ([vk/naga](vk/naga),
+unkernel's SPIR-V to WGSL translator ([vk/naga](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/vk/naga),
 GPL-2.0-or-later) compiled to wasm with the Rust crates locked in
-[vk/naga/Cargo.lock](vk/naga/Cargo.lock), which keep their own licenses;
+[vk/naga/Cargo.lock](https://github.com/pithings/unkernel/blob/df6d726178d9f37b141a8f3af5f355cc36590f67/vk/naga/Cargo.lock), which keep their own licenses;
 where a crate offers a choice, it is used under MIT.
 
 - **naga** (the gfx-rs/wgpu shader translator), MIT OR Apache-2.0:
@@ -115,13 +126,13 @@ where a crate offers a choice, it is used under MIT.
   zerocopy-derive, unicode-ident) run only at build time.
 
 The guest's Vulkan ICD (`libvulkan_kw.so`, in the kernel bundle's base) is
-unkernel's own ([vk/icd](vk/icd), GPL-2.0-or-later), built against the
+unkernel's own ([vk/icd](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/vk/icd), GPL-2.0-or-later), built against the
 Khronos Vulkan headers (Apache-2.0 OR MIT). It speaks wland's
 `wland_external_buffer_manager_v1` from an interface description written
 out by hand after wland's `protocol/wland-external-buffer-v1.xml`
 (MPL-2.0; [wland](https://github.com/pithings/wland)).
 
-## The distro images
+### The distro images
 
 Alpine Linux and Debian images hold those distributions' packages, which
 keep their own licenses (Debian's in `/usr/share/doc/*/copyright`). The
@@ -130,7 +141,7 @@ files unkernel adds are listed, with their license, in
 `/usr/lib/kw/wlandr`, the relay of [wland](https://github.com/pithings/wland)
 (MPL-2.0 AND MIT, source in that repository).
 
-## The page
+### The page
 
 The page's build serves this file at `/licenses.md`, followed by every
 package its JavaScript and CSS bundle, with the package's license text:

@@ -1,0 +1,26 @@
+Roomette's base initramfs includes programs and scripts adapted from
+unkernel (https://github.com/pithings/unkernel), including /usr/bin/kwbox,
+/usr/sbin/kw-overlay and the boot scripts under /usr/lib/kw/.
+
+Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+They are free software: you can redistribute them and/or modify them under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 2 of the License, or (at your option)
+any later version. They are distributed in the hope that they will be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
+Public License for more details: https://www.gnu.org/licenses/gpl-2.0.html
+
+The maintained sources and build recipes are at
+https://github.com/adrianliechti/roomette (tools/kernel/guest/). The
+original sources are at https://github.com/pithings/unkernel (guest/).
+
+/usr/lib/kw/wlandr (in the Debian image) is not unkernel's: it is the relay of wland
+(https://github.com/pithings/wland), a release binary, under the Mozilla
+Public License 2.0 and the MIT License; its source is in that repository.
+
+/usr/lib/kw/xwayland-satellite (in the Debian image) is not unkernel's: it is
+xwayland-satellite (https://github.com/Supreeeme/xwayland-satellite), Fedora's
+aarch64 build of it, under the Mozilla Public License 2.0; its source is in
+that repository, and Fedora's source package is xwayland-satellite.

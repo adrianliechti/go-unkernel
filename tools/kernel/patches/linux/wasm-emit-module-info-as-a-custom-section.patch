@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Adrian Liechti <adrian@monobox.ch>
+Date: Mon, 30 Nov 2026 20:42:07 GMT
+Subject: [PATCH] wasm: emit built-in module information as a custom section
+
+Linux 7.3.7 extracts .modinfo from vmlinux.unstripped with objcopy.
+A C section attribute puts Wasm globals in linear memory, where objcopy
+cannot find an object section of that name. Emit each record into a Wasm
+custom section so lld concatenates it across objects. Linux can then
+extract the built-in module inventory and strip it from the boot image.
+Keep the usual C objects for ELF architectures.
+
+---
+diff --git a/include/linux/moduleparam.h b/include/linux/moduleparam.h
+--- a/include/linux/moduleparam.h
++++ b/include/linux/moduleparam.h
+@@ -29,14 +29,23 @@
+ #define __MODULE_INFO_PREFIX KBUILD_MODNAME "."
+ #endif
+ 
++/* Wasm custom sections carry non-allocated metadata in the linked binary. */
++#ifdef CONFIG_WASM
++#define __emit_module_info(value)                                          \
++	asm(".section .custom_section..modinfo,\"\",@\n.ascii "             \
++	    __stringify(value) "\n.byte 0\n.text\n")
++#else
++#define __emit_module_info(value)                                          \
++	static const char __UNIQUE_ID(modinfo)[]                           \
++		__used __section(".modinfo") __aligned(1) = value
++#endif
++
+ /* Generic info of form tag = "info" */
+ #define MODULE_INFO(tag, info)					  \
+ 	static_assert(						  \
+ 		sizeof(info) - 1 == __builtin_strlen(info),	  \
+ 		"MODULE_INFO(" #tag ", ...) contains embedded NUL byte"); \
+-	static const char __UNIQUE_ID(modinfo)[]			  \
+-		__used __section(".modinfo") __aligned(1)		  \
+-		= __MODULE_INFO_PREFIX __stringify(tag) "=" info
++	__emit_module_info(__MODULE_INFO_PREFIX __stringify(tag) "=" info)
+ 
+ #define __MODULE_PARM_TYPE(name, _type)					  \
+ 	MODULE_INFO(parmtype, #name ":" _type)

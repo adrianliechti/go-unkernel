@@ -1,0 +1,30 @@
+// Append the boot files to the freshly linked kernel as Wasm custom sections.
+import { readFileSync, writeFileSync } from "node:fs";
+
+function uleb(value) {
+    const bytes = [];
+    do {
+        const byte = value % 128;
+        value = Math.floor(value / 128);
+        bytes.push(value ? byte | 128 : byte);
+    } while (value);
+    return Buffer.from(bytes);
+}
+
+const kernel = readFileSync("vmlinux.wasm");
+const module = new WebAssembly.Module(kernel);
+const parts = [kernel];
+const files = [
+    ["unkernel.initrd", readFileSync("base.cpio")],
+    ["unkernel.cmdline", Buffer.from("console=hvc0 rdinit=/init")],
+    ["unkernel.datadisk", readFileSync("datadisk.gz")],
+];
+for (const [name, data] of files) {
+    if (!data.length || WebAssembly.Module.customSections(module, name).length) {
+        throw new Error(`empty or duplicate boot section ${name}`);
+    }
+    const label = Buffer.from(name);
+    const length = uleb(label.length);
+    parts.push(Buffer.from([0]), uleb(length.length + label.length + data.length), length, label, data);
+}
+writeFileSync("roomette.wasm", Buffer.concat(parts));

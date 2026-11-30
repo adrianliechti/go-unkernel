@@ -1,0 +1,29 @@
+# Building Roomette's Linux kernel
+
+`task roomette:build` builds `bundle/roomette.wasm` using Docker BuildKit. The build context is this directory. It contains the kernel port, boot sources and recipes. The existing Wasm, the Debian example disk and a separate unkernel checkout are outside that context.
+
+| Input | Where Roomette maintains it |
+| --- | --- |
+| Linux stable 7.3.7, based on `c75c928bb4af01748aa107d9fb254e7ac79c49a9` | The [Dockerfile](Dockerfile) fetches the pristine commit from kernel.org. [The Linux patch series](patches/linux/series) adds the Wasm architecture port, scheduling and memory changes, and guest devices. [roomette_defconfig](roomette_defconfig) selects the drivers. |
+| LLVM 22.1.8 | The [three linker patches](patches/llvm) provide the linker-script features used by Linux. Clang targets Wasm for the kernel and AArch64 for the boot utilities. Binaryen 133 lowers the kernel's memory and table indices to 32 bits. |
+| Guest CPU | [The ABI header](include/kw_emu.h) defines the kernel register and event frames. [The C adapter](cpu.c) calls the Go host. Linux Kbuild names the archive input `KWEMU`. Roomette links `libcpu.a` there. |
+| Boot filesystem and writable disk | [The initramfs recipe](guest/initramfs.sh) installs BusyBox, the ARM64 `kwbox` utility, and [the boot scripts](guest/base). [The disk recipe](datadisk.sh) creates a checked, reproducible ext4 template. [The bundle writer](bundle.mjs) appends both to the linked Wasm. |
+
+The Dockerfile and [download script](fetch-tools.sh) contain the source revisions and target package digests. The compilation, linking, filesystem creation and packaging stages run with `--network=none`. The graphics driver group is disabled because Roomette exposes a serial console, block devices and Ethernet. The ARM64 boot utility links statically with musl and LLVM compiler-rt.
+
+## Updating Linux
+
+Change `LINUX_REV` to the desired commit in the upstream stable series. The build applies the patches in `series` order with `git am` to a fresh checkout, then checks the requested Kconfig options and CPU frame layout. When a stable change overlaps a patch, refresh that patch against the new tree and retain its author and source notices.
+
+To force a fresh compile while reusing verified tool and source downloads, run this from the Roomette repository root.
+
+```sh
+docker buildx build --no-cache-filter linker,kernel,boot,disk,bundle \
+  --output type=local,dest=./out tools/kernel
+```
+
+Run `go test -count=1 ./...` against the embedded result. For application checks, set Timmy's `ROOMETTE_KERNEL` to the absolute path to the freshly built `roomette.wasm`. The release checks cover guest boot, disk reads and writes, networking, PostgreSQL accepting connections, and single-node Elasticsearch returning green cluster health on arm64 and amd64 hosts.
+
+## Port history
+
+The original Roomette build used the unkernel Linux port at `df6d726178d9f37b141a8f3af5f355cc36590f67`. The first independent rebuild reproduced its Linux 7.3.4 bundle with identical boot files, disk template and kernel code. Only the kernel build user and host strings changed. That baseline had 33 Linux patches. The 7.3.7 build carries 25 Linux patches and maintains its configuration separately. It drops six DRM patches, the framebuffer driver and the virtio display transport. A new patch emits built-in module metadata as a Wasm custom section so Linux can extract its module inventory. [Imported sources](https://github.com/pithings/unkernel/tree/df6d726178d9f37b141a8f3af5f355cc36590f67/kernel)

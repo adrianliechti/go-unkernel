@@ -1,71 +1,70 @@
-FROM node:24-bookworm-slim AS node
-FROM ubuntu:24.04 AS tools
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS node
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS tools
 ENV DEBIAN_FRONTEND=noninteractive
+ARG LLVM_DEB=1:22.1.8~++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
     curl -fsSLo /tmp/llvm.key https://apt.llvm.org/llvm-snapshot.gpg.key && \
     gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.key && \
     echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' > /etc/apt/sources.list.d/llvm.list && \
     apt-get update && apt-get install -y --no-install-recommends \
-        clang-22 lld-22 llvm-22-dev libzstd-dev zlib1g-dev build-essential \
-        cmake ninja-build flex bison bc m4 e2fsprogs file git jq python3 xz-utils zstd
-ENV PATH="/usr/lib/llvm-22/bin:${PATH}"
+        clang-22="$LLVM_DEB" llvm-22-dev="$LLVM_DEB" libzstd-dev zlib1g-dev build-essential \
+        cmake ninja-build flex bison bc m4 e2fsprogs=1.47.0-2.4~exp1ubuntu4.1 file git python3 xz-utils zstd
+ENV PATH="/usr/lib/llvm-22/bin:$PATH"
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
-# The patched WebAssembly linker can use the distribution's LLVM libraries.
-# Only lld/wasm differs from the pinned LLVM release.
-FROM tools AS linker
+FROM tools AS linux-source
+# Linux stable v7.3.7.
+ARG LINUX_REV=c75c928bb4af01748aa107d9fb254e7ac79c49a9
+RUN git init -q /linux && git -C /linux fetch --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$LINUX_REV" && \
+    git -C /linux checkout -q --detach FETCH_HEAD && test "$(git -C /linux rev-parse HEAD)" = "$LINUX_REV"
+
+FROM tools AS llvm-source
+# llvmorg-22.1.8. Only lld is patched.
 ARG LLVM_REV=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-ARG UPSTREAM_REV
-WORKDIR /build
-# Fetch only the kernel port, guest userland and packaging tools.
-RUN git init -q /checkout && cd /checkout && \
-    git remote add origin https://github.com/pithings/unkernel.git && \
-    git config remote.origin.promisor true && git config remote.origin.partialclonefilter blob:none && \
-    git sparse-checkout set --no-cone /kernel/ /guest/ /include/ /js/core/ /gl/bridge/ /vk/ /va/ \
-        /package.json /LICENSE /LICENSE-MIT /THIRD-PARTY.md && \
-    git fetch --depth=1 --filter=blob:none origin "$UPSTREAM_REV" && \
-    git checkout -q --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = "$UPSTREAM_REV" && \
-    cp -a kernel guest include js gl vk va package.json LICENSE LICENSE-MIT THIRD-PARTY.md /build/
-RUN mkdir /llvm && curl -fsSL --retry 3 "https://codeload.github.com/llvm/llvm-project/tar.gz/${LLVM_REV}" | \
-    tar xz -C /llvm --strip-components=1 --wildcards '*/lld/*' '*/cmake/*' '*/libunwind/include/*' && \
-    cd /llvm && for patch in /build/kernel/patches/llvm/*.patch; do git apply "$patch"; done && \
+RUN git init -q /llvm && git -C /llvm remote add origin https://github.com/llvm/llvm-project.git && \
+    git -C /llvm sparse-checkout set lld cmake libunwind/include && \
+    git -C /llvm fetch --depth=1 --filter=blob:none origin "$LLVM_REV" && git -C /llvm checkout -q --detach FETCH_HEAD && \
+    test "$(git -C /llvm rev-parse HEAD)" = "$LLVM_REV" && rm -rf /llvm/.git
+
+FROM tools AS guest-tools
+COPY fetch-tools.sh /tmp/
+RUN sh /tmp/fetch-tools.sh
+
+# All source and tool downloads end here. The remaining stages run without a network.
+FROM llvm-source AS linker
+COPY patches/llvm /patches/llvm
+RUN --network=none cd /llvm && for patch in /patches/llvm/*.patch; do git apply "$patch" || exit 1; done && \
     cmake -S lld -B /lld -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm -DLLVM_INCLUDE_TESTS=OFF && \
+        -DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm -DLLVM_INCLUDE_TESTS=OFF -DCMAKE_CXX_FLAGS=-I/llvm/libunwind/include && \
     cmake --build /lld --target lld -j4
 
-FROM linker AS kernel
-RUN mkdir -p vendor/src vendor/toolchain/bin && \
-    for t in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do \
-        ln -s "/usr/lib/llvm-22/bin/$t" "vendor/toolchain/bin/$t"; done && \
-    ln -s /lld/bin/lld vendor/toolchain/bin/wasm-ld
-COPY cpu.c /build/cpu.c
-# Only the public struct is kernel-owned. The Go host keeps its caches
-# outside linear memory. Keep the allocation aligned for the kernel.
-RUN sed -i 's/^#define KW_CPU_SIZE .*/#define KW_CPU_SIZE 128/' include/kw_emu.h && \
-    clang --target=wasm64-unknown-unknown -O2 -ffreestanding -Iinclude -c cpu.c -o /build/cpu.o && llvm-ar rcs /build/libcpu.a /build/cpu.o
-# KWEMU is the upstream build variable for the CPU archive. Supply only the
-# Wasm-to-host adapter compiled above.
-ENV KWEMU=/build/libcpu.a KW_SMP=0 KW_RELEASE=1 JOBS=6
-RUN KBUILD_BUILD_VERSION="go-$(sha256sum cpu.o | cut -c1-12)" kernel/build.sh kernel
+FROM linux-source AS kernel
+WORKDIR /build
+COPY --from=linker /lld/bin/lld /lld/bin/lld
+COPY --from=guest-tools /opt/binaryen /opt/binaryen
+COPY patches/linux /build/patches/linux
+COPY include /build/include
+COPY cpu.c llvm-wrapper.py linux.sh roomette_defconfig /build/
+RUN --network=none bash linux.sh
 
-# Zig cross-compiles the static Linux programs in the initramfs.
-FROM kernel AS bundle
-RUN arch="$(uname -m)" && case "$arch" in \
-       aarch64) sha=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17;; \
-       x86_64) sha=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00;; esac && \
-    curl -fsSL --retry 3 "https://ziglang.org/download/0.16.0/zig-$arch-linux-0.16.0.tar.xz" -o /tmp/zig.tar.xz && \
-    echo "$sha  /tmp/zig.tar.xz" | sha256sum -c && mkdir /opt/zig && \
-    tar xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-ENV ZIG=/opt/zig/zig
-# The disk packer imports the Node disk reader. The guest ICD build also
-# compiles its test clients while producing the library for the initramfs.
-RUN git -C /checkout sparse-checkout add --no-cone /js/node/disk.ts /test/vk/guest/ && \
-    cp -a /checkout/js/node js/ && mkdir -p test/vk && cp -a /checkout/test/vk/guest test/vk/
-RUN kernel/build.sh datadisk && kernel/build.sh base
+FROM guest-tools AS boot
+WORKDIR /build
+COPY --from=linker /lld/bin/lld /usr/local/bin/ld.lld
+COPY guest /build/guest
+RUN --network=none bash guest/initramfs.sh
 
-COPY verify.mjs /build/verify.mjs
-RUN node verify.mjs vendor/build/bundle/unkernel.wasm
+FROM tools AS disk
+WORKDIR /build
+COPY datadisk.sh mke2fs.conf sparse.mjs /build/
+RUN --network=none sh datadisk.sh
+
+FROM tools AS bundle
+WORKDIR /build
+COPY --from=kernel /build/vmlinux.wasm .
+COPY --from=boot /build/base.cpio .
+COPY --from=disk /build/datadisk.gz .
+COPY bundle.mjs verify.mjs ./
+RUN --network=none node bundle.mjs && node verify.mjs roomette.wasm
 
 FROM scratch AS artifact
-COPY --from=bundle /build/LICENSE /build/LICENSE-MIT /build/THIRD-PARTY.md /
-COPY --from=bundle /build/vendor/build/bundle/unkernel.wasm /roomette.wasm
+COPY --from=bundle /build/roomette.wasm /

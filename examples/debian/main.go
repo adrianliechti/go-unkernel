@@ -124,10 +124,10 @@ func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 	return roomette.Disk{File: f, Size: (info.Size() + 511) &^ 511, ReadOnly: readOnly}, nil
 }
 
-// debianImage returns the root image published with the embedded kernel's
-// release. The first call downloads it and checks the pinned SHA-256.
+// This example pins its optional root disk independently of the kernel.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	tag, digest := roomette.Release()
+	const tag = "v0.2.0-261128-df6d726"
+	const digest = "220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9"
 	path := filepath.Join(dir, tag, "debian.erofs")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil

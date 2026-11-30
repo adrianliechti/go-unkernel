@@ -12,6 +12,12 @@ if (imports.some(i => i.name.startsWith("kw_host_jit_")) ||
     WebAssembly.Module.customSections(wasm, "unkernel.kernel.smp.kwpatch").length) {
     throw new Error("unexpected embedded emulator or SMP kernel");
 }
+if (imports.some(i => i.name.startsWith("wasm_driver_fb_") || i.name.startsWith("wasm_driver_virtio_"))) {
+    throw new Error("unexpected framebuffer or virtio display import in the headless kernel");
+}
+if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
+    throw new Error("unstripped built-in module metadata in the boot image");
+}
 for (const name of ["unkernel.initrd", "unkernel.datadisk", "unkernel.cmdline"]) {
     const sections = WebAssembly.Module.customSections(wasm, name);
     if (sections.length !== 1 || !sections[0].byteLength) throw new Error(`missing ${name}`);

@@ -1,6 +1,6 @@
 # Roomette
 
-Roomette runs a Linux guest inside a Go process. It embeds [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly, and compiles it to the host's machine code with a small compiler of its own. The guest runs unmodified ARM64 Linux programs, whose code the package also translates to the host's machine code itself. It is pure Go and assembly, with no cgo, hypervisor or helper process. It runs on ARM64 and x86-64 hosts.
+Roomette runs a Linux guest inside a Go process. It builds upstream Linux for WebAssembly using a kernel port maintained in this repository. The Go package compiles the embedded kernel to native code and translates unmodified ARM64 Linux programs to the host's instruction set. It runs on ARM64 and x86-64 hosts using Go and assembly, without cgo, a hypervisor or a helper process.
 
 ## Install
 
@@ -87,7 +87,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 ## Disks and Debian
 
-`Release` returns the upstream tag of the embedded kernel and the SHA-256 of the `debian.erofs` built for it. Download that image from `https://github.com/pithings/unkernel/releases/download/<tag>/debian.erofs`, verify it, and attach it read-only as the first disk.
+The Debian example pins its optional `debian.erofs` image and SHA-256 in [examples/debian/main.go](examples/debian/main.go). It downloads and verifies the image on first use and attaches it read-only as the first disk.
 
 The kernel carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
@@ -109,21 +109,21 @@ ext4 and its journal take the CRC32C of every block of metadata they write. The 
 
 ```sh
 go test ./...            # boots real guests
-task roomette:build      # rebuild bundle/ from its pinned upstream source
+task roomette:build      # rebuild bundle/roomette.wasm from source
 ```
 
-The task uses Docker, Git, `curl` and `jq`. It resolves the tag in `bundle/release.txt`, builds the patched Linux kernel against `tools/kernel/cpu.c`, and packages the base initramfs and ext4 template. The build checks the Wasm CPU imports and records the release's Debian image digest. Set `ROOMETTE_TAG` to build a different upstream release. Go builds and tests use the checked-in `bundle/roomette.wasm`.
+The task requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects. It applies Roomette's patches, compiles Linux, and builds the initramfs and ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundle. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
 
-## What comes from unkernel
+## Kernel and runtime ownership
 
 | Component | Where it lives |
 | --- | --- |
 | Guest CPU | This repo executes AArch64 user instructions. Its arm64 and amd64 translators handle common instructions in native code. Its Go interpreter handles the rest of the supported instruction set and can execute all user code when native translation is disabled. The kernel calls these through a small C adapter. The bundle builds without the upstream Zig emulator, `kwemu`. |
-| User MMU | This repo walks the four-level Sv48-style page tables for each guest address space, checks user read, write and execute permissions, caches translations in software TLBs, and reports faults. The upstream Linux port defines the page-table format. Linux owns the tables, maps pages, implements copy-on-write and handles the faults. |
+| User MMU | This repo walks the four-level Sv48-style page tables for each guest address space, checks user read, write and execute permissions, caches translations in software TLBs, and reports faults. The Linux port defines the page-table format. Linux owns the tables, maps pages, implements copy-on-write and handles the faults. |
 | Kernel execution | This repo compiles the kernel's Wasm to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Host-side networking uses gVisor. |
-| Linux and boot | Upstream unkernel supplies the `arch/wasm` port and its kernel patches, guest device drivers, CPU ABI, linker patches, base initramfs and disk packaging. Linux supplies syscalls, processes, signals, scheduling, filesystems and the guest TCP/IP stack. The Debian disk is an optional upstream release asset. |
+| Linux and boot | Roomette maintains the `arch/wasm` port, device and linker patches, CPU ABI, base initramfs, disk template and bundle writer under `tools/kernel/`. Upstream Linux supplies syscalls, processes, signals, scheduling, filesystems and the guest TCP/IP stack. |
 
-Building an application from this Go module uses the embedded Wasm. Rebuilding that Wasm fetches the pinned upstream sources. A separate local unkernel checkout is optional for both workflows.
+The port and boot files originate in [unkernel](https://github.com/pithings/unkernel) at `df6d726178d9f37b141a8f3af5f355cc36590f67`. Kernel builds use Roomette's copies. The Debian example can download a root filesystem from that release independently.
 
 ## The kernel
 
@@ -186,6 +186,16 @@ What it does not do yet:
 
 `ROOMETTE_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
 
+## Acknowledgements
+
+Thank you to Pooya Parsa and the unkernel contributors for making it possible to boot Linux as WebAssembly and run unmodified ARM64 programs inside it. Roomette builds on their kernel port, guest device drivers, linker patches and boot filesystem. Parts of Roomette’s Go interpreter also draw on the ARM64 instruction semantics in their `kwemu` emulator. [unkernel](https://github.com/pithings/unkernel)
+
+We also thank Joel Severin for the original linux-wasm port and linker work on which unkernel and Roomette build. [Joel Severin’s Linux port](https://github.com/joelseverin/linux/tree/wasm-7.0)
+
 ## License
 
-The kernel in `bundle/` is built here from the unkernel Linux port and contains GPL-2.0 Linux. The Go interpreter files adapted from upstream ISA semantics carry their source notices. See `bundle/LICENSE`, `bundle/LICENSE-MIT` and `bundle/THIRD-PARTY.md` for its terms and notices.
+Seven Go ARM64 interpreter files adapted from unkernel are licensed under GPL-2.0-or-later. They compile into the Roomette host on arm64 and amd64. Distributing a host binary that includes them brings the combined executable under the GPL, including its corresponding-source requirements. Roomette currently declares no project-wide license for its original Go and assembly code. [Interpreter source](internal/a64/interpreter.go) · [GPL version 2, sections 2 and 3](bundle/LICENSE)
+
+The embedded Linux kernel is GPL-2.0-only, with the Linux syscall exception for applications using its userspace interface. The guest CPU adapter and boot utilities carry GPL-2.0-or-later notices. The initramfs includes BusyBox under GPL version 2, and the static boot utility links musl and LLVM compiler-rt. [Linux licensing rules](https://docs.kernel.org/process/license-rules.html) · [BusyBox license](https://busybox.net/license.html) · [musl copyright](tools/kernel/guest/licenses/musl-COPYRIGHT) · [LLVM runtime license](tools/kernel/guest/licenses/compiler-rt-LICENSE.txt)
+
+The upstream MIT notice covers the components that unkernel identifies as MIT-licensed. [Component notices](bundle/THIRD-PARTY.md) · [Upstream MIT notice](bundle/LICENSE-MIT)

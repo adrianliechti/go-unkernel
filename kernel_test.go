@@ -37,7 +37,13 @@ func TestKernelPoweroff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	var console bytes.Buffer
-	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{"init": []byte("#!/bin/busybox sh\necho GO-GUEST-READY\nexec /bin/busybox poweroff -f\n")}})
+	// Timmy supplies its distro init in the boot layer. The kernel's initramfs
+	// unpacker needs the parent directory to exist when it installs that file.
+	files := map[string][]byte{
+		"init":                            []byte("#!/bin/busybox sh\n/kw/layer/usr/local/sbin/kw-init\nexec /bin/busybox poweroff -f\n"),
+		"kw/layer/usr/local/sbin/kw-init": []byte("#!/bin/busybox sh\necho GO-GUEST-READY\n"),
+	}
+	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
 	if err != nil || !strings.Contains(console.String(), "GO-GUEST-READY") {
 		t.Fatalf("boot: %v\n%s", err, console.String())
 	}
