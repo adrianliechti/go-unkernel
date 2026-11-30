@@ -10,7 +10,7 @@ Use Go 1.26 or later.
 go get github.com/adrianliechti/go-unkernel
 ```
 
-The embedded kernel adds about 11 MB to the executable.
+The embedded kernel and initramfs add about 9.3 MiB to the executable.
 
 ## Usage
 
@@ -109,36 +109,56 @@ ext4 and its journal take the CRC32C of every block of metadata they write. The 
 
 ```sh
 go test ./...            # boots real guests
-task unkernel:download   # update bundle/ to the latest unkernel release
+task unkernel:download   # rebuild bundle/ from its pinned upstream source
 ```
 
-The update task needs [Task](https://taskfile.dev), `curl` and `jq`. It checks the release archive against its published SHA-256 and rewrites `bundle/release.txt`, the pin that `Release` returns.
+The task uses Docker, Git, `curl` and `jq`. It resolves the tag in `bundle/release.txt`, builds the patched Linux kernel against `tools/kernel/cpu.c`, and packages the base initramfs and ext4 template. The build checks the Wasm CPU imports and records the release's Debian image digest. Set `UNKERNEL_TAG` to build a different upstream release. Go builds and tests use the checked-in bundle.
+
+## What comes from unkernel
+
+| Component | Where it lives |
+| --- | --- |
+| Guest CPU | This repo executes AArch64 user instructions. Its arm64 and amd64 translators handle common instructions in native code. Its Go interpreter handles the rest of the supported instruction set and can execute all user code when native translation is disabled. The kernel calls these through a small C adapter. The bundle builds without the upstream Zig emulator, `kwemu`. |
+| User MMU | This repo walks the four-level Sv48-style page tables for each guest address space, checks user read, write and execute permissions, caches translations in software TLBs, and reports faults. The upstream Linux port defines the page-table format. Linux owns the tables, maps pages, implements copy-on-write and handles the faults. |
+| Kernel execution | This repo compiles the kernel's Wasm to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Host-side networking uses gVisor. |
+| Linux and boot | Upstream unkernel supplies the `arch/wasm` port and its kernel patches, guest device drivers, CPU ABI, linker patches, base initramfs and disk packaging. Linux supplies syscalls, processes, signals, scheduling, filesystems and the guest TCP/IP stack. The Debian disk is an optional upstream release asset. |
+
+Building an application from this Go module uses the embedded Wasm. Rebuilding that Wasm fetches the pinned upstream sources. A separate local unkernel checkout is optional for both workflows.
 
 ## The kernel
 
-The kernel is one WebAssembly module of 19,000 functions. `Run` compiles all of it when it starts (`internal/wasm`), in one pass and without an intermediate form, which takes about 0.1 s on an Apple M4 and 0.3 s on a virtual machine with four cores of an AMD EPYC (Genoa). Nothing is kept between runs. A minimal guest has booted and powered off after 0.13 s and 0.34 s.
+`Run` compiles the kernel's WebAssembly module to host machine code at startup. Its compiler in `internal/wasm` emits code in one pass. Each run creates its own kernel instance.
 
 - The values of WebAssembly's operand stack stay in registers along straight code and go to the stack frame where paths meet and around calls. The integer locals that a function uses most, weighted by loop depth, have a register for the whole function.
 - Guest memory is 3 GiB at the start of an 8 GiB reservation of address space. No address that compiled code can form leaves the reservation, so no load or store is checked. In exchange, an out-of-bounds access by the kernel crashes the process with a Go fatal error instead of making `Run` return an error.
 - Every Linux task has a stack of compiled code of its own, and all of them run on one goroutine: the kernel's switch between tasks is a switch of stacks. A call of the host leaves the compiled code's stack for the goroutine's and comes back.
-- A function of the kernel can be made to ask the host before it runs (a hook), and the host may answer for it. That is how guest code and checksums get to the host.
+- The embedded kernel calls the host CPU through Wasm imports. Function hooks accelerate CRC32C and support older kernel images that export the guest CPU ABI.
 
 It compiles what the kernel uses and no more: one memory, one table, no tables of other types, no SIMD, no conversions between integers and floating point, at most one result. Anything else is an error when `Run` starts, not a wrong result. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
 
 ## Guest code
 
-unkernel runs guest programs on kwemu, an AArch64 emulator inside the kernel: it decodes their code, interprets it, and would compile what stays hot to WebAssembly for the host to compile again. `Run` does not let it. It translates guest code straight to the host's machine code instead (`internal/a64`), a block at a time, on AArch64 and x86-64 hosts:
+Linux supplies the user register frame, page tables and instruction budget through its `cpu_run` import. The Go host runs AArch64 user code on both supported host architectures. The translators in `internal/a64` compile guest instructions one block at a time.
 
 - A load or store first looks the guest address up in a table of the pages seen so far, and then runs on the host address. The table holds 262,144 pages, 1 GiB of the guest's memory at a time, and takes memory only for the part of it that is used.
 - A branch inside a page jumps to the translation of its target. Calls, returns and branches to another page go through a cache of where blocks start.
-- On AArch64 an instruction that only computes on registers is copied. The host has eight registers fewer for the guest than the guest has, so eight guest registers live in memory, and an instruction that names one loads or stores it around the copy. They are x11 to x18, the ones that code names least; the registers whose numbers the host needs for itself take the host registers that these leave free. Flags, floating point and AdvSIMD run on the processor itself.
+- On AArch64 the translator can copy supported instructions that only compute on registers. The host has eight registers fewer for the guest than the guest has, so eight guest registers live in memory, and an instruction that names one loads or stores it around the copy. They are x11 to x18, the ones that code names least; the registers whose numbers the host needs for itself take the host registers that these leave free. Flags, floating point and AdvSIMD run on the processor itself.
 - On x86-64 every instruction is rewritten. Eight of the guest's registers, the ones that code names most (x0 to x4, x8, x19 and the stack pointer), are in host registers; the others stay in memory. The guest's flags are kept as x86 flags. Floating point is SSE2's while the guest's FPCR is 0, and a result that the two architectures could disagree on (a NaN, a denormal, a conversion out of range) is not kept. AdvSIMD has translations for what C libraries, checksums and a Java virtual machine run most.
 - A translation does not depend on the address that the guest has the code at. Linux loads a program at another address in every process, and all of them run the one translation of each physical page.
-- A guest may store into a page that it also runs code from, as a program that compiles while it runs does all the time. The translator hears of the first such store and then lets the guest write as it likes. When code next runs from the page it compares the page with what the page's blocks were made from: the blocks whose own instructions changed are made again, and the others stay. `ic ivau` asks for the same look at code that the kernel wrote, and neither it nor the instructions that clean the data cache need kwemu.
+- A guest may store into a page that it also runs code from, as a program that compiles while it runs does all the time. The translator hears of the first such store and then lets the guest write as it likes. When code next runs from the page it compares the page with what the page's blocks were made from: the blocks whose own instructions changed are made again, and the others stay. `ic ivau` asks for the same look at code that the kernel wrote, and the next instruction fetch uses the updated code.
 
-kwemu stays the reference. The kernel's `kw_run` asks the host first (`native.go`), and the translator hands back, one instruction at a time, whatever it does not translate or cannot judge: an instruction outside its set, an access that the page tables do not plainly allow or forbid, a jump to where no code is. Three things it tells the kernel itself, in kwemu's words: a system call, a page fault on a load or store whose page is not there or does not allow it, and the end of a time slice, which it calls when the next block no longer fits. A budget below 4096 instructions, which is how a debugger single-steps, is still counted out exactly by kwemu.
+The Go interpreter executes instructions the native translator hands back, including floating-point and AdvSIMD operations that the host cannot execute directly. Both paths share the register frame, exclusive monitor and page-table format. They report system calls, faults, breakpoints, illegal instructions, alignment faults, interrupts and exhausted budgets to Linux. The interpreter completes the tail of a budget when a full native block would exceed it.
 
-On an Apple M4 and on a virtual machine with four cores of an AMD EPYC (Genoa):
+Timmy startup times on an Apple M4 Max, with a fresh data directory for every run, were measured from process launch. The cold column includes pulling the arm64 image. The previous runtime is `9dbf0440bcf6`, tested with the same cached images.
+
+| Workload and readiness check | Cold | Cached | Previous runtime, cached |
+| --- | ---: | ---: | ---: |
+| PostgreSQL 19.0, final server ready for connections | 10.98 s | 1.80–1.95 s | 2.33 s |
+| Elasticsearch 9.5.7, authenticated HTTPS cluster health green | 125.53 s | 96.98 s | 92.19 s |
+
+Each cell is one run except cached PostgreSQL on the new runtime, which was timed twice. Both runs answered `SELECT 1` through a published port within 2.03 s of launch.
+
+The following measurements were taken with the previous kernel bundle on an Apple M4 and a four-core AMD EPYC (Genoa) virtual machine.
 
 | Workload | M4 | EPYC |
 | --- | ---: | ---: |
@@ -153,18 +173,17 @@ On an Apple M4 and on a virtual machine with four cores of an AMD EPYC (Genoa):
 | `zstd -19` of 16 MB in loop-docker | 6.9 to 7.2 s | 21.5 to 22 s |
 | Elasticsearch 9.5 in loop-docker, until it has started | 56 to 58 s | 185 to 210 s |
 
-With `UNKERNEL_NATIVE=0` in the environment kwemu interprets everything, many times slower. That is the reference: `TestNative` boots the same guest both ways and compares what it prints. `TestNativeInstructions` does that with unkernel's own instruction tests, which hash the result of every form of an instruction; it needs their programs, built for AArch64 Linux, in the directory that `UNKERNEL_A64_TESTS` names.
+Set `UNKERNEL_NATIVE=0` to run all guest user instructions in the Go interpreter. `TestNative` compares an interpreted guest boot with a translated boot. Set `UNKERNEL_A64_TESTS` to a directory containing the upstream static AArch64 Linux instruction-test programs to run `TestNativeInstructions`.
 
 What it does not do yet:
 
 - macOS on AArch64 and Linux on x86-64 are tested. The Linux build for AArch64 passes its tests run inside a guest, where it also boots a guest of its own. The Windows builds and the macOS build for x86-64 compile and have never run, neither the kernel's compiler nor the translators.
 - A guest that makes machine code as it runs, such as a Java virtual machine, is still slow: Elasticsearch needs about a minute to start on the M4 and more than three on the EPYC, nearly all of it in translated code. All its threads share the guest's one CPU, the compiler's among them: with the first of the virtual machine's two compilers only (`-XX:TieredStopAtLevel=1` in `ES_JAVA_OPTS`) the start on the M4 takes 35 s. Its interpreter jumps through the cache of where blocks start for every bytecode, and the code that it makes and runs fills the translator's 96 MiB three times during a start, after which all translations are made again.
 - A system call still crosses from the kernel's compiled code into Go and from there into translated code, and the same way back. In a loop of nothing but system calls that is about a quarter of the time.
-- On AArch64, floating-point and AdvSIMD instructions that use no general register are copied without a check that they are allocated. A guest that executes an unallocated one stops the whole process with an illegal instruction, where kwemu would send the guest a signal. The x86-64 translator has no such gap: what it does not know is kwemu's.
-- On x86-64 most of the guest's registers are still in memory, every load and store costs about nine host instructions for the look-up of its address, and the AdvSIMD instructions that none of the workloads above ran still go to kwemu, one at a time. SHA-256 and AES run on the processor's own instructions for them where it has them, and go to kwemu where it does not. SHA-512, the instructions of SHA-3 and CRC-32 are worked out in general registers and by carry-less multiplication; SHA-1 always goes to kwemu.
+- On x86-64 most of the guest's registers are still in memory, every load and store costs about nine host instructions for the look-up of its address, and the AdvSIMD instructions that none of the workloads above ran run in the Go interpreter. SHA-256 and AES run on the processor's own instructions for them where it has them, and use the Go interpreter on other processors. SHA-512, the instructions of SHA-3 and CRC-32 are worked out in general registers and by carry-less multiplication; SHA-1 runs in the Go interpreter on x86-64.
 
 `UNKERNEL_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
 
 ## License
 
-The kernel in `bundle/` is built by the unkernel project and contains Linux, which is GPL-2.0. See `bundle/LICENSE`, `bundle/LICENSE-MIT` and `bundle/THIRD-PARTY.md` for its terms and notices.
+The kernel in `bundle/` is built here from the unkernel Linux port and contains GPL-2.0 Linux. The Go interpreter files adapted from upstream ISA semantics carry their source notices. See `bundle/LICENSE`, `bundle/LICENSE-MIT` and `bundle/THIRD-PARTY.md` for its terms and notices.

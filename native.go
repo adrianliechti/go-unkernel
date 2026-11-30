@@ -1,155 +1,91 @@
+//go:build arm64 || amd64
+
 package unkernel
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
+
+	"github.com/adrianliechti/go-unkernel/internal/a64"
 )
 
-// Run translates guest user code straight to the host's machine code
-// (internal/a64). kwemu, the emulator in the kernel, stays as the exact
-// reference: it gets every instruction that has no translation and every
-// access that the translated code cannot complete, one instruction at a time.
-//
-// The kernel reaches kwemu through a few exported functions (kw_emu.h). Run
-// has them ask the host first (wasm.Options.Hooks): kw_run, which runs user
-// code until it has an event for the kernel, and the functions that change
-// what translated code may assume about an address space.
-
-// declined is what kw_run's hook answers when kwemu is to run.
-const declined = ^uint64(0)
-
-// The fields of struct kw_cpu and the events of kw_run (kw_emu.h, ABI 3 and 4).
-const (
-	cpuPhysBase = 0
-	cpuPGD      = 8
-	cpuIRQ      = 16
-	cpuBudget   = 24
-	cpuICount   = 32
-
-	evBudget = 0
-)
-
-// nativeWanted says whether Run translates guest code itself, which it does
-// wherever it has a translator for the host. UNKERNEL_NATIVE=0 leaves all of
-// it to kwemu's interpreter instead: many times slower, and the reference
-// that the tests compare the translators with.
-func nativeWanted() bool {
-	return os.Getenv("UNKERNEL_NATIVE") != "0" && nativeAvailable()
-}
-
-// native is the host's side of kw_run.
+// Both execution paths use the register frame and event record owned by Linux.
 type native struct {
-	m      *machine
-	ram    []byte // the guest's memory
-	nested bool   // kwemu is running: its kw_run does not ask again
-	engine nativeEngine
-
-	steps, declined uint64
-	timed           bool          // UNKERNEL_NATIVE_STATS: measure the two below
-	began           time.Time     // when the tier was set up
-	guest           time.Duration // spent in kw_run: translated code and kwemu
+	ram     []byte
+	fast    *a64.Engine
+	ref     *a64.Interpreter
+	fullISA bool
+	steps   uint64
+	timed   bool
+	guest   time.Duration
+	began   time.Time
 }
 
-// A nativeEngine runs guest code. It is nil where the host has none.
-type nativeEngine interface {
-	// run executes user code and reports what to do next. fresh says
-	// that the kernel called kw_run for it.
-	run(cpu, regs uint32, fresh bool) nativeExit
-	setPGD(pgd uint64)
-	flush(start, end uint64) // end 0: everything
-	// stale says, once, that guest code changed without kwemu's
-	// hearing of it: kwemu has to look at what it decoded again before
-	// it runs anything.
-	stale() bool
-	close()
-}
+func nativeAvailable() bool { return a64.Available() }
 
-type nativeExit struct {
-	kind  uint32 // exitEvent, exitStep, exitDecline
-	event uint32
-	steps uint64 // exitStep: instructions for kwemu to run from regs.pc
-}
-
-const (
-	exitEvent   = iota // return event to the kernel
-	exitStep           // let kwemu run `steps` instructions, then go on
-	exitDecline        // let kwemu take over this call of kw_run
-)
-
-// newTier makes the host's side of kw_run for a guest with memory ram.
-func newTier(m *machine, ram []byte) (*native, error) {
-	n := &native{m: m, ram: ram, timed: os.Getenv("UNKERNEL_NATIVE_STATS") != "", began: time.Now()}
-	if n.engine = newNativeEngine(n); n.engine == nil {
-		return nil, errors.New("no engine for this host")
+func newTier(ram []byte) (*native, error) {
+	n := &native{ram: ram, fullISA: true, timed: os.Getenv("UNKERNEL_NATIVE_STATS") != "", began: time.Now()}
+	if os.Getenv("UNKERNEL_NATIVE") != "0" && nativeAvailable() {
+		size := a64.CodeSize
+		if mib, err := strconv.Atoi(os.Getenv("UNKERNEL_NATIVE_CODE")); err == nil {
+			size = mib << 20
+		}
+		var err error
+		n.fast, err = a64.New(ram, size)
+		if err != nil {
+			return nil, err
+		}
+		n.fast.Timed = n.timed
+		if os.Getenv("UNKERNEL_NATIVE_STATS") == "2" {
+			n.fast.Stats.StepWords = map[uint32]uint64{}
+		}
 	}
+	n.ref = a64.NewInterpreter(ram, n.fast)
 	return n, nil
 }
 
 func (n *native) close() {
-	if n == nil {
-		return
-	}
-	if n.engine != nil {
-		n.engine.close()
+	if n.fast != nil {
+		if n.timed {
+			reportNative(n.fast)
+		}
+		n.fast.Close()
 	}
 	if n.timed {
-		total := time.Since(n.began)
-		fmt.Fprintf(os.Stderr, "native: %d instructions stepped by kwemu, %d calls declined\n", n.steps, n.declined)
-		fmt.Fprintf(os.Stderr, "native: %.2f s in guest user code, %.2f s in the kernel and the host\n", n.guest.Seconds(), (total - n.guest).Seconds())
+		fmt.Fprintf(os.Stderr, "native: %d interpreted instructions, %.2f s in guest execution, %.2f s in kernel and host\n", n.steps, n.guest.Seconds(), (time.Since(n.began) - n.guest).Seconds())
 	}
 }
 
-func (n *native) u64(addr uint32) uint64      { return binary.LittleEndian.Uint64(n.ram[addr:]) }
-func (n *native) put64(addr uint32, v uint64) { binary.LittleEndian.PutUint64(n.ram[addr:], v) }
-
-// user is kw_run: the event for the kernel, or declined if kwemu is to run
-// instead, which it is whenever the host itself called kw_run for kwemu.
-func (n *native) user(cpu, regs uint32, kwemu func(cpu, regs uint32) uint32) uint64 {
-	if n.nested {
-		return declined
-	}
-	if !n.timed {
-		return n.run(cpu, regs, kwemu)
-	}
-	start := time.Now()
-	v := n.run(cpu, regs, kwemu)
-	n.guest += time.Since(start)
-	return v
+func (n *native) setISA(mask uint64) uint64 {
+	mask = n.ref.SetISA(mask)
+	n.fullISA = mask == a64.SupportedISA
+	return mask
 }
 
-// run alternates between the engine and kwemu until one of them has an
-// event for the kernel.
-func (n *native) run(cpu, regs uint32, kwemu func(cpu, regs uint32) uint32) uint64 {
-	// kwemu reports a pending interrupt and a spent budget itself.
-	if irq := uint32(n.u64(cpu + cpuIRQ)); n.u64(cpu+cpuBudget) == 0 || irq != 0 && binary.LittleEndian.Uint32(n.ram[irq:]) != 0 {
-		n.declined++
-		return declined
+func (n *native) run(cpu, regs uint32) uint64 {
+	if n.timed {
+		start := time.Now()
+		defer func() { n.guest += time.Since(start) }()
 	}
-	for fresh := true; ; fresh = false {
-		exit := n.engine.run(cpu, regs, fresh)
-		switch exit.kind {
-		case exitEvent:
-			return uint64(exit.event)
-		case exitDecline:
-			n.declined++
-			return declined
+	c := n.ram[uint64(cpu):][:64]
+	budget := func() uint64 { return binary.LittleEndian.Uint64(c[24:]) }
+	irq := binary.LittleEndian.Uint64(c[16:])
+	for {
+		limit := budget()
+		if n.fast != nil && n.fullISA && limit != 0 && limit <= 1<<63-1 && (irq == 0 || binary.LittleEndian.Uint32(n.ram[irq:]) == 0) {
+			steps, event := n.fast.Run(cpu, regs, false)
+			if event >= 0 {
+				return uint64(event)
+			}
+			limit = steps
 		}
-		// kwemu runs exactly the instructions asked for, or fewer if one
-		// of them has an event. Its budget is what stops it.
-		budget := n.u64(cpu + cpuBudget)
-		steps := min(exit.steps, budget)
-		n.put64(cpu+cpuBudget, steps)
-		n.nested = true
-		event := kwemu(cpu, regs)
-		n.nested = false
-		left := n.u64(cpu + cpuBudget)
-		n.steps += steps - left
-		budget -= steps - left
-		n.put64(cpu+cpuBudget, budget)
-		if event != evBudget || budget == 0 {
+		before := budget()
+		event := n.ref.Run(cpu, regs, limit)
+		n.steps += before - budget()
+		if event != 0 || budget() == 0 {
 			return uint64(event)
 		}
 	}

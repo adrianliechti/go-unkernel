@@ -96,7 +96,6 @@ func (r ram) WriteUint64Le(offset uint32, v uint64) bool {
 }
 
 type machine struct {
-	native   *native
 	mem      ram
 	disks    []Disk
 	unsynced []bool        // per disk: written since its last flush
@@ -122,9 +121,7 @@ func knownDevice(n string) bool {
 func (m *machine) device(name string, s []uint64) {
 	switch name {
 	case "kw_host_jit_caps":
-		// kwemu would compile hot code to Wasm modules for the host to
-		// compile again. This host translates guest code itself
-		// (native.go) and has kwemu only interpret what is left.
+		// Legacy kernel images query their optional Wasm JIT at startup.
 		s[0] = 0
 	case "kw_host_jit_free":
 	case "kw_host_jit_compile":

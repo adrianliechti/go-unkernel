@@ -20,6 +20,7 @@ type late struct {
 
 const (
 	lateMiss   = iota // an address is not in the table
+	lateIRQ           // a pending interrupt at block entry
 	lateBudget        // the budget does not cover the block
 	lateTaken         // a conditional branch is taken
 	lateChain         // the target's block is not known yet
@@ -1463,6 +1464,9 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 	t.b = e.bytes[:0]
 	code := e.ram[e.physBase+phys:]
 
+	t.mov(true, rax, slot(slotIRQ))
+	t.aluImm(xCmp, false, xm(rax, 0), 0)
+	t.late = append(t.late, late{kind: lateIRQ, at: t.jcc(ccNE), pc: pc})
 	// The block is charged in full before it runs.
 	t.aluImm(xSub, true, xr(xLeft), 1)
 	charge := len(t.b) - 1
@@ -1523,6 +1527,8 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 			t.exit(d)
 		case lateStep:
 			t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
+		case lateIRQ:
+			t.exit(exitDesc{kind: xEvent, pc: l.pc, inst: evInterrupt})
 		case lateBudget:
 			t.aluImm(xAdd, true, xr(xLeft), int32(t.n))
 			t.exit(exitDesc{kind: xBudget, pc: l.pc})

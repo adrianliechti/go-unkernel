@@ -21,6 +21,7 @@ const (
 
 const (
 	lateMiss   = iota // an address is not in the table
+	lateIRQ           // a pending interrupt at block entry
 	lateBudget        // the budget does not cover the block
 	lateTaken         // a conditional branch is taken
 	lateChain         // the target's block is not known yet
@@ -423,7 +424,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 		return ok, false
 	}
 	uses, ok := regOnly(inst)
-	if !ok {
+	if !ok || !hostRegisterOp(inst) {
 		return false, false
 	}
 	mark := t.pos()
@@ -451,6 +452,9 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 	t.w = e.words[:0]
 	code := e.ram[e.physBase+phys:]
 
+	t.loadSlot(rT0, slotIRQ)
+	t.ldrW(rT0, rT0, 0)
+	t.late = append(t.late, late{kind: lateIRQ, branch: t.cbnz(rT0), pc: pc})
 	// The block is charged in full before it runs.
 	charge := t.pos()
 	t.emit(0xd1000000 | rBudget<<5 | rBudget) // sub x29, x29, #n
@@ -516,6 +520,8 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 			t.exit(d)
 		case lateStep:
 			t.exit(exitDesc{kind: xStep, pc: l.pc, k: l.k})
+		case lateIRQ:
+			t.exit(exitDesc{kind: xEvent, pc: l.pc, inst: evInterrupt})
 		case lateBudget:
 			t.addImm(rBudget, rBudget, int64(t.n))
 			t.exit(exitDesc{kind: xBudget, pc: l.pc})

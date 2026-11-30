@@ -280,15 +280,14 @@ func TestWriteFault(t *testing.T) {
 	}
 }
 
-// A time slice ends when the next block does not fit in what is left of
-// it, without the reference; a budget that counts instructions is exact,
-// and the reference runs the ones that are left.
+// When the remaining budget is shorter than a native block, the interpreter
+// gets the exact number of instructions left.
 func TestBudget(t *testing.T) {
 	loop := []uint32{
 		0x91000400, // loop: add x0, x0, #1
 		0x91000421, // add x1, x1, #1
 		0x17fffffe} // b loop
-	for _, budget := range []uint64{sliceBudget, sliceBudget + 1000, 7} {
+	for _, budget := range []uint64{4095, 4096, 5096, 7} {
 		m := newMachine(t)
 		m.e.pgd = testPGD
 		at := m.phys(codeVA)
@@ -301,15 +300,8 @@ func TestBudget(t *testing.T) {
 		left := binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:])
 		count := binary.LittleEndian.Uint64(m.ram[testCPU+cpuICount:])
 		ran := m.reg(0) + m.reg(1) + m.reg(0) // two adds and a branch each turn, the branch with the first
-		switch {
-		case budget >= sliceBudget:
-			if event != evBudget || left != 0 || count == 0 || count > budget || budget-count >= maxBlock || m.pc() != codeVA {
-				t.Errorf("budget %d: event %d at %#x, %d left, %d counted", budget, event, m.pc(), left, count)
-			}
-		default:
-			if event >= 0 || left+count != budget || steps != left || steps == 0 {
-				t.Errorf("budget %d: event %d, %d left, %d counted, %d for the reference", budget, event, left, count, steps)
-			}
+		if count+left != budget || (event == evBudget && left != 0) || (event < 0 && (steps != left || steps == 0)) {
+			t.Errorf("budget %d: event %d at %#x, %d left, %d counted, %d for the interpreter", budget, event, m.pc(), left, count, steps)
 		}
 		if count != ran && count != ran-1 && count != ran+1 {
 			t.Errorf("budget %d: %d instructions counted, the registers say about %d", budget, count, ran)
@@ -612,9 +604,6 @@ func TestCacheInstructions(t *testing.T) {
 	f := m.jitPage().block(0)
 	if m.e.Stats.Why != [4]uint64{} {
 		t.Errorf("the reference was asked: %v", m.e.Stats.Why)
-	}
-	if !m.e.KwemuStale {
-		t.Error("IC IVAU left nothing for the reference to hear of")
 	}
 	m.start(codeVA)
 	if m.jitPage().block(0) != f {

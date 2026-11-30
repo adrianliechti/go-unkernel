@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// A guest prints the same on translated code as on kwemu's interpreter: integer and
+// A guest prints the same on translated code as on the Go interpreter: integer and
 // floating-point code, memory, pipes, processes and a checksum of each
 // result.
 func TestNative(t *testing.T) {
@@ -56,7 +56,7 @@ exec $B poweroff -f
 
 // The instruction tests of unkernel (test/guest/a64 there: one hash for each
 // form of an instruction over edge and random operands, flags and FPSR
-// included) print the same on translated code as on kwemu's interpreter. They are static
+// included) print the same on translated code as on the Go interpreter. They are static
 // AArch64 Linux programs that this repository does not carry: build them
 // with any AArch64 C compiler, as build.zig there does, and name their
 // directory in UNKERNEL_A64_TESTS.

@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/containers/gvisor-tap-vsock v0.9.1
+	golang.org/x/arch v0.28.0
 	golang.org/x/sys v0.50.0
 )
 

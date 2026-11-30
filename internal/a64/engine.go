@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -76,6 +77,7 @@ const (
 	slotFPCR   = 17 // the host's FPCR while guest code runs
 	slotExcl   = 16 // the exclusive monitor: address and size, or all ones
 	slotFlags  = 15 // amd64: the guest's flags as LAHF and SETO leave them
+	slotIRQ    = 12 // host address of the pending-interrupt word (or a constant zero)
 	slotPage   = 14 // the guest address of the page whose code is running
 )
 
@@ -256,11 +258,6 @@ const (
 
 	accessRead  = 0
 	accessWrite = 1
-
-	// A budget of this much or more is a time slice, which may end a few
-	// instructions early; a smaller one counts instructions, as a
-	// debugger's single step does, and ends exactly.
-	sliceBudget = 4096
 )
 
 type exitDesc struct {
@@ -309,7 +306,7 @@ type Stats struct {
 
 // An Engine runs the user code of one guest CPU.
 type Engine struct {
-	ram        []byte
+	pageTables
 	ramBase    uintptr
 	st         *state
 	code       []byte
@@ -324,14 +321,12 @@ type Engine struct {
 	hostState
 	resets uint64
 
-	physBase, pgd uint64
-	exclRef       uint64        // page whose exclusives are the reference's, or noPage
-	jcUsed        []uint32      // entries of jc that may hold something
-	tlbUsed       []uint32      // and of tlb
-	xtab          [xSize]xEntry // executable pages of the current mappings
-	xUsed         []uint32      // entries of xtab that may hold something
-	ran           [1 << 10]uint64
-	ranUsed       []uint16 // words of ran that are not zero
+	jcUsed  []uint32      // entries of jc that may hold something
+	tlbUsed []uint32      // and of tlb
+	xtab    [xSize]xEntry // executable pages of the current mappings
+	xUsed   []uint32      // entries of xtab that may hold something
+	ran     [1 << 10]uint64
+	ranUsed []uint16 // words of ran that are not zero
 
 	// fault is the page fault that fill found the access of an exit to
 	// be, if faulted is set: the kernel gets it as the reference would
@@ -339,11 +334,6 @@ type Engine struct {
 	faulted     bool
 	faultAccess uint32
 	faultAddr   uint64
-
-	// KwemuStale says that code changed, or that the guest said so,
-	// without the reference's hearing of it: before it next runs an
-	// instruction it has to be told to look at its decoded code again.
-	KwemuStale bool
 
 	Stats Stats
 	Timed bool // measure the durations of Stats, which itself takes time
@@ -359,9 +349,9 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{ram: ram, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e := &Engine{pageTables: pageTables{ram: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.Stats.Steps = map[uint32]uint64{}
-	e.pgd, e.exclRef = noPage, noPage
+	e.pgd, e.st.pre[slotExcl] = noPage, noPage
 	// The tables are large, so that a guest with much memory in use and
 	// much code finds what it looks for, and most of them is never
 	// touched: memory that is still zero is empty everywhere but in the
@@ -486,7 +476,13 @@ func (e *Engine) Flush(start, end uint64) {
 	}
 }
 
-func (e *Engine) u64(addr uint64) uint64 { return binary.LittleEndian.Uint64(e.ram[addr:]) }
+// Both guest execution paths walk the same Linux-owned four-level tables.
+type pageTables struct {
+	ram           []byte
+	physBase, pgd uint64
+}
+
+func (e *pageTables) u64(addr uint64) uint64 { return binary.LittleEndian.Uint64(e.ram[addr:]) }
 
 const (
 	pteV = 1 << iota
@@ -501,7 +497,7 @@ const (
 
 // walk translates a guest address for an access that the page tables allow
 // as they are. Whatever it refuses, the reference decides.
-func (e *Engine) walk(va uint64, need uint64) (ppn uint64, ok bool) {
+func (e *pageTables) walk(va uint64, need uint64) (ppn uint64, ok bool) {
 	ppn, how := e.walkHow(va, need)
 	return ppn, how == walkOK
 }
@@ -516,14 +512,14 @@ const (
 // walkHow is walk, and says of an address that it does not translate
 // whether that is the page fault that the kernel expects to mend: an entry
 // that is not valid, or a page without what the access needs.
-func (e *Engine) walkHow(va uint64, need uint64) (ppn uint64, how int) {
-	if va>>48 != 0 {
+func (e *pageTables) walkHow(va uint64, need uint64) (ppn uint64, how int) {
+	if va>>48 != 0 || len(e.ram) < 4096 {
 		return 0, walkOdd
 	}
 	table := e.pgd
 	for level := 3; ; level-- {
 		at := e.physBase + table + (va>>(12+9*uint(level))&511)*8
-		if at+8 > uint64(len(e.ram)) || at < e.physBase {
+		if at < e.physBase || at > uint64(len(e.ram))-8 {
 			return 0, walkOdd
 		}
 		pte := e.u64(at)
@@ -533,9 +529,9 @@ func (e *Engine) walkHow(va uint64, need uint64) (ppn uint64, how int) {
 		ppn = pte >> 10 & (1<<44 - 1)
 		if level == 0 {
 			switch {
-			case e.physBase+ppn<<12+1<<12 > uint64(len(e.ram)):
+			case e.physBase > uint64(len(e.ram))-4096 || ppn<<12 > uint64(len(e.ram))-4096-e.physBase:
 				return 0, walkOdd
-			case pte&need != need:
+			case pte&need != need || pte&(pteR|pteW) == pteW:
 				return 0, walkFault
 			}
 			return ppn, walkOK
@@ -578,7 +574,7 @@ func (e *Engine) xput(vpn, ppn uint64) {
 	e.ran[word] |= bit
 }
 
-func (e *Engine) pageBytes(ppn uint64) []byte {
+func (e *pageTables) pageBytes(ppn uint64) []byte {
 	return e.ram[e.physBase+ppn<<12:][:1<<12]
 }
 
@@ -664,14 +660,12 @@ func (e *Engine) revalidate(pg *page, now []byte) {
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
 	copy(pg.was, now)
-	e.KwemuStale = true
 }
 
 // icache is IC IVAU of va: the guest says that there is new code at va,
 // which need not have got there by a store that came by here. The kernel
 // may have written it, and counts on the guest to say so.
 func (e *Engine) icache(va uint64) {
-	e.KwemuStale = true
 	if ppn, ok := e.walk(va, pteV|pteU); ok {
 		if pg := e.pages[ppn]; pg != nil {
 			e.loosen(pg)
@@ -810,15 +804,6 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	}
 	need := uint64(pteV | pteR | pteU | pteA)
 	if !m.store {
-		if e.exclRef == vpn {
-			// The reference has to see the load exclusive that the
-			// guest runs next (below); it sets its monitor, and
-			// this sets the one that translated code looks at.
-			if m.excl {
-				e.st.pre[slotExcl] = exclKey(va, m.total)
-			}
-			return false
-		}
 		ppn, how := e.walkHow(va, need)
 		switch {
 		case how == walkOK:
@@ -842,40 +827,16 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		return false
 	}
 	if how != walkOK {
-		if !m.excl || e.exclRef == vpn {
-			return false
-		}
-		// A store exclusive whose monitor holds needs the kernel to
-		// make the page writable. Only the reference can ask for
-		// that, and its monitor is not set, because the load ran
-		// here. So the store fails, and the load that the guest tries
-		// next is the reference's.
-		e.exclRef = vpn
-		e.st.pre[slotExcl] = noPage
-		if t.rtag == vpn {
-			t.rtag = noPage
-		}
-		return true
+		return false
 	}
 	if pg := e.pages[ppn]; pg != nil {
-		// A store into a page with code: from here on the guest
-		// stores into it as it likes, and what it did is looked at
-		// when code next runs from the page. The reference makes
-		// this first store, so that it sees it too; its own code
-		// never has an exclusive or atomic one's place in a sequence.
-		tight := !pg.loose
-		e.loosen(pg)
-		if tight && !m.excl && inst&0x3f200c00 != 0x38200000 && inst&0x3f000000 != 0x08000000 {
+		// Leave the current block before a first store into translated
+		// code. The interpreter shares this CPU's exclusive monitor.
+		if !pg.loose {
+			e.loosen(pg)
 			return false
 		}
-		if tight {
-			e.KwemuStale = true // the store that the reference does not make
-		}
-		known := false
-		for _, v := range pg.writable {
-			known = known || v == vpn
-		}
-		if !known {
+		if !slices.Contains(pg.writable, vpn) {
 			pg.writable = append(pg.writable, vpn)
 		}
 	}
@@ -913,10 +874,17 @@ func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 	}
 	budget := e.u64(uint64(cpu) + cpuBudget)
 	st.pre[slotBudget] = budget
+	irq := e.u64(uint64(cpu) + 16)
+	// Slot zero stays zero and supplies the value for a null IRQ pointer.
+	st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.pre[0])))
+	if irq != 0 {
+		word := e.ram[irq:][:4]
+		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&word[0])))
+	}
 	e.syncIn(regs)
 	if fresh {
 		// Every return from the kernel clears the monitor.
-		st.pre[slotExcl], e.exclRef = noPage, noPage
+		st.pre[slotExcl] = noPage
 	}
 	st.pre[slotRegs] = uint64(e.ramBase) + uint64(regsAt)
 	pc := binary.LittleEndian.Uint64(regs[regPC:])
@@ -974,10 +942,7 @@ run:
 				case xICache:
 					e.icache(st.pre[slotAux])
 				case xBudget:
-					if budget >= sliceBudget {
-						// The slice ends here, a block short: the
-						// kernel looks at its timers and interrupts,
-						// and the block runs with the next one.
+					if st.pre[slotBudget] == 0 {
 						e.Stats.Slices++
 						event = evBudget
 						break run
@@ -1019,9 +984,6 @@ run:
 	binary.LittleEndian.PutUint64(regs[regPC:], pc)
 	left := st.pre[slotBudget]
 	spent := budget - left
-	if event == evBudget {
-		left = 0 // what the kernel finds after this event
-	}
 	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuBudget:], left)
 	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuICount:], e.u64(uint64(cpu)+cpuICount)+spent)
 	if event >= 0 {
@@ -1039,8 +1001,8 @@ run:
 		}
 		return 0, event
 	}
-	// Of several instructions only the first can be a store: translate.
-	e.noteStep(pc, regs)
+	// Record the opcode the interpreter will execute.
+	e.noteStep(pc)
 	return steps, -1
 }
 
@@ -1084,8 +1046,8 @@ func (e *Engine) link(id uint64) {
 	e.Stats.Links++
 }
 
-// noteStep prepares for the reference running the instruction at pc.
-func (e *Engine) noteStep(pc uint64, regs []byte) {
+// noteStep counts the instructions that leave translated code.
+func (e *Engine) noteStep(pc uint64) {
 	if pc&3 != 0 {
 		return
 	}
@@ -1095,42 +1057,11 @@ func (e *Engine) noteStep(pc uint64, regs []byte) {
 		return
 	}
 	inst := binary.LittleEndian.Uint32(e.pageBytes(ppn)[pc&0xfff:])
-	if pg := e.pages[ppn]; pg != nil && pg.loose {
-		// The guest stores into this page as it likes, and the
-		// reference, which runs code from it now, saw none of it.
-		e.KwemuStale = true
-	}
 	e.Stats.Steps[stepClass(inst)]++
 	if e.Stats.StepWords != nil && len(e.Stats.StepWords) < 1<<16 {
 		e.Stats.StepWords[inst&^0x3ff]++
 	}
-	// Its stores are not seen here, so a page it may write to is loose
-	// from now on. Only the load and store group and DC ZVA write memory.
-	var va, size uint64
-	switch {
-	case inst&0xffffffe0 == 0xd50b7520: // ic ivau: the guest changed code there
-		va, size = e.reg(regs, uint8(inst&31)), 1
-	case inst>>25&5 == 4 || inst&0xffffffe0 == 0xd50b7420:
-		if m, ok := access(inst); ok {
-			if !m.store {
-				return
-			}
-			va, size = e.address(regs, m, pc), uint64(m.total)
-		} else {
-			// Exclusive pairs and AdvSIMD structures reach at most
-			// 64 bytes from their base register.
-			va, size = e.reg(regs, uint8(inst>>5&31)), 64
-		}
-	default:
-		return
-	}
-	for _, a := range [...]uint64{va, va + size - 1} {
-		if ppn, ok := e.walk(a, pteV|pteU); ok {
-			if pg := e.pages[ppn]; pg != nil {
-				e.loosen(pg)
-			}
-		}
-	}
+
 }
 
 // stepClass names the kind of an instruction left to the reference.

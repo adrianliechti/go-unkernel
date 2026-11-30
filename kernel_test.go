@@ -6,10 +6,30 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/go-unkernel/internal/wasm"
 )
+
+// Legacy bundles also boot through compatibility hooks. Check the embedded
+// artifact separately so replacing it with an upstream release fails tests.
+func TestBundleUsesHostCPU(t *testing.T) {
+	mod, err := wasm.Decode(Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
+		return i.Module == "unkernel" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
+	}) {
+		t.Fatal("the bundled kernel must import the host CPU")
+	}
+	if _, ok := mod.Exports["kw_debug_run_ref"]; ok {
+		t.Fatal("the bundled kernel contains the upstream reference interpreter")
+	}
+}
 
 func TestKernelPoweroff(t *testing.T) {
 	if testing.Short() {

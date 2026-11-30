@@ -278,6 +278,11 @@ func Run(parent context.Context, c Config) error {
 		t.Switch(to, prev)
 		return false
 	}
+	tier, err := newTier(mem)
+	if err != nil {
+		return fmt.Errorf("guest CPU: %w", err)
+	}
+	defer tier.close()
 	var imports func(module, name string, ft wasm.FuncType) wasm.HostFunc
 	resolve := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
 		return timed(name, imports(module, name, ft))
@@ -287,6 +292,16 @@ func Run(parent context.Context, c Config) error {
 			return nil
 		}
 		if module == "unkernel" {
+			switch name {
+			case "cpu_run":
+				return adapt(ft, func(s []uint64) { s[0] = tier.run(uint32(s[0]), uint32(s[1])) })
+			case "cpu_flush":
+				return adapt(ft, func(s []uint64) { tier.ref.Flush(s[1], s[2]) })
+			case "cpu_clear":
+				return adapt(ft, func(s []uint64) { tier.ref.ClearReservation() })
+			case "cpu_set_isa":
+				return adapt(ft, func(s []uint64) { s[0] = tier.setISA(s[1]) })
+			}
 			if !knownDevice(name) {
 				return nil
 			}
@@ -346,73 +361,51 @@ func Run(parent context.Context, c Config) error {
 		return adapt(ft, func(s []uint64) { s[0] = uint64(w.call(name, s)) })
 	}
 
-	// The host translates guest code itself (native.go): the kernel's
-	// kw_run asks it before kwemu, the emulator in the kernel, and it
-	// hears of every change to an address space. Without it kwemu
-	// interprets everything.
+	// Older kernel images call an exported CPU ABI. Their entry points
+	// use the same host CPU as the imports in the embedded kernel.
 	hooks := map[string]wasm.HookFunc{}
 	export := func(name string) (int, bool) {
 		e, ok := mod.Exports[name]
 		return int(e.Index), ok && e.Kind == wasm.KindFunc
 	}
-	if nativeWanted() {
-		kwRun, ok := export("kw_run")
-		if !ok {
-			return errors.New("kernel does not export kw_run")
+	hostCPU := false
+	for _, imp := range mod.Imports {
+		if imp.Module == "unkernel" && imp.Name == "cpu_run" {
+			hostCPU = true
+			break
 		}
-		tier, err := newTier(m, mem)
-		if err != nil {
-			return fmt.Errorf("native tier: %w", err)
+	}
+	if !hostCPU {
+		if _, ok := export("kw_run"); !ok {
+			return errors.New("kernel has no guest CPU entry point")
 		}
-		defer tier.close()
-		m.native = tier
-		kwFlushAll, ok := export("kw_flush_tlb_all")
-		if !ok {
-			return errors.New("kernel does not export kw_flush_tlb_all")
-		}
-		// kwemu keeps what it decoded of the guest's code and learns
-		// that code changed from the stores and the IC IVAU that it
-		// runs itself, and from flushes. The translator runs most of
-		// those without it, and says when one of them concerned code
-		// (stale). A flush of everything, which is the host's own
-		// then and not the kernel's, makes kwemu compare all it
-		// decoded with the guest's memory before it runs it again.
-		quiet := false
-		refresh := func(t *wasm.Task, cpu uint32) {
-			if !tier.engine.stale() {
-				return
-			}
-			quiet = true
-			_, err := t.Call(kwFlushAll, uint64(cpu))
-			quiet = false
-			if err != nil {
-				panic(err)
+		replace := func(name string, f func([]uint64)) {
+			if _, ok := export(name); ok {
+				hooks[name] = wasm.HookFunc{CanReturn: true, Func: func(_ *wasm.Task, a []uint64) bool {
+					f(a)
+					return true
+				}}
 			}
 		}
-		hooks["kw_run"] = wasm.HookFunc{CanReturn: true, Func: func(t *wasm.Task, a []uint64) bool {
-			v := tier.user(uint32(a[0]), uint32(a[1]), func(cpu, regs uint32) uint32 {
-				refresh(t, cpu)
-				event, err := t.Call(kwRun, uint64(cpu), uint64(regs))
-				if err != nil {
-					panic(err)
-				}
-				return uint32(event)
-			})
-			if v == declined {
-				refresh(t, uint32(a[0]))
-				return false
-			}
-			a[0] = v
-			return true
-		}}
-		hooks["kw_set_pgd"] = wasm.HookFunc{Func: func(_ *wasm.Task, a []uint64) bool { tier.engine.setPGD(a[1]); return false }}
-		hooks["kw_flush_tlb_all"] = wasm.HookFunc{Func: func(*wasm.Task, []uint64) bool {
-			if !quiet {
-				tier.engine.flush(0, 0)
-			}
-			return false
-		}}
-		hooks["kw_flush_tlb_range"] = wasm.HookFunc{Func: func(_ *wasm.Task, a []uint64) bool { tier.engine.flush(a[1], a[2]); return false }}
+		reset := func([]uint64) {
+			tier.ref.ClearReservation()
+			tier.ref.Flush(0, 0)
+		}
+		replace("kw_run", func(a []uint64) { a[0] = tier.run(uint32(a[0]), uint32(a[1])) })
+		replace("kw_cpu_init", func(a []uint64) {
+			clear(mem[uint32(a[0]):][:72])
+			tier.setISA(^uint64(0))
+			reset(a)
+		})
+		replace("kw_set_pgd", func(a []uint64) {
+			binary.LittleEndian.PutUint64(mem[uint32(a[0])+8:], a[1])
+			reset(a)
+		})
+		replace("kw_clear_reservation", func([]uint64) { tier.ref.ClearReservation() })
+		replace("kw_flush_tlb_all", func([]uint64) { tier.ref.Flush(0, 0) })
+		replace("kw_flush_tlb_range", func(a []uint64) { tier.ref.Flush(a[1], a[2]) })
+		replace("kw_set_isa", func(a []uint64) { a[0] = tier.setISA(a[1]) })
+		replace("kw_host_reset", reset)
 	}
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
@@ -442,15 +435,13 @@ func Run(parent context.Context, c Config) error {
 	if !ok1 || !ok2 || !ok3 {
 		return errors.New("kernel is missing its scheduler exports")
 	}
-	if m.native != nil {
-		// The layouts of struct kw_cpu and struct kw_regs are the ABI's.
-		version, ok := inst.Func("kw_abi_version")
-		if !ok {
-			return errors.New("kernel does not export kw_abi_version")
-		}
-		if v, err := inst.NewTask().Call(version); err != nil || uint32(v) != 3 && uint32(v) != 4 {
-			return fmt.Errorf("kwemu ABI %d is not one this host knows (%v)", uint32(v), err)
-		}
+	// Validate the register and event layouts before Linux starts.
+	version, ok := inst.Func("kw_abi_version")
+	if !ok {
+		return errors.New("kernel does not export kw_abi_version")
+	}
+	if v, err := inst.NewTask().Call(version); err != nil || uint32(v) != 3 && uint32(v) != 4 {
+		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq = uint32(irq)
 	first := inst.NewTask()

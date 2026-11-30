@@ -2,8 +2,10 @@ package a64
 
 import (
 	"encoding/binary"
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
 	"unsafe"
+
+	"github.com/adrianliechti/go-unkernel/internal/jitmem"
+	"golang.org/x/sys/cpu"
 )
 
 // The AArch64 host: what the engine needs from the code generator besides
@@ -11,6 +13,48 @@ import (
 
 // hostOK says whether the processor has what the translations use: any does.
 func hostOK() bool { return true }
+
+// Only allocated register instructions supported by this processor may be
+// copied into a translated block. The Go interpreter implements optional
+// guest extensions even on processors without the corresponding hardware.
+func hostRegisterOp(i uint32) bool {
+	if i>>25&7 != 7 {
+		if i&0x1fe0e000 == 0x1ac04000 {
+			return cpu.ARM64.HasCRC32
+		}
+		return true
+	}
+	if i>>24 == 0xce {
+		switch {
+		case i&0xfffffc00 == 0xcec08000:
+			return cpu.ARM64.HasSHA512
+		case i&0xffe0f000 == 0xce608000:
+			if i>>10&3 == 3 {
+				return cpu.ARM64.HasSHA3
+			}
+			return cpu.ARM64.HasSHA512
+		case i&0xffc08000 == 0xce000000, i&0xffe00000 == 0xce800000:
+			return cpu.ARM64.HasSHA3
+		default:
+			return false
+		}
+	}
+	ins, err := decodeInstruction(i)
+	if err != nil {
+		return false
+	}
+	switch ins.Op.String() {
+	case "AESE", "AESD", "AESMC", "AESIMC":
+		return cpu.ARM64.HasAES
+	case "SHA1C", "SHA1M", "SHA1P", "SHA1SU0", "SHA1SU1", "SHA1H":
+		return cpu.ARM64.HasSHA1
+	case "SHA256H", "SHA256H2", "SHA256SU0", "SHA256SU1":
+		return cpu.ARM64.HasSHA2
+	case "PMULL", "PMULL2":
+		return i>>22&3 != 3 || cpu.ARM64.HasPMULL
+	}
+	return true
+}
 
 // hostState is the generator's part of an Engine.
 type hostState struct {

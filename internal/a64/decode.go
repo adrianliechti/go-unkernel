@@ -99,7 +99,7 @@ func decodeMem(inst uint32) (m memOp, ok bool) {
 			if !load {
 				return m, false // unpredictable
 			}
-			m.wback = false // as kwemu: the loaded value stays
+			m.wback = false // the loaded value stays
 		}
 		return m, true
 

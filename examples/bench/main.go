@@ -33,7 +33,7 @@ type workload struct {
 }
 
 var workloads = []workload{
-	// User code: these run almost entirely on kwemu.
+	// These workloads spend most of their time in guest user code.
 	{"cpu", "loop", 0, `i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done`},
 	{"cpu", "sort", 0, `$B seq 100000 | $B sort -r > /dev/null`},
 	{"cpu", "gzip", 0, `$B seq 250000 | $B gzip | $B gunzip > /dev/null`},
