@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package unkernel
+package roomette
 
 import (
 	"bytes"
@@ -13,11 +13,12 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
-	"github.com/adrianliechti/go-unkernel/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The guest has 3 GiB of memory at the start of 8 GiB of address space. The
@@ -158,7 +159,12 @@ func Run(parent context.Context, c Config) error {
 	defer cancel()
 	mod, err := wasm.Decode(c.Kernel)
 	if err != nil {
-		return fmt.Errorf("unkernel: %w", err)
+		return fmt.Errorf("roomette: %w", err)
+	}
+	if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
+		return i.Module == "unkernel" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
+	}) {
+		return errors.New("kernel is missing the host CPU import")
 	}
 	initrd, err := Section(c.Kernel, "unkernel.initrd")
 	if err != nil {
@@ -177,11 +183,11 @@ func Run(parent context.Context, c Config) error {
 	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", "console=hvc0 rdinit=/init quiet"},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
-	// UNKERNEL_NATIVE_STATS also says how long the kernel's calls of the
+	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
 	// host took, by name: the idle loop is poll_oneoff, the disks are
 	// wasm_driver_block_submit.
 	var spent map[string]*hostTime
-	if os.Getenv("UNKERNEL_NATIVE_STATS") != "" {
+	if os.Getenv("ROOMETTE_NATIVE_STATS") != "" {
 		spent = map[string]*hostTime{}
 		m.diskTime = make([][3]hostTime, len(c.Disks))
 		defer reportHostTime(spent, m.diskTime)
@@ -267,7 +273,7 @@ func Run(parent context.Context, c Config) error {
 				panic(err)
 			}
 		} else if to == nil {
-			panic(fmt.Sprintf("unkernel switched to unknown task %#x", next))
+			panic(fmt.Sprintf("guest kernel switched to unknown task %#x", next))
 		}
 		// The stack that this runs on is free only once the other runs.
 		if uint32(a[3]) == 0 {
@@ -361,56 +367,11 @@ func Run(parent context.Context, c Config) error {
 		return adapt(ft, func(s []uint64) { s[0] = uint64(w.call(name, s)) })
 	}
 
-	// Older kernel images call an exported CPU ABI. Their entry points
-	// use the same host CPU as the imports in the embedded kernel.
-	hooks := map[string]wasm.HookFunc{}
-	export := func(name string) (int, bool) {
-		e, ok := mod.Exports[name]
-		return int(e.Index), ok && e.Kind == wasm.KindFunc
-	}
-	hostCPU := false
-	for _, imp := range mod.Imports {
-		if imp.Module == "unkernel" && imp.Name == "cpu_run" {
-			hostCPU = true
-			break
-		}
-	}
-	if !hostCPU {
-		if _, ok := export("kw_run"); !ok {
-			return errors.New("kernel has no guest CPU entry point")
-		}
-		replace := func(name string, f func([]uint64)) {
-			if _, ok := export(name); ok {
-				hooks[name] = wasm.HookFunc{CanReturn: true, Func: func(_ *wasm.Task, a []uint64) bool {
-					f(a)
-					return true
-				}}
-			}
-		}
-		reset := func([]uint64) {
-			tier.ref.ClearReservation()
-			tier.ref.Flush(0, 0)
-		}
-		replace("kw_run", func(a []uint64) { a[0] = tier.run(uint32(a[0]), uint32(a[1])) })
-		replace("kw_cpu_init", func(a []uint64) {
-			clear(mem[uint32(a[0]):][:72])
-			tier.setISA(^uint64(0))
-			reset(a)
-		})
-		replace("kw_set_pgd", func(a []uint64) {
-			binary.LittleEndian.PutUint64(mem[uint32(a[0])+8:], a[1])
-			reset(a)
-		})
-		replace("kw_clear_reservation", func([]uint64) { tier.ref.ClearReservation() })
-		replace("kw_flush_tlb_all", func([]uint64) { tier.ref.Flush(0, 0) })
-		replace("kw_flush_tlb_range", func(a []uint64) { tier.ref.Flush(a[1], a[2]) })
-		replace("kw_set_isa", func(a []uint64) { a[0] = tier.setISA(a[1]) })
-		replace("kw_host_reset", reset)
-	}
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
 	// function this expects computes its own.
-	if fn, ok := export(crcExport); ok && fn >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[fn]]) {
+	hooks := map[string]wasm.HookFunc{}
+	if e, ok := mod.Exports[crcExport]; ok && e.Kind == wasm.KindFunc && int(e.Index) >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[e.Index]]) {
 		hooks[crcExport] = wasm.HookFunc{CanReturn: true, Arg: 2, AtLeast: crcHostBytes, Func: func(_ *wasm.Task, a []uint64) bool {
 			if a[2] < crcHostBytes || a[1] > math.MaxUint32 || a[2] > math.MaxUint32 {
 				return false
@@ -426,7 +387,7 @@ func Run(parent context.Context, c Config) error {
 
 	inst, err = wasm.Instantiate(mod, wasm.Options{Memory: mem, Import: resolve, Hooks: hooks})
 	if err != nil {
-		return fmt.Errorf("compile unkernel: %w", err)
+		return fmt.Errorf("compile guest kernel: %w", err)
 	}
 	defer inst.Close()
 	start, ok1 := inst.Func("_start")
@@ -440,7 +401,7 @@ func Run(parent context.Context, c Config) error {
 	if !ok {
 		return errors.New("kernel does not export kw_abi_version")
 	}
-	if v, err := inst.NewTask().Call(version); err != nil || uint32(v) != 3 && uint32(v) != 4 {
+	if v, err := inst.NewTask().Call(version); err != nil || uint32(v) != 4 {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq = uint32(irq)

@@ -11,7 +11,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/jitmem"
 )
 
 // Offsets in struct kw_cpu and struct kw_regs (kw_emu.h).

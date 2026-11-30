@@ -1,9 +1,9 @@
-package unkernel
+package roomette
 
 import (
 	"hash/crc32"
 
-	"github.com/adrianliechti/go-unkernel/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The kernel computes CRC32C, which ext4 and its journal take of every block

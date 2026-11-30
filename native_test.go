@@ -1,4 +1,4 @@
-package unkernel
+package roomette
 
 import (
 	"bytes"
@@ -33,13 +33,13 @@ i=0; while [ $i -lt 20 ]; do $B true; i=$((i+1)); done; echo "spawned $i"
 exec $B poweroff -f
 `
 	boot := func(native string) string {
-		t.Setenv("UNKERNEL_NATIVE", native)
+		t.Setenv("ROOMETTE_NATIVE", native)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		var console bytes.Buffer
 		err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
 		if err != nil {
-			t.Fatalf("UNKERNEL_NATIVE=%q: %v\n%s", native, err, console.String())
+			t.Fatalf("ROOMETTE_NATIVE=%q: %v\n%s", native, err, console.String())
 		}
 		// The kernel's own last line has a time in it.
 		out, _, _ := strings.Cut(console.String(), "[ ")
@@ -59,14 +59,14 @@ exec $B poweroff -f
 // included) print the same on translated code as on the Go interpreter. They are static
 // AArch64 Linux programs that this repository does not carry: build them
 // with any AArch64 C compiler, as build.zig there does, and name their
-// directory in UNKERNEL_A64_TESTS.
+// directory in ROOMETTE_A64_TESTS.
 //
 // testdata/jittest.c is this repository's own, a guest that rewrites code
 // which it runs. It joins the others if it is built into their directory.
 func TestNativeInstructions(t *testing.T) {
-	dir := os.Getenv("UNKERNEL_A64_TESTS")
+	dir := os.Getenv("ROOMETTE_A64_TESTS")
 	if dir == "" || testing.Short() {
-		t.Skip("UNKERNEL_A64_TESTS names no directory of test programs")
+		t.Skip("ROOMETTE_A64_TESTS names no directory of test programs")
 	}
 	if !nativeAvailable() {
 		t.Skip("no native tier on this host")
@@ -90,12 +90,12 @@ func TestNativeInstructions(t *testing.T) {
 	script.WriteString("exec $B poweroff -f\n")
 	files["init"] = []byte(script.String())
 	boot := func(native string) string {
-		t.Setenv("UNKERNEL_NATIVE", native)
+		t.Setenv("ROOMETTE_NATIVE", native)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 		defer cancel()
 		var console bytes.Buffer
 		if err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files}); err != nil {
-			t.Fatalf("UNKERNEL_NATIVE=%q: %v\n%s", native, err, console.String())
+			t.Fatalf("ROOMETTE_NATIVE=%q: %v\n%s", native, err, console.String())
 		}
 		out, _, _ := strings.Cut(console.String(), "[ ")
 		return out

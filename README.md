@@ -1,13 +1,13 @@
-# go-unkernel
+# Roomette
 
-Run a Linux guest inside a Go process. This package embeds [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly, and compiles it to the host's machine code with a small compiler of its own. The guest runs unmodified ARM64 Linux programs, whose code the package also translates to the host's machine code itself. It is pure Go and assembly, with no cgo, hypervisor or helper process. It runs on ARM64 and x86-64 hosts.
+Roomette runs a Linux guest inside a Go process. It embeds [unkernel](https://github.com/pithings/unkernel), a Linux kernel compiled to WebAssembly, and compiles it to the host's machine code with a small compiler of its own. The guest runs unmodified ARM64 Linux programs, whose code the package also translates to the host's machine code itself. It is pure Go and assembly, with no cgo, hypervisor or helper process. It runs on ARM64 and x86-64 hosts.
 
 ## Install
 
 Use Go 1.26 or later.
 
 ```sh
-go get github.com/adrianliechti/go-unkernel
+go get github.com/adrianliechti/roomette
 ```
 
 The embedded kernel and initramfs add about 9.3 MiB to the executable.
@@ -22,7 +22,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 )
 
 const script = `#!/bin/busybox sh
@@ -31,8 +31,8 @@ exec /bin/busybox poweroff -f
 `
 
 func main() {
-	err := unkernel.Run(context.Background(), unkernel.Config{
-		Kernel:    unkernel.Bundle,
+	err := roomette.Run(context.Background(), roomette.Config{
+		Kernel:    roomette.Bundle,
 		Console:   os.Stdout,
 		InitFiles: map[string][]byte{"init": []byte(script)},
 	})
@@ -89,7 +89,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 `Release` returns the upstream tag of the embedded kernel and the SHA-256 of the `debian.erofs` built for it. Download that image from `https://github.com/pithings/unkernel/releases/download/<tag>/debian.erofs`, verify it, and attach it read-only as the first disk.
 
-The kernel carries a template for a persistent ext4 data disk. `Section(kernel, "unkernel.datadisk")` extracts it and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
+The kernel carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
 `Disk.Sync` selects what a guest flush, such as an `fsync`, does to the disk's file. Data that the guest wrote survives the guest and the process in every mode.
 
@@ -109,10 +109,10 @@ ext4 and its journal take the CRC32C of every block of metadata they write. The 
 
 ```sh
 go test ./...            # boots real guests
-task unkernel:download   # rebuild bundle/ from its pinned upstream source
+task roomette:build      # rebuild bundle/ from its pinned upstream source
 ```
 
-The task uses Docker, Git, `curl` and `jq`. It resolves the tag in `bundle/release.txt`, builds the patched Linux kernel against `tools/kernel/cpu.c`, and packages the base initramfs and ext4 template. The build checks the Wasm CPU imports and records the release's Debian image digest. Set `UNKERNEL_TAG` to build a different upstream release. Go builds and tests use the checked-in bundle.
+The task uses Docker, Git, `curl` and `jq`. It resolves the tag in `bundle/release.txt`, builds the patched Linux kernel against `tools/kernel/cpu.c`, and packages the base initramfs and ext4 template. The build checks the Wasm CPU imports and records the release's Debian image digest. Set `ROOMETTE_TAG` to build a different upstream release. Go builds and tests use the checked-in `bundle/roomette.wasm`.
 
 ## What comes from unkernel
 
@@ -132,7 +132,7 @@ Building an application from this Go module uses the embedded Wasm. Rebuilding t
 - The values of WebAssembly's operand stack stay in registers along straight code and go to the stack frame where paths meet and around calls. The integer locals that a function uses most, weighted by loop depth, have a register for the whole function.
 - Guest memory is 3 GiB at the start of an 8 GiB reservation of address space. No address that compiled code can form leaves the reservation, so no load or store is checked. In exchange, an out-of-bounds access by the kernel crashes the process with a Go fatal error instead of making `Run` return an error.
 - Every Linux task has a stack of compiled code of its own, and all of them run on one goroutine: the kernel's switch between tasks is a switch of stacks. A call of the host leaves the compiled code's stack for the goroutine's and comes back.
-- The embedded kernel calls the host CPU through Wasm imports. Function hooks accelerate CRC32C and support older kernel images that export the guest CPU ABI.
+- The embedded kernel calls the host CPU through Wasm imports. A host hook accelerates CRC32C.
 
 It compiles what the kernel uses and no more: one memory, one table, no tables of other types, no SIMD, no conversions between integers and floating point, at most one result. Anything else is an error when `Run` starts, not a wrong result. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
 
@@ -173,7 +173,9 @@ The following measurements were taken with the previous kernel bundle on an Appl
 | `zstd -19` of 16 MB in loop-docker | 6.9 to 7.2 s | 21.5 to 22 s |
 | Elasticsearch 9.5 in loop-docker, until it has started | 56 to 58 s | 185 to 210 s |
 
-Set `UNKERNEL_NATIVE=0` to run all guest user instructions in the Go interpreter. `TestNative` compares an interpreted guest boot with a translated boot. Set `UNKERNEL_A64_TESTS` to a directory containing the upstream static AArch64 Linux instruction-test programs to run `TestNativeInstructions`.
+Set `ROOMETTE_NATIVE=0` to run all guest user instructions in the Go interpreter. `TestNative` compares an interpreted guest boot with a translated boot. Set `ROOMETTE_A64_TESTS` to a directory containing the upstream static AArch64 Linux instruction-test programs to run `TestNativeInstructions`.
+
+`ROOMETTE_NATIVE_CODE` sets the native translator's code cache size in MiB.
 
 What it does not do yet:
 
@@ -182,7 +184,7 @@ What it does not do yet:
 - A system call still crosses from the kernel's compiled code into Go and from there into translated code, and the same way back. In a loop of nothing but system calls that is about a quarter of the time.
 - On x86-64 most of the guest's registers are still in memory, every load and store costs about nine host instructions for the look-up of its address, and the AdvSIMD instructions that none of the workloads above ran run in the Go interpreter. SHA-256 and AES run on the processor's own instructions for them where it has them, and use the Go interpreter on other processors. SHA-512, the instructions of SHA-3 and CRC-32 are worked out in general registers and by carry-less multiplication; SHA-1 runs in the Go interpreter on x86-64.
 
-`UNKERNEL_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
+`ROOMETTE_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
 
 ## License
 

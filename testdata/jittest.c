@@ -4,7 +4,7 @@
 // on translated code must print what one on the reference prints.
 //
 // TestNativeInstructions runs it with unkernel's instruction tests if it is
-// in their directory (UNKERNEL_A64_TESTS), built like them:
+// in their directory (ROOMETTE_A64_TESTS), built like them:
 //
 //	aarch64-linux-gnu-gcc -std=gnu11 -O2 -static -o jittest jittest.c
 #define _GNU_SOURCE

@@ -23,7 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 )
 
 // The kernel's own /init mounts the disk labelled kwroot as a read-only root,
@@ -62,7 +62,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(cache, "go-unkernel")
+	dir := filepath.Join(cache, "roomette")
 
 	image, err := debianImage(ctx, dir)
 	if err != nil {
@@ -84,17 +84,17 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer data.File.Close()
 
-	network, err := unkernel.NewNetwork(ctx)
+	network, err := roomette.NewNetwork(ctx)
 	if err != nil {
 		return err
 	}
 	defer network.Close()
 
-	return unkernel.Run(ctx, unkernel.Config{
-		Kernel:  unkernel.Bundle,
+	return roomette.Run(ctx, roomette.Config{
+		Kernel:  roomette.Bundle,
 		Console: os.Stdout,
 		Network: network,
-		Disks:   []unkernel.Disk{root, data},
+		Disks:   []roomette.Disk{root, data},
 		InitFiles: map[string][]byte{
 			// Files below kw/layer/ are overlaid on the Debian root.
 			"kw/layer/usr/local/sbin/":        nil,
@@ -107,27 +107,27 @@ func run(ctx context.Context, args []string) error {
 }
 
 // openDisk attaches a file as a block device of whole 512-byte sectors.
-func openDisk(path string, readOnly bool) (unkernel.Disk, error) {
+func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 	flag := os.O_RDWR
 	if readOnly {
 		flag = os.O_RDONLY
 	}
 	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
-		return unkernel.Disk{}, err
+		return roomette.Disk{}, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return unkernel.Disk{}, err
+		return roomette.Disk{}, err
 	}
-	return unkernel.Disk{File: f, Size: (info.Size() + 511) &^ 511, ReadOnly: readOnly}, nil
+	return roomette.Disk{File: f, Size: (info.Size() + 511) &^ 511, ReadOnly: readOnly}, nil
 }
 
 // debianImage returns the root image published with the embedded kernel's
 // release. The first call downloads it and checks the pinned SHA-256.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	tag, digest := unkernel.Release()
+	tag, digest := roomette.Release()
 	path := filepath.Join(dir, tag, "debian.erofs")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
@@ -165,7 +165,7 @@ func dataDisk(dir string) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
-	template, err := unkernel.Section(unkernel.Bundle, "unkernel.datadisk")
+	template, err := roomette.DataDiskTemplate(roomette.Bundle)
 	if err != nil {
 		return "", err
 	}
@@ -175,7 +175,7 @@ func dataDisk(dir string) (string, error) {
 		if err := f.Truncate(4 << 30); err != nil {
 			return err
 		}
-		return unkernel.Seed(f, template)
+		return roomette.Seed(f, template)
 	})
 }
 

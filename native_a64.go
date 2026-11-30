@@ -1,13 +1,13 @@
 //go:build arm64 || amd64
 
-package unkernel
+package roomette
 
 import (
 	"fmt"
 	"os"
 	"sort"
 
-	"github.com/adrianliechti/go-unkernel/internal/a64"
+	"github.com/adrianliechti/roomette/internal/a64"
 )
 
 func reportNative(e *a64.Engine) {

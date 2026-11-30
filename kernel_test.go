@@ -1,4 +1,4 @@
-package unkernel
+package roomette
 
 import (
 	"bufio"
@@ -11,11 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
-// Legacy bundles also boot through compatibility hooks. Check the embedded
-// artifact separately so replacing it with an upstream release fails tests.
+// The embedded kernel must route guest instructions to the host CPU.
 func TestBundleUsesHostCPU(t *testing.T) {
 	mod, err := wasm.Decode(Bundle)
 	if err != nil {

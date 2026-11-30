@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package unkernel
+package roomette
 
 import (
 	"encoding/binary"
@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel/internal/a64"
+	"github.com/adrianliechti/roomette/internal/a64"
 )
 
 // Both execution paths use the register frame and event record owned by Linux.
@@ -27,10 +27,10 @@ type native struct {
 func nativeAvailable() bool { return a64.Available() }
 
 func newTier(ram []byte) (*native, error) {
-	n := &native{ram: ram, fullISA: true, timed: os.Getenv("UNKERNEL_NATIVE_STATS") != "", began: time.Now()}
-	if os.Getenv("UNKERNEL_NATIVE") != "0" && nativeAvailable() {
+	n := &native{ram: ram, fullISA: true, timed: os.Getenv("ROOMETTE_NATIVE_STATS") != "", began: time.Now()}
+	if os.Getenv("ROOMETTE_NATIVE") != "0" && nativeAvailable() {
 		size := a64.CodeSize
-		if mib, err := strconv.Atoi(os.Getenv("UNKERNEL_NATIVE_CODE")); err == nil {
+		if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil {
 			size = mib << 20
 		}
 		var err error
@@ -39,7 +39,7 @@ func newTier(ram []byte) (*native, error) {
 			return nil, err
 		}
 		n.fast.Timed = n.timed
-		if os.Getenv("UNKERNEL_NATIVE_STATS") == "2" {
+		if os.Getenv("ROOMETTE_NATIVE_STATS") == "2" {
 			n.fast.Stats.StepWords = map[uint32]uint64{}
 		}
 	}

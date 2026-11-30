@@ -11,7 +11,7 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 )
 
 const (
@@ -29,13 +29,13 @@ echo "guest is serving on port %d"
 while true; do
 	printf 'HTTP/1.0 200 OK\r\n\r\nhello from the guest\n' | nc -l -p %d >/dev/null
 done
-`, unkernel.GatewayIP, hostService, guestPort, guestPort)
+`, roomette.GatewayIP, hostService, guestPort, guestPort)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	network, err := unkernel.NewNetwork(ctx)
+	network, err := roomette.NewNetwork(ctx)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -56,8 +56,8 @@ func main() {
 	}
 	fmt.Printf("Try: curl http://%s (Ctrl-C to stop)\n", published)
 
-	err = unkernel.Run(ctx, unkernel.Config{
-		Kernel:  unkernel.Bundle,
+	err = roomette.Run(ctx, roomette.Config{
+		Kernel:  roomette.Bundle,
 		Console: os.Stdout,
 		Network: network,
 		InitFiles: map[string][]byte{

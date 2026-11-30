@@ -8,7 +8,7 @@ import (
 	"math"
 	"unsafe"
 
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/jitmem"
 )
 
 // swap runs compiled code, starting at resume, until it leaves for the host.

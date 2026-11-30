@@ -1,4 +1,4 @@
-module github.com/adrianliechti/go-unkernel
+module github.com/adrianliechti/roomette
 
 go 1.26.0
 

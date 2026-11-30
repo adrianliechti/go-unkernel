@@ -1,4 +1,4 @@
-package unkernel
+package roomette
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The standard check value of CRC-32C is the CRC of "123456789" with both
@@ -41,7 +41,7 @@ func TestChecksums(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	template, err := Section(Bundle, "unkernel.datadisk")
+	template, err := DataDiskTemplate(Bundle)
 	if err != nil {
 		t.Fatal(err)
 	}

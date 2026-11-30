@@ -1,5 +1,5 @@
-// Package unkernel hosts the headless unkernel Linux guest inside the Go process.
-package unkernel
+// Package roomette runs a Linux guest inside a Go process.
+package roomette
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-//go:embed bundle/unkernel.wasm
+//go:embed bundle/roomette.wasm
 var Bundle []byte
 
 type Config struct {
@@ -99,7 +99,7 @@ type machine struct {
 	mem      ram
 	disks    []Disk
 	unsynced []bool        // per disk: written since its last flush
-	diskTime [][3]hostTime // with UNKERNEL_NATIVE_STATS, per disk: reads, writes, flushes
+	diskTime [][3]hostTime // with ROOMETTE_NATIVE_STATS, per disk: reads, writes, flushes
 	net      *Network
 	irq      uint32
 	boot     time.Time
@@ -108,7 +108,7 @@ type machine struct {
 
 func knownDevice(n string) bool {
 	switch n {
-	case "wasm_switch_to", "wasm_snapshot_point", "wasm_dump_stacktrace", "kw_host_jit_caps", "kw_host_jit_free", "kw_host_jit_compile":
+	case "wasm_switch_to", "wasm_snapshot_point", "wasm_dump_stacktrace":
 		return true
 	}
 	for _, d := range []string{"block_", "console_", "net_", "fb_", "input_", "sound_", "virtio_", "vsock_", "shm_"} {
@@ -120,12 +120,6 @@ func knownDevice(n string) bool {
 }
 func (m *machine) device(name string, s []uint64) {
 	switch name {
-	case "kw_host_jit_caps":
-		// Legacy kernel images query their optional Wasm JIT at startup.
-		s[0] = 0
-	case "kw_host_jit_free":
-	case "kw_host_jit_compile":
-		s[0] = ^uint64(0)
 	case "wasm_driver_block_info":
 		m.blockInfo(s)
 	case "wasm_driver_block_submit":

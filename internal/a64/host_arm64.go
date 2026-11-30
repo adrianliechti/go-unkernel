@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"unsafe"
 
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/jitmem"
 	"golang.org/x/sys/cpu"
 )
 

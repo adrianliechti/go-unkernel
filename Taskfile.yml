@@ -1,8 +1,7 @@
 version: '3'
 
 tasks:
-  # ../loop-docker includes this file and calls the task by this name.
-  unkernel:download:
+  roomette:build:
     desc: Build the embedded kernel with the Go host CPU adapter
     dir: '{{.TASKFILE_DIR}}'
     cmds:

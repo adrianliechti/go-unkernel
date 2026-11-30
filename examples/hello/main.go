@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 )
 
 // A file named "init" replaces the kernel's own /init, so this script is the
@@ -17,8 +17,8 @@ exec /bin/busybox poweroff -f
 `
 
 func main() {
-	err := unkernel.Run(context.Background(), unkernel.Config{
-		Kernel:    unkernel.Bundle,
+	err := roomette.Run(context.Background(), roomette.Config{
+		Kernel:    roomette.Bundle,
 		Console:   os.Stdout,
 		InitFiles: map[string][]byte{"init": []byte(script)},
 	})

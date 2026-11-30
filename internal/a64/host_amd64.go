@@ -2,7 +2,7 @@ package a64
 
 import (
 	"encoding/binary"
-	"github.com/adrianliechti/go-unkernel/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/jitmem"
 	"unsafe"
 )
 

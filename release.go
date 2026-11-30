@@ -1,5 +1,4 @@
-// Package unkernel runs a Linux guest inside an embedded WebAssembly kernel.
-package unkernel
+package roomette
 
 import (
 	_ "embed"

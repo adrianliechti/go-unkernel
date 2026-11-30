@@ -68,4 +68,4 @@ RUN node verify.mjs vendor/build/bundle/unkernel.wasm
 
 FROM scratch AS artifact
 COPY --from=bundle /build/LICENSE /build/LICENSE-MIT /build/THIRD-PARTY.md /
-COPY --from=bundle /build/vendor/build/bundle/unkernel.wasm /unkernel.wasm
+COPY --from=bundle /build/vendor/build/bundle/unkernel.wasm /roomette.wasm

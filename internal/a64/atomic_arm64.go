@@ -1,6 +1,6 @@
 package a64
 
-import "github.com/adrianliechti/go-unkernel/internal/jitmem"
+import "github.com/adrianliechti/roomette/internal/jitmem"
 
 // One guest CPU runs at a time and nothing else writes the guest's memory
 // while translated code runs, so the exclusive monitor is a slot that holds

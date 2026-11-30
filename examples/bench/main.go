@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/go-unkernel"
+	"github.com/adrianliechti/roomette"
 )
 
 // A workload is a shell command run by busybox ash. MiB is the amount of
@@ -72,7 +72,7 @@ echo "@@ boot"
 `
 
 func main() {
-	modes := map[string]unkernel.SyncMode{"full": unkernel.SyncFull, "ordered": unkernel.SyncOrdered, "none": unkernel.SyncNone}
+	modes := map[string]roomette.SyncMode{"full": roomette.SyncFull, "ordered": roomette.SyncOrdered, "none": roomette.SyncNone}
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
 	flag.Parse()
 	mode, ok := modes[*name]
@@ -84,7 +84,7 @@ func main() {
 	}
 }
 
-func run(groups []string, mode unkernel.SyncMode) error {
+func run(groups []string, mode roomette.SyncMode) error {
 	var script strings.Builder
 	script.WriteString(prelude)
 	for i, w := range workloads {
@@ -94,7 +94,7 @@ func run(groups []string, mode unkernel.SyncMode) error {
 	}
 	script.WriteString("exec $B poweroff -f\n")
 
-	dir, err := os.MkdirTemp("", "unkernel-bench-")
+	dir, err := os.MkdirTemp("", "roomette-bench-")
 	if err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func run(groups []string, mode unkernel.SyncMode) error {
 	}
 	defer raw.File.Close()
 	raw.Sync = mode
-	template, err := unkernel.Section(unkernel.Bundle, "unkernel.datadisk")
+	template, err := roomette.DataDiskTemplate(roomette.Bundle)
 	if err != nil {
 		return err
 	}
@@ -117,29 +117,29 @@ func run(groups []string, mode unkernel.SyncMode) error {
 	data.Sync = mode
 
 	t := &timer{start: time.Now()}
-	err = unkernel.Run(context.Background(), unkernel.Config{
-		Kernel:    unkernel.Bundle,
+	err = roomette.Run(context.Background(), roomette.Config{
+		Kernel:    roomette.Bundle,
 		Console:   t,
-		Disks:     []unkernel.Disk{raw, data},
+		Disks:     []roomette.Disk{raw, data},
 		InitFiles: map[string][]byte{"init": []byte(script.String())},
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err
 }
 
-func disk(path string, size int64, template []byte) (unkernel.Disk, error) {
+func disk(path string, size int64, template []byte) (roomette.Disk, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return unkernel.Disk{}, err
+		return roomette.Disk{}, err
 	}
 	if err = f.Truncate(size); err == nil && template != nil {
-		err = unkernel.Seed(f, template)
+		err = roomette.Seed(f, template)
 	}
 	if err != nil {
 		f.Close()
-		return unkernel.Disk{}, err
+		return roomette.Disk{}, err
 	}
-	return unkernel.Disk{File: f, Size: size}, nil
+	return roomette.Disk{File: f, Size: size}, nil
 }
 
 // timer reads the guest console and prints the time between markers.

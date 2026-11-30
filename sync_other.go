@@ -1,6 +1,6 @@
 //go:build !darwin
 
-package unkernel
+package roomette
 
 import "os"
 

@@ -13,7 +13,7 @@ func TestCensus(t *testing.T) {
 	if os.Getenv("WASM_CENSUS") == "" {
 		t.Skip("WASM_CENSUS is not set")
 	}
-	b, err := os.ReadFile("../../bundle/unkernel.wasm")
+	b, err := os.ReadFile("../../bundle/roomette.wasm")
 	if err != nil {
 		t.Fatal(err)
 	}
