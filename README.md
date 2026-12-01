@@ -166,7 +166,7 @@ Linux supplies the user register frame, page tables and instruction budget throu
 
 The Go interpreter executes instructions the native translator hands back, including floating-point and AdvSIMD operations that the host cannot execute directly. Both paths share the register frame, exclusive monitor and page-table format. They report system calls, faults, breakpoints, illegal instructions, alignment faults, interrupts and exhausted budgets to Linux. The interpreter completes the tail of a budget when a full native block would exceed it.
 
-x86-64 guest code runs through `internal/x64`. On both hosts its translator makes blocks the same way: one physical page each, whatever address the guest has it at, with a table of the guest's pages for loads and stores (262,144 of them), a cache of where blocks start and the same comparison of pages that the guest stores into. One engine keeps the blocks, the tables and the links between blocks for both hosts; what differs is the code that a block is made of.
+x86-64 guest code runs through `internal/x64`. On both hosts its translator makes blocks the same way: one physical page each, whatever address the guest has it at, with a table of the guest's pages for loads and stores (262,144 of them), a cache of where blocks start and the same comparison of pages that the guest stores into. One engine keeps the blocks, the tables and the links between blocks for both hosts; what differs is the code that a block is made of. A block ends where one that exists already begins, and jumps there: code that runs into a place which something jumped to before is not translated a second time.
 
 On x86-64 hosts:
 

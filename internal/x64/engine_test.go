@@ -4,6 +4,8 @@ package x64
 
 import (
 	"bytes"
+	"debug/elf"
+	"os"
 	"testing"
 )
 
@@ -330,4 +332,98 @@ func TestEngineCodeOnStack(t *testing.T) {
 	if c.NativeInstructions == 0 {
 		t.Fatal("nothing ran translated")
 	}
+}
+
+func TestEngineJoinsBlocks(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	// Code that runs into a place which something jumped to before goes
+	// on in the block made then: it is not translated a second time.
+	copy(m.page[0][:], []byte{
+		0x48, 0xff, 0xc0, // inc rax
+		0x48, 0xff, 0xc0, // inc rax
+		0x48, 0xff, 0xc3, // 6: inc rbx
+		0x48, 0xff, 0xc3, // inc rbx
+		0xf4,
+	})
+	r.rip = 6
+	if got := run(c, 128); got != gpf || r.rip != 12 || r.gpr[0] != 0 || r.gpr[3] != 2 {
+		t.Fatalf("from the middle: event %d rip %d rax %d rbx %d", got, r.rip, r.gpr[0], r.gpr[3])
+	}
+	r.rip = 0
+	if got := run(c, 128); got != gpf || r.rip != 12 || r.gpr[0] != 2 || r.gpr[3] != 4 {
+		t.Fatalf("from the start: event %d rip %d rax %d rbx %d", got, r.rip, r.gpr[0], r.gpr[3])
+	}
+	if s := c.Translated(); s.Blocks != 2 || s.Insts != 4 || c.NativeInstructions != 6 {
+		t.Fatalf("%d blocks of %d instructions, %d of them ran", s.Blocks, s.Insts, c.NativeInstructions)
+	}
+	// The budget counts across the two: the last instruction that it
+	// covers is the second block's first, and the interpreter's.
+	r.rip = 0
+	if got := run(c, 3); got != budget || r.rip != 9 || r.gpr[0] != 4 || r.gpr[3] != 5 {
+		t.Fatalf("with a budget of three: event %d rip %d rax %d rbx %d", got, r.rip, r.gpr[0], r.gpr[3])
+	}
+}
+
+// textMemory has the text of a program as executable pages from address 0.
+type textMemory struct{ text []byte }
+
+func (*textMemory) SetAddressSpace(uint64, uint64) {}
+func (m *textMemory) UserPage(addr uint64, access uint32) []byte {
+	if at := addr &^ 4095; access == 2 && at+4096 <= uint64(len(m.text)) {
+		return m.text[at : at+4096 : at+4096]
+	}
+	return nil
+}
+
+// BenchmarkTranslate makes the blocks of a real program: of the text of the
+// x86-64 ELF executable that ROOMETTE_BENCH_ELF names, one block after the
+// other, as if every one of them ran once.
+func BenchmarkTranslate(b *testing.B) {
+	path := os.Getenv("ROOMETTE_BENCH_ELF")
+	if path == "" {
+		b.Skip("ROOMETTE_BENCH_ELF names no x86-64 executable")
+	}
+	f, err := elf.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	section := f.Section(".text")
+	if f.Machine != elf.EM_X86_64 || section == nil {
+		b.Fatal("not an x86-64 executable with a .text section")
+	}
+	text, err := section.Data()
+	f.Close()
+	if err != nil {
+		b.Fatal(err)
+	}
+	text = text[:len(text)&^4095]
+	c := New(make([]byte, 4096), &textMemory{text})
+	defer c.Close()
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		b.Skip("executable memory unavailable")
+	}
+	e := c.eng
+	var blocks, instructions int
+	for b.Loop() {
+		// As a program that starts: nothing decoded before.
+		c.memo = nil
+		e.reset()
+		e.space(0, 0)
+		for pc := uint64(0); pc < uint64(len(text)); {
+			block := e.find(pc)
+			if block == nil {
+				break
+			}
+			blocks++
+			instructions += block.n
+			pc += uint64(max(int(block.span), 1))
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(instructions, 1)), "ns/instruction")
+	b.ReportMetric(float64(instructions)/float64(max(blocks, 1)), "instructions/block")
 }

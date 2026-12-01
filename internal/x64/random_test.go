@@ -1292,7 +1292,8 @@ func TestDecodedBytes(t *testing.T) {
 				for i := want.Len; i < len(b); i++ {
 					b[i] = filler[(i+round)%len(filler)]
 				}
-				got, err := c.decodeBytes(b)
+				found, err := c.decodeBytes(b)
+				got := *found
 				if err != nil || fmt.Sprint(got) != fmt.Sprint(want) || got.Len != want.Len || got.Args != want.Args || got.Prefix != want.Prefix || got.MemBytes != want.MemBytes || got.DataSize != want.DataSize || got.AddrSize != want.AddrSize {
 					t.Fatalf("seed %d: % x decodes to %v, from memory %v", seed, b[:want.Len], want, got)
 				}

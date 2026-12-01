@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
+	x "golang.org/x/arch/x86/x86asm"
 )
 
 // The engine translates the guest's x86-64 user code to the host's. On an
@@ -647,6 +648,29 @@ func (e *engine) jump(pc uint64, entry uintptr) {
 		e.jcUsed = append(e.jcUsed, uint32(i))
 	}
 	j.neg, j.host = -pc, uint64(entry)
+}
+
+// decodeAt reads the instruction that starts code, if all of it is in
+// code. Decoding is most of what making a block costs, and the CPU
+// remembers instructions by their bytes (decodeBytes): the instruction is
+// the caller's until the next one is read.
+func (e *engine) decodeAt(code []byte) (*x.Inst, bool) {
+	if len(code) == 0 {
+		return nil, false
+	}
+	inst, err := e.c.decodeBytes(code)
+	if err != nil || inst.Op == 0 || inst.Len > len(code) {
+		return nil, false
+	}
+	for _, p := range inst.Prefix {
+		if p == 0 {
+			break
+		}
+		if p&x.PrefixInvalid != 0 {
+			return nil, false
+		}
+	}
+	return inst, true
 }
 
 // find returns the block that starts at pc, or nil if the interpreter has

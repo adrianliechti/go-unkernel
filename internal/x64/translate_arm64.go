@@ -2062,42 +2062,33 @@ func translatable(i *x.Inst) bool {
 	return true
 }
 
-// decodeOne reads the instruction that starts code, which is at off of the
-// page that the guest has at base, if all of it is in code. Blocks overlap,
-// and decoding is most of what making one costs: the interpreter's cache of
-// decoded instructions, which goes by the address and the bytes, has the
-// ones that another block or the interpreter read before.
-func (e *engine) decodeOne(code []byte, off int, base uint64) (ti tinst, ok bool) {
-	if len(code) == 0 {
+// decodeOne reads the instruction that starts code, which is at off of its
+// page, if all of it is in code.
+func (e *engine) decodeOne(code []byte, off int) (ti tinst, ok bool) {
+	inst, ok := e.decodeAt(code)
+	if !ok {
 		return ti, false
 	}
-	pc := base + uint64(off)
-	d := &e.c.cache[(pc^(pc>>12))%uint64(len(e.c.cache))]
-	if n := d.inst.Len; n > 0 && n <= len(code) && string(d.raw[:n]) == string(code[:n]) {
-		return tinst{off: off, inst: d.inst}, true
-	}
-	inst, err := e.c.decodeBytes(code)
-	if err != nil || inst.Op == 0 || inst.Len > len(code) {
-		return ti, false
-	}
-	for _, p := range inst.Prefix {
-		if p&x.PrefixInvalid != 0 {
-			return ti, false
-		}
-	}
-	d.inst = inst
-	copy(d.raw[:], code[:inst.Len])
-	return tinst{off: off, inst: inst}, true
+	return tinst{off: off, inst: *inst}, true
 }
 
 // decodeBlock reads the instructions of a block from where the page has
 // off: as many as the translator takes, to the end of the page, the first
-// jump that always goes elsewhere, or maxBlock. The last one may end in the
-// page after, which the guest has at next.
-func (e *engine) decodeBlock(mem []byte, off int, next uint64) []tinst {
-	insts := e.insts[:0]
+// jump that always goes elsewhere, the start of a block that page pg has
+// already, or maxBlock. The last one may end in the page after, which the
+// guest has at next. joined says that the block ends where another starts:
+// code that runs into a place which something jumped to before goes on in
+// the block made then, instead of being translated a second time.
+func (e *engine) decodeBlock(mem []byte, off int, next uint64, pg *page) (insts []tinst, joined bool) {
+	insts = e.insts[:0]
 	for len(insts) < maxBlock {
-		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off, next-1<<12)
+		if len(insts) > 0 && off < 1<<12 {
+			if b := pg.block(uint16(off)); b != nil && b.entry != 0 {
+				joined = true
+				break
+			}
+		}
+		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off)
 		if !ok {
 			if ti, ok = e.decodeTail(mem, off, next); !ok {
 				break
@@ -2113,7 +2104,7 @@ func (e *engine) decodeBlock(mem []byte, off int, next uint64) []tinst {
 		}
 	}
 	e.insts = insts
-	return insts
+	return insts, joined
 }
 
 // decodeTail reads an instruction that starts at off of the page and ends
@@ -2128,7 +2119,7 @@ func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool
 	}
 	code := make([]byte, 0, 30)
 	code = append(append(code, mem[off:]...), after[:15]...)
-	if ti, ok = e.decodeOne(code, off, next-1<<12); !ok || off+ti.inst.Len <= 1<<12 {
+	if ti, ok = e.decodeOne(code, off); !ok || off+ti.inst.Len <= 1<<12 {
 		return ti, false
 	}
 	ti.tail = after[:off+ti.inst.Len-1<<12]
@@ -2138,9 +2129,9 @@ func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool
 // ahead counts the instructions from off on that the interpreter runs in a
 // row, and says where the last of them ends. The first one counts whatever
 // it is.
-func (e *engine) ahead(mem []byte, off int, base uint64) (n, end int) {
+func (e *engine) ahead(mem []byte, off int) (n, end int) {
 	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
-		ti, ok := e.decodeOne(mem[end:], end, base)
+		ti, ok := e.decodeOne(mem[end:], end)
 		if !ok || n > 0 && translatable(&ti.inst) {
 			break
 		}
@@ -2170,16 +2161,16 @@ func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
 	b := &block{off: uint16(off), page: pg}
 	pg.insert(b)
 
-	insts := e.decodeBlock(mem, off, pc&^0xfff+1<<12)
+	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
 	for {
 		if len(insts) == 0 {
 			e.stats.Untranslated++
 			var end int
-			b.steps, end = e.ahead(mem, off, pc&^0xfff)
+			b.steps, end = e.ahead(mem, off)
 			b.span = uint16(end - off)
 			return b
 		}
-		if t, ok := e.emit(b, insts, mem, pc&^0xfff); ok {
+		if t, ok := e.emit(b, insts, mem, joined); ok {
 			b.n = t.n
 			e.bytes = t.bytes(e.bytes[:0])
 			b.entry = e.install(e.bytes)
@@ -2195,14 +2186,14 @@ func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
 		} else {
 			// An instruction that has no translation after all: the
 			// block ends before it.
-			insts = insts[:t.n]
+			insts, joined = insts[:t.n], false
 		}
 	}
 }
 
 // emit translates the instructions of a block. If one of them fails, the
 // translator's n says which.
-func (e *engine) emit(b *block, insts []tinst, mem []byte, base uint64) (*translator, bool) {
+func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
 	pg := b.page
 	t := &e.t
 	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0]}
@@ -2242,13 +2233,15 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, base uint64) (*transl
 	next := last.off + last.inst.Len
 	end := next
 	if !ended {
-		if len(insts) < maxBlock && next < 1<<12 {
+		if joined {
+			t.jump(int64(next))
+		} else if len(insts) < maxBlock && next < 1<<12 {
 			// The next instruction is the interpreter's, and those
 			// after it that ahead counts.
 			var steps int
-			steps, end = e.ahead(mem, next, base)
+			steps, end = e.ahead(mem, next)
 			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: steps})
-		} else if _, ok := e.decodeOne(mem[min(next, 1<<12):], next, base); !ok && next < 1<<12 {
+		} else if _, ok := e.decodeOne(mem[min(next, 1<<12):], next); !ok && next < 1<<12 {
 			// One that the next page has the end of.
 			end = 1 << 12
 			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: 1})

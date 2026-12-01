@@ -55,7 +55,8 @@ type decoded struct {
 
 type CPU struct {
 	eng                            *engine
-	memo                           *[1 << 14]decoded // instructions by their first bytes: see decodeBytes
+	memo                           *instMemo // instructions by their bytes: see decodeBytes
+	scratch                        x.Inst    // one that decodeBytes returns and does not keep
 	NativeInstructions             uint64
 	ram                            []byte
 	mem                            Memory
@@ -223,7 +224,8 @@ func (c *CPU) fetch() *decoded {
 			return d
 		}
 	}
-	inst, err := decode(data)
+	found, err := c.decodeBytes(data)
+	inst := *found
 	if (err != nil || inst.Op == 0) && len(data) < 15 {
 		// A zero-padded lookahead distinguishes an incomplete prefix or
 		// instruction from an invalid opcode at the end of this page.
@@ -260,28 +262,68 @@ func (c *CPU) fetch() *decoded {
 
 // decodeBytes is decode for a translator, which decodes far more code than
 // runs often: x86asm takes longer over an instruction than the translator
-// does to translate it, and half of all instructions in a program are ones
+// does to translate it, and six of ten instructions in a program are ones
 // that it has, byte for byte, somewhere else too. What an instruction
 // decodes to depends on its bytes alone, so one that was decoded before is
-// found again by its first four bytes and compared in full.
-func (c *CPU) decodeBytes(b []byte) (x.Inst, error) {
+// found again by its bytes, or by the first five of them, and compared in
+// full. The instruction that it returns is the caller's until the next call.
+func (c *CPU) decodeBytes(b []byte) (*x.Inst, error) {
 	if len(b) < 15 {
 		// Near the end of a page, where what is missing may matter.
-		return decode(b)
+		inst, err := decode(b)
+		c.scratch = inst
+		return &c.scratch, err
 	}
-	if c.memo == nil {
-		c.memo = new([1 << 14]decoded)
+	m := c.memo
+	if m == nil {
+		m = new(instMemo)
+		c.memo = m
 	}
-	d := &c.memo[le.Uint32(b)*0x9e3779b1>>18]
-	if n := d.inst.Len; n > 0 && string(d.raw[:n]) == string(b[:n]) {
-		return d.inst, nil
+	// An instruction is under one key: all its bytes if they are fewer
+	// than memoKey, the first memoKey of them if not. The lengths are
+	// tried in the order of how often one finds something (short
+	// instructions repeat most), and the small table of tags says for
+	// most of them that the large one need not be read.
+	first := le.Uint64(b)
+	for _, n := range [...]int{2, 3, 5, 1, 4} {
+		i, tag := memoPlace(first, n)
+		if m.tag[i] != tag {
+			continue
+		}
+		d := &m.inst[i]
+		if l := d.inst.Len; min(l, memoKey) == n && string(d.raw[:l]) == string(b[:l]) {
+			return &d.inst, nil
+		}
 	}
 	inst, err := decode(b)
-	if err == nil && inst.Op != 0 && inst.Len > 0 && inst.Len <= 15 {
-		d.inst = inst
-		copy(d.raw[:], b[:inst.Len])
+	if err != nil || inst.Op == 0 || inst.Len <= 0 || inst.Len > 15 {
+		c.scratch = inst
+		return &c.scratch, err
 	}
-	return inst, err
+	i, tag := memoPlace(first, min(inst.Len, memoKey))
+	d := &m.inst[i]
+	d.inst, m.tag[i] = inst, tag
+	copy(d.raw[:], b[:inst.Len])
+	return &d.inst, nil
+}
+
+const (
+	memoBits = 15
+	memoKey  = 5
+)
+
+// An instMemo has decoded instructions by their bytes. A tag is a few other
+// bits of what gives an instruction its place, and never zero.
+type instMemo struct {
+	tag  [1 << memoBits]uint16
+	inst [1 << memoBits]decoded
+}
+
+// memoPlace is the place and the tag of an instruction whose key is the
+// first n of the bytes in first.
+func memoPlace(first uint64, n int) (uint64, uint16) {
+	h := (first&(1<<(8*n)-1) + uint64(n)<<56) * 0x9e3779b97f4a7c15
+	return h >> (64 - memoBits), uint16(h>>16) | 1
 }
 
 // vexStart reports whether b is the start of an instruction with a VEX or
