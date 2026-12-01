@@ -15,6 +15,7 @@ const kernel = readFileSync("vmlinux.wasm");
 const module = new WebAssembly.Module(kernel);
 const parts = [kernel];
 const files = [
+    ["roomette.guest_arches", Buffer.from("arm64 amd64")],
     ["unkernel.initrd", readFileSync("base.cpio")],
     ["unkernel.cmdline", Buffer.from("console=hvc0 rdinit=/init")],
     ["unkernel.datadisk", readFileSync("datadisk.gz")],

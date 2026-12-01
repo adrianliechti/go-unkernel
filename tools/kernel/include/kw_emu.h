@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 4
+#define KW_ABI_VERSION 6
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -54,6 +54,9 @@ enum kw_event_kind {
 				  not naturally aligned (ev.addr = the
 				  address); pc at the instruction */
 	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
+	KW_EV_FPE = 7,
+	KW_EV_GPF = 8,
+	KW_EV_ENTROPY = 9,
 };
 
 enum kw_access {
@@ -157,6 +160,110 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
  * all decoded code. Call it before the first kw_run on the new instance.
  */
 void kw_host_reset(struct kw_cpu *cpu);
+
+/* x86 register and event ABI from unkernel PR #100. */
+struct kw_x64_st {
+	uint64_t sig;
+	uint16_t exp;
+	uint16_t _pad[3];
+};
+
+struct kw_x64_regs {
+	uint64_t gpr[16];
+	uint64_t rip;
+	uint64_t rflags;
+	uint64_t orig_rax;
+	uint64_t fs_base;
+	uint64_t gs_base;
+	uint16_t cs;
+	uint16_t ss;
+	uint16_t ds;
+	uint16_t es;
+	uint16_t fs;
+	uint16_t gs;
+	uint32_t is_compat;
+	uint32_t tls_base[3];
+	uint32_t tls_limit[3];
+	uint32_t tls_flags[3];
+	/* Hidden segment caches: bases ES/CS/SS/DS; limits/rights ES..GS. */
+	uint32_t seg_base[4];
+	uint32_t seg_limit[6];
+	uint32_t seg_attr[6];
+	uint32_t mxcsr;
+	uint64_t xcr0;
+	uint16_t fpu_cw;
+	uint16_t fpu_sw;
+	uint16_t fpu_tw;
+	uint16_t fpu_fop;
+	uint64_t fpu_rip;
+	uint64_t fpu_rdp;
+	struct kw_x64_st st[8];
+	uint64_t ymm[16][4] __attribute__((aligned(32)));
+	/* MOV/POP SS and LSS inhibit interrupts/debug traps until the next instruction. */
+	uint64_t interrupt_shadow;
+	uint64_t _debug_pad[3];
+} __attribute__((aligned(32)));
+
+/* x86 KW_EV_SYSCALL: ev.insn is how it was entered. */
+#define KW_SYSCALL_64       0
+#define KW_SYSCALL_INT80    1
+#define KW_SYSCALL_SYSENTER 2
+#define KW_SYSCALL_COMPAT   3
+
+#define KW_FPE_INTDIV 1
+#define KW_FPE_INTOVF 2
+#define KW_FPE_FLT    3
+/* Floating-point event.insn[31:0] uses Linux FPE_FLT* codes 3 through 8.
+ * Bits 39:32 select #MF=16 or #XM=19 (zero keeps the legacy #XM default). */
+
+/* KW_EV_ENTROPY retires RDRAND/RDSEED and advances RIP. Before running the
+ * CPU again, obtain a fresh cryptographic random u64 and complete the event.
+ * On entropy-source failure pass success=0; the instruction returns CF=0 and
+ * a zero destination. The emulator retains no pseudo-random generator state.
+ */
+
+/* GPF also carries other protection exceptions: insn[39:32] is the
+ * vector (zero means #GP=13), insn[31:0] the error code. Bit 63 marks a
+ * retired trap (e.g. INTO); otherwise RIP remains on the faulting instruction.
+ * BREAKPOINT is a retired INT1/INT3: RIP points after all prefixes and
+ * the instruction; insn is its opcode (F1, CC or CD). */
+
+uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs);
+void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
+			     uint64_t value, uint32_t success);
+/* Load ES=0, CS=1, SS=2, DS=3, FS=4 or GS=5; return 0 or vector/error. */
+uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t segment, uint32_t selector);
+
+#define KW_X64_ISA_SSE3      (1ULL << 0)
+#define KW_X64_ISA_PCLMULQDQ (1ULL << 1)
+#define KW_X64_ISA_SSSE3     (1ULL << 2)
+#define KW_X64_ISA_FMA       (1ULL << 3)
+#define KW_X64_ISA_CX16      (1ULL << 4)
+#define KW_X64_ISA_SSE4_1    (1ULL << 5)
+#define KW_X64_ISA_SSE4_2    (1ULL << 6)
+#define KW_X64_ISA_MOVBE     (1ULL << 7)
+#define KW_X64_ISA_POPCNT    (1ULL << 8)
+#define KW_X64_ISA_AES       (1ULL << 9)
+#define KW_X64_ISA_XSAVE     (1ULL << 10)
+#define KW_X64_ISA_AVX       (1ULL << 11)
+#define KW_X64_ISA_F16C      (1ULL << 12)
+#define KW_X64_ISA_RDRAND    (1ULL << 13)
+#define KW_X64_ISA_BMI1      (1ULL << 14)
+#define KW_X64_ISA_AVX2      (1ULL << 15)
+#define KW_X64_ISA_BMI2      (1ULL << 16)
+#define KW_X64_ISA_RDSEED    (1ULL << 17)
+#define KW_X64_ISA_SHA       (1ULL << 18)
+#define KW_X64_ISA_LZCNT     (1ULL << 19)
+#define KW_X64_ISA_LAHF_LM   (1ULL << 20)
+#define KW_X64_ISA_XSAVEOPT  (1ULL << 21)
+#define KW_X64_ISA_XSAVEC    (1ULL << 22)
+#define KW_X64_ISA_FSGSBASE  (1ULL << 23)
+#define KW_X64_ISA_IA32      (1ULL << 24)
+
+/* The KW_X64_ISA_* features this build implements (0: no x86 front end),
+ * and their enabled set, as kw_isa_supported() and kw_set_isa() for A64. */
+uint64_t kw_x64_isa_supported(void);
+uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa);
 
 #ifdef __cplusplus
 }

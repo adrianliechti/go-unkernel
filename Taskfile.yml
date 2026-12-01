@@ -6,3 +6,10 @@ tasks:
     dir: '{{.TASKFILE_DIR}}'
     cmds:
       - sh tools/kernel/build.sh
+
+  cpu:test:
+    desc: Compare both guest CPUs with the native hardware references
+    dir: '{{.TASKFILE_DIR}}'
+    cmds:
+      - python3 tools/cpu/generate.py --min-coverage 90
+      - go test -count=1 -run 'TestCPUConformance|TestAMD64Guest' -v .

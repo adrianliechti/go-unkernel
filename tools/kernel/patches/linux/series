@@ -5,6 +5,7 @@ mm-add-VMALLOC_FLAT-a-vmalloc-that-returns-direct-ma.patch
 mm-allow-percpu-km-on-SMP-with-a-flat-vmalloc.patch
 mm-skip-folio_ref_add-of-zero-when-mapping-an-order-.patch
 mm-add-drop_caches-for-callers-in-the-kernel.patch
+erofs-work-with-a-vmalloc-that-cannot-map-pages-VMAL.patch
 9p-add-metatimeout-a-time-limit-for-cached-dentries-.patch
 kthread-add-park-points-for-architectures-that-canno.patch
 random-let-arch-wasm-reseed-when-it-resumes-a-snapsh.patch
@@ -14,7 +15,11 @@ smp-let-an-arch-wait-for-a-csd-and-wake-its-waiter.patch
 sched-let-an-arch-poll-its-pending-interrupts-in-con.patch
 net-let-NET_DEVMEM-be-turned-off.patch
 netfilter-conntrack-let-the-default-hash-size-be-con.patch
+eventpoll-pack-the-events-of-arch-wasm-s-x86-64-task.patch
+seccomp-let-an-arch-pick-a-task-s-strict-mode-syscal.patch
 wasm-add-the-Wasm-WebAssembly-architecture.patch
+wasm-run-x86-64-user-space-beside-arm64.patch
+wasm-version-the-x86-64-vdso-symbols.patch
 wasm-kwblk-host-backed-block-devices.patch
 wasm-kwnet-an-Ethernet-device-backed-by-the-JavaScri.patch
 wasm-kwinput-a-keyboard-a-mouse-and-a-tablet-fed-by-.patch

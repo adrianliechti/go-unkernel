@@ -5,17 +5,27 @@
 #include <stddef.h>
 
 /* Stop the build if the Linux register frame or CPU ABI changes. */
-_Static_assert(KW_ABI_VERSION == 4 && sizeof(struct kw_regs) == 800 &&
+_Static_assert(KW_ABI_VERSION == 6 && sizeof(struct kw_regs) == 800 &&
                offsetof(struct kw_regs, pc) == 256 &&
                offsetof(struct kw_regs, v) == 288 &&
                offsetof(struct kw_cpu, ev) == 40 &&
                sizeof(struct kw_cpu) <= KW_CPU_SIZE, "incompatible host CPU ABI");
+_Static_assert(offsetof(struct kw_x64_regs, rip) == 128 &&
+               offsetof(struct kw_x64_regs, fs_base) == 152 &&
+               offsetof(struct kw_x64_regs, mxcsr) == 284 &&
+               offsetof(struct kw_x64_regs, ymm) == 448 &&
+               sizeof(struct kw_x64_regs) == 992, "incompatible x86 frame");
 
 #define IMPORT(name) __attribute__((import_module("unkernel"), import_name(#name)))
 IMPORT(cpu_run) uint32_t cpu_run(struct kw_cpu *, struct kw_regs *);
 IMPORT(cpu_flush) void cpu_flush(struct kw_cpu *, uint64_t, uint64_t);
 IMPORT(cpu_clear) void cpu_clear(struct kw_cpu *);
 IMPORT(cpu_set_isa) uint64_t cpu_set_isa(struct kw_cpu *, uint64_t);
+IMPORT(cpu_x64_run) uint32_t cpu_x64_run(struct kw_cpu *, struct kw_x64_regs *);
+IMPORT(cpu_x64_isa_supported) uint64_t cpu_x64_isa_supported(void);
+IMPORT(cpu_x64_set_isa) uint64_t cpu_x64_set_isa(struct kw_cpu *, uint64_t);
+IMPORT(cpu_x64_load_segment) uint64_t cpu_x64_load_segment(struct kw_x64_regs *,
+                                                            uint32_t, uint32_t);
 
 void kw_cpu_init(struct kw_cpu *cpu)
 {
@@ -39,6 +49,31 @@ uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
 	return cpu_run(cpu, regs);
 }
 void kw_clear_reservation(struct kw_cpu *cpu) { cpu_clear(cpu); }
+uint32_t kw_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs)
+{
+	return cpu_x64_run(cpu, regs);
+}
+uint64_t kw_x64_isa_supported(void) { return cpu_x64_isa_supported(); }
+uint64_t kw_x64_set_isa(struct kw_cpu *cpu, uint64_t isa)
+{
+	return cpu_x64_set_isa(cpu, isa & kw_x64_isa_supported());
+}
+uint64_t kw_x64_load_segment(struct kw_x64_regs *regs, uint32_t seg, uint32_t sel)
+{
+	return cpu_x64_load_segment(regs, seg, sel);
+}
+void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
+                             uint64_t value, uint32_t success)
+{
+	unsigned dst = cpu->ev.insn & 15, size = (cpu->ev.insn >> 8) & 255;
+	uint64_t result = success ? value : 0;
+	if (size == 16)
+		result = (regs->gpr[dst] & ~0xffffULL) | (result & 0xffff);
+	if (size == 32)
+		result = (uint32_t)result;
+	regs->gpr[dst] = result;
+	regs->rflags = (regs->rflags & ~0x8d5ULL) | !!success;
+}
 void kw_flush_tlb_all(struct kw_cpu *cpu) { cpu_flush(cpu, 0, 0); }
 void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end)
 {

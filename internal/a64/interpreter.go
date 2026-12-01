@@ -45,6 +45,9 @@ type Interpreter struct {
 	access            uint32
 	stop              int
 	decoded           [4096]vectorOp
+	// foreign is told of every store that goes through UserPage, and
+	// reports whether another translator has code from the page.
+	foreign func(page []byte) bool
 }
 
 // SupportedISA contains the eight optional extensions in CPU ABI 4.
@@ -52,6 +55,27 @@ const SupportedISA uint64 = 0xff
 
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	return &Interpreter{mmu: pageTables{ram: ram}, fast: fast, isa: SupportedISA, exclusive: noPage}
+}
+
+// SetForeign names the function that hears of stores into pages which
+// another translator, of another instruction set, may have code from. Such a
+// page takes no store of translated AArch64 code that the function does not
+// hear of.
+func (s *Interpreter) SetForeign(f func(page []byte) bool) {
+	s.foreign = f
+	if s.fast != nil {
+		s.fast.foreign = f
+	}
+}
+
+// HasCode reports whether the AArch64 translator has code from the page,
+// which is one that UserPage returned.
+func (s *Interpreter) HasCode(page []byte) bool {
+	if s.fast == nil || len(page) == 0 {
+		return false
+	}
+	at := uint64(uintptr(unsafe.Pointer(&page[0])) - s.fast.ramBase)
+	return at >= s.mmu.physBase && s.fast.pages[(at-s.mmu.physBase)>>12] != nil
 }
 
 func (s *Interpreter) ClearReservation() {
@@ -86,11 +110,7 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 	c := ram[uint64(cpu):][:64]
 	regs := ram[uint64(frame):][:800]
 	s.r = (*registers)(unsafe.Pointer(&regs[0]))
-	base, pgd := le.Uint64(c), le.Uint64(c[8:])
-	if s.mmu.physBase != base || s.mmu.pgd != pgd {
-		clear(s.tlb[:])
-		s.mmu.physBase, s.mmu.pgd = base, pgd
-	}
+	s.SetAddressSpace(le.Uint64(c), le.Uint64(c[8:]))
 	start := le.Uint64(c[24:])
 	s.count = le.Uint64(c[32:])
 	left := min(start, limit)
@@ -143,14 +163,23 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 	return s.stop
 }
 
-func (s *Interpreter) page(va uint64, access uint32) []byte {
+// SetAddressSpace selects the Linux user page tables shared by both guest ISAs.
+func (s *Interpreter) SetAddressSpace(base, pgd uint64) {
+	if s.mmu.physBase != base || s.mmu.pgd != pgd {
+		clear(s.tlb[:])
+		s.mmu.physBase, s.mmu.pgd = base, pgd
+	}
+}
+
+// UserPage resolves one user read (0), write (1) or fetch (2). Writes
+// also invalidate ARM translations of the same physical page.
+func (s *Interpreter) UserPage(va uint64, access uint32) []byte {
 	need := uint64(pteV|pteU|pteA) | [...]uint64{pteR, pteR | pteW | pteD, pteX}[access]
 	vpn := va >> 12
 	m := &s.tlb[vpn%uint64(len(s.tlb))]
 	if m.vpn != vpn || m.need&need != need {
 		ppn, ok := s.mmu.walk(va, need)
 		if !ok {
-			s.stop, s.addr, s.access = evFault, va, access
 			return nil
 		}
 		*m = mapping{vpn, ppn, need}
@@ -160,7 +189,19 @@ func (s *Interpreter) page(va uint64, access uint32) []byte {
 			s.fast.loosen(pg)
 		}
 	}
-	return s.mmu.pageBytes(m.ppn)
+	page := s.mmu.pageBytes(m.ppn)
+	if access == 1 && s.foreign != nil {
+		s.foreign(page)
+	}
+	return page
+}
+
+func (s *Interpreter) page(va uint64, access uint32) []byte {
+	p := s.UserPage(va, access)
+	if p == nil {
+		s.stop, s.addr, s.access = evFault, va, access
+	}
+	return p
 }
 
 // transfer preflights both pages before changing either one.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	_ "embed"
 	"errors"
 	"io"
 	"slices"
@@ -20,13 +21,40 @@ func TestBundleUsesHostCPU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
-		return i.Module == "unkernel" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
-	}) {
-		t.Fatal("the bundled kernel must import the host CPU")
+	for _, name := range []string{"cpu_run", "cpu_x64_run"} {
+		if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
+			return i.Module == "unkernel" && i.Name == name && i.Kind == wasm.KindFunc
+		}) {
+			t.Fatalf("missing guest CPU import %s", name)
+		}
+	}
+	if arches, err := Section(Bundle, "roomette.guest_arches"); err != nil || string(arches) != "arm64 amd64" {
+		t.Fatalf("guest architectures %q: %v", arches, err)
 	}
 	if _, ok := mod.Exports["kw_debug_run_ref"]; ok {
 		t.Fatal("the bundled kernel contains the upstream reference interpreter")
+	}
+}
+
+//go:embed testdata/amd64.elf
+var amd64Probe []byte
+
+func TestAMD64Guest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	// The AMD64 probe exercises fork/COW, wait4, signal/XMM restore and uname. Its ARM64
+	// parent then runs its own uname in the same kernel.
+	script := "#!/bin/busybox sh\n/probe\necho \" exit=$?\"\n/bin/busybox uname -m\nexec /bin/busybox poweroff -f\n"
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{
+		"init": []byte(script), "probe": amd64Probe,
+	}})
+	out := strings.ReplaceAll(console.String(), "\r", "")
+	if err != nil || !strings.Contains(out, "x86_64 exit=42\naarch64\n") {
+		t.Fatalf("mixed architecture guest: %v\n%s", err, out)
 	}
 }
 

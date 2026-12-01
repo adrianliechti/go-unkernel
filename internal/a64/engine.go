@@ -335,6 +335,10 @@ type Engine struct {
 	faultAccess uint32
 	faultAddr   uint64
 
+	// foreign reports whether another translator has code from a page:
+	// a store to it is the interpreter's to make.
+	foreign func(page []byte) bool
+
 	Stats Stats
 	Timed bool // measure the durations of Stats, which itself takes time
 }
@@ -827,6 +831,9 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		return false
 	}
 	if how != walkOK {
+		return false
+	}
+	if e.foreign != nil && e.foreign(e.pageBytes(ppn)) {
 		return false
 	}
 	if pg := e.pages[ppn]; pg != nil {

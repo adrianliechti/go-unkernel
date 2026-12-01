@@ -19,6 +19,7 @@ import (
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
 	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 )
 
 // The guest has 3 GiB of memory at the start of 8 GiB of address space. The
@@ -301,8 +302,16 @@ func Run(parent context.Context, c Config) error {
 			switch name {
 			case "cpu_run":
 				return adapt(ft, func(s []uint64) { s[0] = tier.run(uint32(s[0]), uint32(s[1])) })
+			case "cpu_x64_run":
+				return adapt(ft, func(s []uint64) { s[0] = tier.runX64(uint32(s[0]), uint32(s[1])) })
+			case "cpu_x64_isa_supported":
+				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
+			case "cpu_x64_set_isa":
+				return adapt(ft, func(s []uint64) { s[0] = tier.x86.SetISA(s[1]) })
+			case "cpu_x64_load_segment":
+				return adapt(ft, func(s []uint64) { s[0] = tier.x86.LoadSegment(uint32(s[0]), uint32(s[1]), uint32(s[2])) })
 			case "cpu_flush":
-				return adapt(ft, func(s []uint64) { tier.ref.Flush(s[1], s[2]) })
+				return adapt(ft, func(s []uint64) { tier.flush(s[1], s[2]) })
 			case "cpu_clear":
 				return adapt(ft, func(s []uint64) { tier.ref.ClearReservation() })
 			case "cpu_set_isa":
@@ -401,7 +410,7 @@ func Run(parent context.Context, c Config) error {
 	if !ok {
 		return errors.New("kernel does not export kw_abi_version")
 	}
-	if v, err := inst.NewTask().Call(version); err != nil || uint32(v) != 4 {
+	if v, err := inst.NewTask().Call(version); err != nil || (v != 4 && v != 6) {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq = uint32(irq)

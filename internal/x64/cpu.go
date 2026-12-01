@@ -1,0 +1,475 @@
+// Package x64 executes 64-bit user instructions against the Wasm Linux MMU.
+package x64
+
+import (
+	"bytes"
+	"encoding/binary"
+	"unsafe"
+
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+var le = binary.LittleEndian
+
+const (
+	budget = iota
+	syscall
+	fault
+	illegal
+	breakpoint
+	misaligned
+	interrupt
+	fpe
+	gpf
+)
+const running = -1
+
+// This layout is checked against struct kw_x64_regs in tools/kernel/cpu.c.
+type registers struct {
+	gpr                                [16]uint64
+	rip, flags, origAX, fsBase, gsBase uint64
+	cs, ss, ds, es, fs, gs             uint16
+	compat                             uint32
+	tlsBase, tlsLimit, tlsFlags        [3]uint32
+	segBase                            [4]uint32
+	segLimit, segAttr                  [6]uint32
+	mxcsr                              uint32
+	xcr0                               uint64
+	fpuCW, fpuSW, fpuTW, fpuOp         uint16
+	fpuIP, fpuDP                       uint64
+	st                                 [8][16]byte
+	ymm                                [16][32]byte
+	interruptShadow                    uint64
+	_                                  [3]uint64
+}
+
+type Memory interface {
+	SetAddressSpace(base, pgd uint64)
+	UserPage(addr uint64, access uint32) []byte
+}
+
+type decoded struct {
+	raw  [15]byte
+	inst x.Inst
+}
+
+type CPU struct {
+	eng                            *engine
+	NativeInstructions             uint64
+	ram                            []byte
+	mem                            Memory
+	r                              *registers
+	cache                          [4096]decoded
+	inst                           *x.Inst
+	next, addr, detail, count, isa uint64
+	event                          int
+	access                         uint32
+}
+
+func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
+
+// EnableNative makes an x86-64 host translate the guest's code instead of
+// interpreting it, if the host lets a process run code that it wrote.
+func (c *CPU) EnableNative() {
+	if c.eng == nil {
+		c.eng = newEngine(c)
+	}
+}
+
+func (c *CPU) Close() {
+	if c.eng != nil {
+		c.eng.close()
+		c.eng = nil
+	}
+}
+
+// Flush tells the translator that the kernel changed the mappings in
+// [start, end), or all of them if end is 0.
+func (c *CPU) Flush(start, end uint64) {
+	if c.eng != nil {
+		c.eng.flush(start, end)
+	}
+}
+
+// Stored tells the translator of a store into a page that did not go
+// through it, and reports whether it has code from that page.
+func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(page) }
+
+// Timed makes the translator measure how long it runs, and count by name
+// the instructions that it leaves to the interpreter.
+func (c *CPU) Timed(on, names bool) {
+	if c.eng != nil {
+		c.eng.timed = on
+		if on {
+			c.eng.stats.Steps = map[string]uint64{}
+		}
+	}
+}
+
+// Translated returns what the translator counted, or nil without one.
+func (c *CPU) Translated() *Stats {
+	if c.eng == nil {
+		return nil
+	}
+	return &c.eng.stats
+}
+
+func (c *CPU) SetISA(mask uint64) uint64 {
+	c.isa = mask & SupportedISA
+	return c.isa
+}
+
+func (c *CPU) frame(at uint32) *registers {
+	b := c.ram[uint64(at):][:unsafe.Sizeof(registers{})]
+	return (*registers)(unsafe.Pointer(&b[0]))
+}
+
+func (c *CPU) Run(cpu, frame uint32) uint64 {
+	b := c.ram[uint64(cpu):][:64]
+	c.r = c.frame(frame)
+	base, pgd := le.Uint64(b), le.Uint64(b[8:])
+	c.mem.SetAddressSpace(base, pgd)
+	irq := le.Uint64(b[16:])
+	left := le.Uint64(b[24:])
+	c.count = le.Uint64(b[32:])
+	c.addr, c.detail, c.access = 0, 0, 0
+	c.event = running
+	var pending *uint32
+	if irq != 0 {
+		pending = (*uint32)(unsafe.Pointer(&c.ram[irq : irq+4][0]))
+	}
+	if c.eng != nil {
+		c.eng.space(base, pgd)
+	}
+	// How many instructions the interpreter runs before translated code
+	// is tried again.
+	var steps uint64
+	for c.event == running {
+		if pending != nil && *pending != 0 {
+			c.event = interrupt
+			break
+		}
+		if left == 0 {
+			c.event = budget
+			break
+		}
+		if steps == 0 && left >= maxBlock && left < 1<<62 && c.eng != nil && c.isa == SupportedISA && c.eng.usable(c.r) {
+			steps = c.eng.run(&left, pending)
+			continue
+		}
+		if steps > 0 {
+			steps--
+		}
+		d := c.fetch()
+		if d == nil {
+			break
+		}
+		c.inst = &d.inst
+		c.next = c.r.rip + uint64(d.inst.Len)
+		if c.r.compat != 0 || !c.step() {
+			c.event, c.addr = illegal, c.r.rip
+			for i, b := range d.raw[:min(8, d.inst.Len)] {
+				c.detail |= uint64(b) << (8 * i)
+			}
+		}
+		switch c.event {
+		case running, syscall, breakpoint:
+			c.r.rip = c.next
+			c.count++
+			left--
+		}
+	}
+	le.PutUint64(b[24:], left)
+	le.PutUint64(b[32:], c.count)
+	le.PutUint32(b[40:], uint32(c.event))
+	le.PutUint32(b[44:], c.access)
+	le.PutUint64(b[48:], c.addr)
+	le.PutUint64(b[56:], c.detail)
+	return uint64(c.event)
+}
+
+func (c *CPU) page(va uint64, access uint32) []byte {
+	if upper := va >> 47; upper != 0 && upper != 0x1ffff {
+		c.event, c.addr = gpf, c.r.rip
+		return nil
+	}
+	p := c.mem.UserPage(va, access)
+	if p == nil {
+		c.event, c.addr, c.access = fault, va, access
+	} else if access == 1 && c.eng != nil {
+		c.eng.stored(p)
+	}
+	return p
+}
+
+// Every cache hit compares the bytes at the current executable mapping.
+// Stores through aliases, page reuse and COW can all change those bytes.
+func (c *CPU) fetch() *decoded {
+	pc := c.r.rip
+	page := c.page(pc, 2)
+	if page == nil {
+		return nil
+	}
+	data := page[pc&4095:]
+	d := &c.cache[(pc^(pc>>12))%uint64(len(c.cache))]
+	if n := d.inst.Len; n > 0 && n <= len(data) {
+		if bytes.Equal(d.raw[:n], data[:n]) {
+			return d
+		}
+	} else if n > 0 && bytes.Equal(d.raw[:len(data)], data) {
+		// One that the next page has the end of.
+		if p := c.mem.UserPage(pc+uint64(len(data)), 2); p != nil && bytes.Equal(d.raw[len(data):n], p[:n-len(data)]) {
+			return d
+		}
+	}
+	inst, err := decode(data)
+	if (err != nil || inst.Op == 0) && len(data) < 15 {
+		// A zero-padded lookahead distinguishes an incomplete prefix or
+		// instruction from an invalid opcode at the end of this page.
+		var window [15]byte
+		n := copy(window[:], data)
+		look, _ := decode(window[:])
+		if look.Len > n || inst.Op == 0 && err == nil || err == x.ErrTruncated {
+			p := c.page(pc+uint64(n), 2)
+			if p == nil {
+				return nil
+			}
+			copy(window[n:], p)
+			data = window[:]
+			inst, err = decode(data)
+		}
+	}
+	if err != nil || inst.Op == 0 {
+		c.event, c.addr = illegal, pc
+		for i, b := range data[:min(len(data), 8)] {
+			c.detail |= uint64(b) << (8 * i)
+		}
+		return nil
+	}
+	for _, p := range inst.Prefix {
+		if p&x.PrefixInvalid != 0 {
+			c.event, c.addr = illegal, pc
+			return nil
+		}
+	}
+	d.inst = inst
+	copy(d.raw[:], data[:inst.Len])
+	return d
+}
+
+func decode(b []byte) (x.Inst, error) {
+	// x86asm lacks these CET encodings. With shadow stacks and indirect
+	// branch tracking disabled, ENDBR and register-form RDSSP are NOPs.
+	if len(b) >= 4 && b[0] == 0xf3 {
+		pos := 1
+		if b[pos]&0xf0 == 0x40 {
+			pos++
+		}
+		if len(b) >= pos+3 && b[pos] == 0x0f && b[pos+1] == 0x1e {
+			modrm := b[pos+2]
+			if modrm == 0xfa || modrm == 0xfb || modrm&0xf8 == 0xc8 {
+				return x.Inst{Op: x.NOP, Len: pos + 3, Mode: 64}, nil
+			}
+		}
+	}
+	var inst x.Inst
+	var err error
+	matched := false
+	// Segment and address-size overrides may precede the three-byte VEX.
+	for p, prefix := range b[:min(12, len(b))] {
+		switch prefix {
+		case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67:
+			continue
+		case 0xc4:
+			inst, matched, err = decodeBMI(b, p)
+		}
+		break
+	}
+	if !matched {
+		inst, err = x.Decode(b, 64)
+	}
+	// x86asm represents ModRM disp32 as an unsigned word. Long mode
+	// sign-extends it. The A0..A3 moffs encodings have a full address.
+	if opcode := byte(inst.Opcode >> 24); inst.AddrSize == 64 && (opcode < 0xa0 || opcode > 0xa3) {
+		for j, a := range inst.Args {
+			if m, ok := a.(x.Mem); ok && m.Disp > 0x7fffffff {
+				m.Disp = int64(int32(m.Disp))
+				inst.Args[j] = m
+			}
+		}
+	}
+	return inst, err
+}
+
+// Preflight both pages before exposing any part of a store.
+func (c *CPU) transfer(va uint64, buf []byte, write bool) bool {
+	var access uint32
+	if write {
+		access = 1
+	}
+	first := c.page(va, access)
+	if first == nil {
+		return false
+	}
+	first = first[va&4095:]
+	n := min(len(buf), len(first))
+	var second []byte
+	if n < len(buf) {
+		second = c.page(va+uint64(n), access)
+		if second == nil {
+			return false
+		}
+	}
+	if write {
+		copy(first, buf[:n])
+		copy(second, buf[n:])
+	} else {
+		copy(buf[:n], first)
+		copy(buf[n:], second)
+	}
+	return true
+}
+
+func mask(n int) uint64            { return ^uint64(0) >> (64 - n*8) }
+func signed(v uint64, n int) int64 { shift := uint(64 - n*8); return int64(v<<shift) >> shift }
+
+func regInfo(r x.Reg) (int, int, uint) {
+	switch {
+	case r >= x.AL && r <= x.BL:
+		return int(r - x.AL), 1, 0
+	case r >= x.AH && r <= x.BH:
+		return int(r - x.AH), 1, 8
+	case r >= x.SPB && r <= x.R15B:
+		return 4 + int(r-x.SPB), 1, 0
+	case r >= x.AX && r <= x.R15W:
+		return int(r - x.AX), 2, 0
+	case r >= x.EAX && r <= x.R15L:
+		return int(r - x.EAX), 4, 0
+	case r >= x.RAX && r <= x.R15:
+		return int(r - x.RAX), 8, 0
+	}
+	return -1, 0, 0
+}
+
+func (c *CPU) reg(r x.Reg) uint64 {
+	if r == x.RIP || r == x.EIP {
+		return c.next
+	}
+	i, n, shift := regInfo(r)
+	if i >= 0 {
+		return (c.r.gpr[i] >> shift) & mask(n)
+	}
+	switch r {
+	case x.FS:
+		return uint64(c.r.fs)
+	case x.GS:
+		return uint64(c.r.gs)
+	case x.CS:
+		return uint64(c.r.cs)
+	case x.SS:
+		return uint64(c.r.ss)
+	case x.DS:
+		return uint64(c.r.ds)
+	case x.ES:
+		return uint64(c.r.es)
+	}
+	return 0
+}
+
+func (c *CPU) address(m x.Mem, segment bool) uint64 {
+	v := uint64(m.Disp) + c.reg(m.Base) + uint64(m.Scale)*c.reg(m.Index)
+	if c.inst.AddrSize == 32 {
+		v = uint64(uint32(v))
+	}
+	if segment {
+		switch m.Segment {
+		case x.FS:
+			v += c.r.fsBase
+		case x.GS:
+			v += c.r.gsBase
+		}
+	}
+	return v
+}
+
+func (c *CPU) width(a x.Arg) int {
+	if r, ok := a.(x.Reg); ok {
+		_, w, _ := regInfo(r)
+		if w != 0 {
+			return w
+		}
+		if r >= x.ES && r <= x.GS {
+			return 2
+		}
+	}
+	if _, ok := a.(x.Mem); ok && c.inst.MemBytes > 0 {
+		return c.inst.MemBytes
+	}
+	return c.inst.DataSize / 8
+}
+
+func (c *CPU) read(a x.Arg, n int) uint64 {
+	if c.event != running {
+		return 0
+	}
+	switch t := a.(type) {
+	case x.Reg:
+		return c.reg(t)
+	case x.Imm:
+		return uint64(t)
+	case x.Rel:
+		return c.next + uint64(int64(t))
+	case x.Mem:
+		var b [8]byte
+		if n >= 1 && n <= 8 && c.transfer(c.address(t, true), b[:n], false) {
+			return le.Uint64(b[:])
+		}
+	}
+	return 0
+}
+
+func (c *CPU) write(a x.Arg, n int, v uint64) bool {
+	if c.event != running {
+		return false
+	}
+	switch t := a.(type) {
+	case x.Reg:
+		i, w, shift := regInfo(t)
+		if i < 0 {
+			return false
+		}
+		v &= mask(w)
+		if w >= 4 {
+			c.r.gpr[i] = v
+		} else {
+			c.r.gpr[i] = c.r.gpr[i]&^(mask(w)<<shift) | v<<shift
+		}
+	case x.Mem:
+		var b [8]byte
+		if n < 1 || n > 8 {
+			return false
+		}
+		le.PutUint64(b[:], v)
+		return c.transfer(c.address(t, true), b[:n], true)
+	default:
+		return false
+	}
+	return true
+}
+
+func (c *CPU) push(v uint64, n int) {
+	if c.event != running {
+		return
+	}
+	var b [8]byte
+	le.PutUint64(b[:], v)
+	sp := c.r.gpr[4] - uint64(n)
+	if c.transfer(sp, b[:n], true) {
+		c.r.gpr[4] = sp
+	}
+}
+func (c *CPU) stack(addr uint64, n int) uint64 {
+	var b [8]byte
+	c.transfer(addr, b[:n], false)
+	return le.Uint64(b[:])
+}

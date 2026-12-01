@@ -1,0 +1,181 @@
+package x64
+
+import (
+	"math/big"
+
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+func (c *CPU) fisttp() bool {
+	n := c.inst.MemBytes
+	top := c.st(0)
+	e := unpack80(c.r.st[top][:])
+	v := uint64(1) << (8*n - 1) // integer indefinite on masked invalid conversion
+	var status uint16
+	if c.r.fpuTW>>(2*top)&3 == 3 {
+		status = 0x41 // stack underflow and invalid operation
+	} else if e.exponent&0x7fff == 0x7fff {
+		status = 1
+	} else {
+		i, accuracy := e.number().Int(nil)
+		if !i.IsInt64() || signed(uint64(i.Int64()), n) != i.Int64() {
+			status = 1
+		} else {
+			v = uint64(i.Int64())
+			if accuracy != big.Exact {
+				status = 1 << 5
+			}
+		}
+	}
+	if status&0x3f&^c.r.fpuCW != 0 {
+		c.r.fpuSW = c.r.fpuSW&^0x200 | status | 0x8080
+		return true
+	}
+	if c.write(c.inst.Args[0], n, v) {
+		c.r.fpuSW = c.r.fpuSW&^0x200 | status
+		c.popST()
+	}
+	return true
+}
+
+func (c *CPU) sse3() bool {
+	i := c.inst
+	a, b := i.Args[0], i.Args[1]
+	if i.Op == x.LDDQU {
+		s, ok := c.getVector(b, 16)
+		return ok && c.putVector(a, s, 16) || c.event != running
+	}
+	size := 16
+	if i.Op == x.MOVDDUP {
+		size = 8
+	}
+	s, ok := c.alignedVector(b, size)
+	if !ok {
+		return c.event != running
+	}
+	var out vector
+	switch i.Op {
+	case x.MOVDDUP:
+		copy(out[:8], s[:8])
+		copy(out[8:], s[:8])
+	case x.MOVSHDUP, x.MOVSLDUP:
+		off := 0
+		if i.Op == x.MOVSHDUP {
+			off = 4
+		}
+		for j := 0; j < 16; j += 4 {
+			copy(out[j:j+4], s[j&8+off:])
+		}
+	default:
+		d, _ := c.getVector(a, 16)
+		n := 4
+		switch i.Op {
+		case x.ADDSUBPD, x.HADDPD, x.HSUBPD:
+			n = 8
+		}
+		for j := 0; j < 16; j += n {
+			l, r := floating(d[j:], n), floating(s[j:], n)
+			if i.Op != x.ADDSUBPS && i.Op != x.ADDSUBPD {
+				input := d
+				if j >= 8 {
+					input = s
+				}
+				p := 2 * (j & 7)
+				l, r = floating(input[p:], n), floating(input[p+n:], n)
+			}
+			sub := i.Op == x.HSUBPS || i.Op == x.HSUBPD ||
+				(i.Op == x.ADDSUBPS || i.Op == x.ADDSUBPD) && (j/n)%2 == 0
+			if sub {
+				setFloat(out[j:], n, l-r)
+			} else {
+				setFloat(out[j:], n, l+r)
+			}
+		}
+	}
+	return c.putVector(a, out, 16)
+}
+
+func (c *CPU) ssse3() bool {
+	i := c.inst
+	a, b := i.Args[0], i.Args[1]
+	size := 16
+	if r := a.(x.Reg); r >= x.M0 && r <= x.M7 {
+		size = 8
+	}
+	s, ok := c.alignedVector(b, size)
+	if !ok {
+		return c.event != running
+	}
+	d, _ := c.getVector(a, size)
+	var out vector
+	switch i.Op {
+	case x.PALIGNR:
+		var joined [32]byte
+		copy(joined[:size], s[:size])
+		copy(joined[size:], d[:size])
+		off := min(2*size, int(byte(c.read(i.Args[2], 1))))
+		copy(out[:size], joined[off:2*size])
+	case x.PSHUFB:
+		for j, selector := range s[:size] {
+			if selector&0x80 == 0 {
+				out[j] = d[int(selector)&(size-1)]
+			}
+		}
+	case x.PMADDUBSW:
+		for j := 0; j < size; j += 2 {
+			v := int64(d[j])*int64(int8(s[j])) + int64(d[j+1])*int64(int8(s[j+1]))
+			setLane(out[j:], 2, saturateWord(v))
+		}
+	case x.PMULHRSW:
+		for j := 0; j < size; j += 2 {
+			v := signed(lane(d[j:], 2), 2) * signed(lane(s[j:], 2), 2)
+			setLane(out[j:], 2, uint64((v+0x4000)>>15))
+		}
+	case x.PHADDW, x.PHADDD, x.PHADDSW, x.PHSUBW, x.PHSUBD, x.PHSUBSW:
+		n := 2
+		if i.Op == x.PHADDD || i.Op == x.PHSUBD {
+			n = 4
+		}
+		for j := 0; j < size; j += n {
+			input := d
+			if j >= size/2 {
+				input = s
+			}
+			p := 2 * (j % (size / 2))
+			l, r := signed(lane(input[p:], n), n), signed(lane(input[p+n:], n), n)
+			v := l + r
+			if i.Op == x.PHSUBW || i.Op == x.PHSUBD || i.Op == x.PHSUBSW {
+				v = l - r
+			}
+			if i.Op == x.PHADDSW || i.Op == x.PHSUBSW {
+				v = int64(saturateWord(v))
+			}
+			setLane(out[j:], n, uint64(v))
+		}
+	default: // PABS or PSIGN
+		n := 1
+		switch i.Op {
+		case x.PABSW, x.PSIGNW:
+			n = 2
+		case x.PABSD, x.PSIGND:
+			n = 4
+		}
+		for j := 0; j < size; j += n {
+			sign := signed(lane(s[j:], n), n)
+			v := signed(lane(d[j:], n), n)
+			switch i.Op {
+			case x.PABSB, x.PABSW, x.PABSD:
+				v = sign
+			}
+			if sign < 0 {
+				v = -v
+			} else if sign == 0 {
+				v = 0
+			}
+			setLane(out[j:], n, uint64(v))
+		}
+	}
+	return c.putVector(a, out, size)
+}
+
+func saturateWord(v int64) uint64 { return uint64(max(-32768, min(32767, v))) }

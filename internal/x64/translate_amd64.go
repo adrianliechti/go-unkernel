@@ -1,0 +1,1062 @@
+package x64
+
+import (
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+// A tinst is one guest instruction of the block being translated.
+type tinst struct {
+	off  int // in the page
+	inst x.Inst
+	p    parsed
+	info opInfo
+	tail []byte // what the instruction has of the page after the block's
+	// The flags that something reads after this point, the instruction
+	// itself included, before anything sets them: code that the
+	// translator adds in front of the instruction keeps those.
+	live uint8
+}
+
+// A late stub is code that the block's straight path jumps to: it is
+// emitted after the path.
+type late struct {
+	kind    uint8
+	at      int   // the offset of the jump on the path that leads here
+	k       int   // the block's instructions retired before the stub runs
+	target  int64 // lateTaken, lateChain: where to, from the start of the page
+	off     int   // else: the instruction
+	resume  int   // lateMiss: where the instruction's code starts
+	size    uint8
+	write   bool
+	align   bool
+	wrapped bool // RAX holds the flags, and hC holds RAX
+	linked  bool // lateChain: the jump already goes to the target's block
+}
+
+const (
+	lateMiss   = iota // an address is not in the table
+	lateIRQ           // a pending interrupt at block entry
+	lateBudget        // the budget does not cover the block
+	lateTaken         // a conditional branch is taken
+	lateChain         // the target's block is not known yet
+	lateStep          // the instruction is the interpreter's after all
+)
+
+type translator struct {
+	asm
+	e      *engine
+	base   uintptr // host address of b[0]
+	pg     *page
+	n      int // instructions translated
+	resume int // where the code of the instruction being translated starts
+	late   []late
+	exits  []int
+}
+
+// exit emits the way out to the engine through exit d.
+func (t *translator) exit(d exitDesc) int {
+	id := t.e.exits.add(d)
+	t.exits = append(t.exits, id)
+	t.movImm(false, slot(slotInfo), int32(id))
+	t.jmpAbs(t.base, t.e.exitCommon)
+	return id
+}
+
+// pcConst loads the guest address that is off from the start of the block's
+// page into r: the address of the page as the guest has it now, plus off.
+func (t *translator) pcConst(r uint8, off int64) {
+	t.mov(true, r, slot(slotPage))
+	for off != 0 {
+		step := max(min(off, 1<<31-1), -1<<31)
+		t.lea(true, r, xm(r, int32(step)))
+		off -= step
+	}
+}
+
+// operand is the memory operand of p with the host's registers for the
+// guest's. A base that has no host register is loaded into hA, an index
+// into hB.
+func (t *translator) operand(p *parsed) opnd {
+	m := opnd{mem: true, reg: noReg, index: noReg, scale: p.scale, disp: p.disp}
+	if p.base != noReg {
+		if m.reg = home[p.base]; m.reg == homed {
+			t.mov(true, hA, homeSlot[p.base])
+			m.reg = hA
+		}
+	}
+	if p.index != noReg {
+		if m.index = home[p.index]; m.index == homed {
+			t.mov(true, hB, homeSlot[p.index])
+			m.index = hB
+		}
+	}
+	return m
+}
+
+// ea computes the guest address of the instruction's memory operand in hA.
+// It uses hB.
+func (t *translator) ea(ti *tinst) {
+	p := &ti.p
+	if p.ripRel {
+		t.pcConst(hA, int64(ti.off+ti.inst.Len)+int64(p.disp))
+	} else if m := t.operand(p); m.reg == noReg && m.index == noReg {
+		t.movImm(true, xr(hA), p.disp)
+	} else {
+		t.lea(true, hA, m)
+	}
+	switch p.seg {
+	case 0x64:
+		t.mov(true, hB, slot(slotFS))
+		t.lea(true, hA, xmi(hA, hB, 0, 0))
+	case 0x65:
+		t.mov(true, hB, slot(slotGS))
+		t.lea(true, hA, xmi(hA, hB, 0, 0))
+	}
+}
+
+// wrap keeps the flags in RAX, and RAX in hC, across code that changes
+// them; unwrap is the way back.
+func (t *translator) wrap() {
+	t.mov(true, hC, xr(hRAX))
+	t.saveFlags()
+}
+
+func (t *translator) unwrap() {
+	t.loadFlags()
+	t.mov(true, hRAX, xr(hC))
+}
+
+// check turns the guest address in hA into the host's, for an access of
+// size bytes. It uses hB, and changes the flags unless something reads them
+// later: then RAX keeps them meanwhile.
+func (t *translator) check(ti *tinst, size int, write, align bool) {
+	wrap := ti.live != 0
+	if wrap {
+		t.wrap()
+	}
+	t.mov(true, hB, xr(hA))
+	t.shr(true, hB, 7)
+	t.aluImm(aluAnd, false, xr(hB), (tlbSize-1)<<5)
+	tag := int32(tlbOff)
+	if write {
+		tag += 8
+	}
+	// What is left is where in the page the address is, if the page is
+	// the entry's; anything else is a large number.
+	t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
+	var miss int
+	if align {
+		t.testImm(hA, ^0xff0)
+		miss = t.jcc(ccNE)
+	} else {
+		t.aluImm(aluCmp, true, xr(hA), int32(1<<12-size+1))
+		miss = t.jcc(ccAE)
+	}
+	t.late = append(t.late, late{kind: lateMiss, at: miss, k: t.n, off: ti.off, resume: t.resume,
+		size: uint8(size), write: write, align: align, wrapped: wrap})
+	t.alu(aluAdd, true, hA, xmi(hSt, hB, 0, tlbOff+16))
+	if wrap {
+		t.unwrap()
+	}
+}
+
+// probe continues at the guest pc in hA if the jump cache has its block. It
+// reads and changes no flag: the guest's may be on their way to the block.
+// So the index is cut out of the pc by two shifts that leave the flags
+// alone, a match is a sum of zero, and the branch on it is JRCXZ.
+func (t *translator) probe() {
+	t.mov(true, hC, xr(hRCX))
+	t.movImm32(hRCX, 64-jcBits)
+	t.shiftx(1, hB, hA, hRCX)
+	t.movImm32(hRCX, 64-jcBits-4)
+	t.shiftx(3, hB, hB, hRCX) // the entry's place in the cache
+	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
+	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
+	hit := t.jrcxz()
+	t.mov(true, hRCX, xr(hC))
+	t.exit(exitDesc{kind: xJump, k: t.n})
+	t.bind8(hit)
+	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff+8))
+	t.xchg(hRCX, hC)
+	t.jmpReg(hC)
+}
+
+// jump continues at a guest pc that is known now: target is from the start
+// of the block's page.
+func (t *translator) jump(target int64) {
+	if target < 0 || target >= 1<<12 {
+		// Another page may be mapped differently by the time this runs,
+		// so the cache of the current mappings decides.
+		t.pcConst(hA, target)
+		t.probe()
+		return
+	}
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 {
+		at := t.jmp()
+		le.PutUint32(t.b[at:], uint32(int64(b.direct)-int64(t.base)-int64(at)-4))
+		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})
+		return
+	}
+	t.late = append(t.late, late{kind: lateChain, at: t.jmp(), target: target})
+}
+
+// regIsDigit reports whether the reg field of a general instruction is part
+// of its opcode.
+func regIsDigit(p *parsed) bool {
+	switch p.esc {
+	case 0:
+		switch p.op {
+		case 0x80, 0x81, 0x83, 0x8f, 0xc0, 0xc1, 0xc6, 0xc7, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff:
+			return true
+		}
+	case 1:
+		return p.op == 0xba || p.op&0xf0 == 0x90 || p.op == 0x1f
+	}
+	return false
+}
+
+func regNumber(a x.Arg) int {
+	r, ok := a.(x.Reg)
+	if !ok {
+		return -1
+	}
+	n, _, _ := regInfo(r)
+	return n
+}
+
+// writes reports whether the instruction may change general register g, so
+// that one kept in the state has to be written back.
+func writes(ti *tinst, g uint8) bool {
+	switch {
+	case ti.info.ro, ti.info.kind == kXG:
+		return false
+	case ti.inst.Op == x.XCHG, ti.inst.Op == x.XADD:
+		return true
+	}
+	return regNumber(ti.inst.Args[0]) == int(g)
+}
+
+// reads reports whether the instruction needs the value that general
+// register g has: not if it only sets all of it.
+func reads(ti *tinst, g uint8) bool {
+	switch ti.inst.Op {
+	case x.MOV, x.MOVZX, x.MOVSX, x.MOVSXD:
+		r, ok := ti.inst.Args[0].(x.Reg)
+		if !ok {
+			return true
+		}
+		n, size, _ := regInfo(r)
+		return n != int(g) || size < 4 || regNumber(ti.inst.Args[1]) == int(g)
+	}
+	return true
+}
+
+// same emits an instruction as the guest has it: every register that it
+// names is the host's own.
+func (t *translator) same(p *parsed) {
+	if p.opsize {
+		t.raw(0x66)
+	}
+	if p.rep != 0 {
+		t.raw(p.rep)
+	}
+	if p.rex != 0 {
+		t.raw(p.rex)
+	}
+	t.raw(p.b[p.op0:]...)
+}
+
+// encode emits the instruction of p with other operands: reg in its reg
+// field, unless that is part of the opcode, and rm for what the guest's
+// ModRM, SIB and displacement say.
+func (t *translator) encode(p *parsed, reg uint8, rm opnd) {
+	if p.opsize {
+		t.raw(0x66)
+	}
+	if p.rep != 0 {
+		t.raw(p.rep)
+	}
+	if rex := rexOf(p.rex&8 != 0, reg, rm); rex != 0x40 || p.rex != 0 {
+		t.raw(rex)
+	}
+	t.raw(p.b[p.op0:p.opEnd]...)
+	t.modrm(reg, rm)
+	t.raw(p.b[p.imm:]...)
+}
+
+// A back is a guest register without a host register that an instruction
+// may have changed in the scratch register it ran on.
+type back struct {
+	to   opnd
+	from uint8
+}
+
+// field makes guest register g an operand: its host register, or scratch
+// with its value.
+func (t *translator) field(ti *tinst, g, scratch uint8, backs []back) (uint8, []back) {
+	h := home[g]
+	if h != homed {
+		return h, backs
+	}
+	if reads(ti, g) {
+		t.mov(true, scratch, homeSlot[g])
+	}
+	if writes(ti, g) {
+		backs = append(backs, back{homeSlot[g], scratch})
+	}
+	return scratch, backs
+}
+
+// generic translates an instruction by writing it again.
+func (t *translator) generic(ti *tinst) bool {
+	p, info := &ti.p, ti.info
+	if !p.modrm {
+		return t.opcodeReg(ti)
+	}
+	mem := p.mod != 3
+	regG := info.kind == kGX || info.kind == kInt && !regIsDigit(p)
+	rmG := info.kind == kInt || info.kind == kXG || info.kind == kXGw
+	reg, rm := p.regField(), xr(p.rmField())
+	if mem {
+		size := int(info.size)
+		if size == 0 {
+			size = ti.inst.MemBytes
+		}
+		if size <= 0 || size > 16 {
+			return false
+		}
+		_, first := ti.inst.Args[0].(x.Mem)
+		t.ea(ti)
+		t.check(ti, size, info.store && first, info.align)
+		rm = xm(hA, 0)
+		if info.high {
+			// RSI, which the instruction cannot name beside a high
+			// byte, has the address for it, and needs no prefix.
+			t.mov(true, hC, xr(hRSI))
+			t.mov(true, hRSI, xr(hA))
+			t.encode(p, p.reg, xm(hRSI, 0))
+			t.mov(true, hRSI, xr(hC))
+			return true
+		}
+	}
+	var store [2]back
+	backs := store[:0]
+	if regG {
+		reg, backs = t.field(ti, reg, hB, backs)
+	}
+	if rmG && !mem {
+		switch g := p.rmField(); {
+		case home[g] != homed:
+			rm = xr(home[g])
+		case regG && g == p.regField():
+			rm = xr(hB)
+		default:
+			var h uint8
+			h, backs = t.field(ti, g, hA, backs)
+			rm = xr(h)
+		}
+	}
+	t.encode(p, reg, rm)
+	for _, b := range backs {
+		t.movTo(true, b.to, b.from)
+	}
+	return true
+}
+
+// opcodeReg translates the instructions whose register is in the opcode:
+// mov of a constant, xchg with the accumulator and bswap.
+func (t *translator) opcodeReg(ti *tinst) bool {
+	p := &ti.p
+	g := p.op&7 | p.rex&1<<3
+	var store [1]back
+	h, backs := t.field(ti, g, hB, store[:0])
+	if p.opsize {
+		t.raw(0x66)
+	}
+	rex := 0x40 | p.rex&8
+	if h >= 8 {
+		rex |= 1
+	}
+	if rex != 0x40 || p.rex != 0 {
+		t.raw(rex)
+	}
+	t.raw(p.b[p.op0 : p.opEnd-1]...)
+	t.raw(p.op&0xf8 | h&7)
+	t.raw(p.b[p.imm:]...)
+	for _, b := range backs {
+		t.movTo(true, b.to, b.from)
+	}
+	return true
+}
+
+// leaInst translates LEA, which computes an address and reaches for nothing.
+func (t *translator) leaInst(ti *tinst) {
+	p := &ti.p
+	g := p.regField()
+	dst := home[g]
+	if dst == homed {
+		dst = hB
+	}
+	w := p.rex&8 != 0
+	switch {
+	case p.ripRel && w:
+		t.pcConst(dst, int64(ti.off+ti.inst.Len)+int64(p.disp))
+	case p.ripRel:
+		t.pcConst(hA, int64(ti.off+ti.inst.Len)+int64(p.disp))
+		t.mov(false, dst, xr(hA))
+	default:
+		t.lea(w, dst, t.operand(p))
+	}
+	if home[g] == homed {
+		t.movTo(true, homeSlot[g], hB)
+	}
+}
+
+// push writes a constant below the guest's stack pointer, 64 bits of it,
+// and moves the stack pointer there.
+func (t *translator) push(ti *tinst, v int32) {
+	t.lea(true, hA, xm(hSP, -8))
+	t.check(ti, 8, true, false)
+	t.movImm(true, xm(hA, 0), v)
+	t.lea(true, hSP, xm(hSP, -8))
+}
+
+// pushReturn pushes the address of the instruction after ti.
+func (t *translator) pushReturn(ti *tinst) {
+	t.lea(true, hA, xm(hSP, -8))
+	t.check(ti, 8, true, false)
+	t.pcConst(hB, int64(ti.off+ti.inst.Len))
+	t.movTo(true, xm(hA, 0), hB)
+	t.lea(true, hSP, xm(hSP, -8))
+}
+
+// target loads the guest address that an indirect jump or call goes to into
+// hA.
+func (t *translator) target(ti *tinst) {
+	p := &ti.p
+	if p.mod != 3 {
+		t.ea(ti)
+		t.check(ti, 8, false, false)
+		t.mov(true, hA, xm(hA, 0))
+	} else if g := p.rmField(); home[g] == homed {
+		t.mov(true, hA, homeSlot[g])
+	} else {
+		t.mov(true, hA, xr(home[g]))
+	}
+}
+
+func rel(i *x.Inst) (int64, bool) {
+	r, ok := i.Args[0].(x.Rel)
+	return int64(r), ok
+}
+
+// div translates a division of RDX:RAX whose quotient fits, which the host
+// then makes. Any other is the interpreter's to make or to refuse: on the
+// host it would trap. A division leaves no flag defined, so the tests may
+// change them.
+func (t *translator) div(ti *tinst) bool {
+	p := &ti.p
+	w := p.rex&8 != 0
+	var rm opnd
+	scratch := uint8(hA)
+	if p.mod != 3 {
+		size := 4
+		if w {
+			size = 8
+		}
+		t.ea(ti)
+		t.check(ti, size, false, false)
+		rm, scratch = xm(hA, 0), hB
+	} else if g := p.rmField(); home[g] == homed {
+		t.mov(true, hB, homeSlot[g])
+		rm = xr(hB)
+	} else {
+		rm = xr(home[g])
+	}
+	slow := func(cc uint8) {
+		t.late = append(t.late, late{kind: lateStep, at: t.jcc(cc), k: t.n, off: ti.off})
+	}
+	if p.reg == 6 {
+		// The high half below the divisor, which also is not zero then.
+		t.alu(aluCmp, w, hRDX, rm)
+		slow(ccAE)
+	} else {
+		// A divisor that is neither zero nor minus one, and a dividend
+		// that is RAX with its sign in RDX.
+		t.aluImm(aluCmp, w, rm, 0)
+		slow(ccE)
+		t.aluImm(aluCmp, w, rm, -1)
+		slow(ccE)
+		t.mov(w, scratch, xr(hRAX))
+		n := uint8(31)
+		if w {
+			n = 63
+		}
+		t.sar(w, scratch, n)
+		t.alu(aluCmp, w, scratch, xr(hRDX))
+		slow(ccNE)
+	}
+	t.encode(p, p.reg, rm)
+	return true
+}
+
+// pushes reports whether ti pushes a register other than the stack pointer,
+// or a constant: what a run of pushes is made of.
+func pushes(ti *tinst) bool {
+	p := &ti.p
+	return ti.info.kind == kPush && p.op != 0xff && (p.op&0xf8 != 0x50 || p.op&7|p.rex&1<<3 != 4)
+}
+
+// stack translates a run of instructions that only move words between
+// registers and the stack, with one look at the stack's page for all of
+// them: pushes, or pops that a return may follow, or LEAVE and a return. It
+// returns how many instructions it took, none if insts starts with no such
+// run; end says that the block ends with it. The flags are what they were
+// before the run, all through it.
+func (t *translator) stack(insts []tinst) (n int, end bool) {
+	first := &insts[0]
+	t.resume = len(t.b)
+	switch {
+	case pushes(first):
+		for n < len(insts) && n < 16 && pushes(&insts[n]) {
+			n++
+		}
+		if n < 2 {
+			return 0, false
+		}
+		size := int32(8 * n)
+		t.lea(true, hA, xm(hSP, -size))
+		t.check(first, int(size), true, false)
+		for j := range n {
+			p := &insts[j].p
+			at := xm(hA, size-8*int32(j+1))
+			switch {
+			case p.op == 0x6a:
+				t.movImm(true, at, int32(int8(p.b[p.imm])))
+			case p.op == 0x68:
+				t.movImm(true, at, int32(le.Uint32(p.b[p.imm:])))
+			default:
+				g := p.op&7 | p.rex&1<<3
+				src := home[g]
+				if src == homed {
+					t.mov(true, hB, homeSlot[g])
+					src = hB
+				}
+				t.movTo(true, at, src)
+			}
+		}
+		t.lea(true, hSP, xm(hSP, -size))
+		t.n += n
+		return n, false
+	case first.info.kind == kPop:
+		for n < len(insts) && n < 16 && insts[n].info.kind == kPop {
+			n++
+		}
+		ret := n < len(insts) && insts[n].info.kind == kRet
+		if n < 2 && !ret {
+			return 0, false
+		}
+		size := int32(8 * n)
+		words := n
+		if ret {
+			words++
+		}
+		t.mov(true, hA, xr(hSP))
+		t.check(first, 8*words, false, false)
+		for j := range n {
+			p := &insts[j].p
+			g := p.op&7 | p.rex&1<<3
+			at := xm(hA, 8*int32(j))
+			if home[g] == homed {
+				t.mov(true, hB, at)
+				t.movTo(true, homeSlot[g], hB)
+			} else {
+				t.mov(true, home[g], at)
+			}
+		}
+		t.n += n
+		if !ret {
+			t.lea(true, hSP, xm(hSP, size))
+			return n, false
+		}
+		p := &insts[n].p
+		if p.op == 0xc2 {
+			size += int32(le.Uint16(p.b[p.imm:]))
+		}
+		t.mov(true, hA, xm(hA, 8*int32(n)))
+		t.lea(true, hSP, xm(hSP, size+8))
+		t.n++
+		t.probe()
+		return n + 1, true
+	case first.info.kind == kLeave && len(insts) > 1 && insts[1].info.kind == kRet:
+		pop := int32(16)
+		if p := &insts[1].p; p.op == 0xc2 {
+			pop += int32(le.Uint16(p.b[p.imm:]))
+		}
+		t.mov(true, hA, xr(hRBP))
+		t.check(first, 16, false, false)
+		t.lea(true, hSP, xm(hRBP, pop))
+		t.mov(true, hRBP, xm(hA, 0))
+		t.mov(true, hA, xm(hA, 8))
+		t.n += 2
+		t.probe()
+		return 2, true
+	}
+	return 0, false
+}
+
+// within turns the guest address in register g into the host's, in hA, for
+// RCX elements of size bytes that are all in one page; anything else goes
+// to slow. It uses hB and changes the flags.
+func (t *translator) within(g uint8, size int, write bool, slow func(cc uint8)) {
+	tag := int32(tlbOff)
+	if write {
+		tag += 8
+	}
+	scale := uint8(map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3}[size])
+	t.mov(true, hA, xr(g))
+	t.mov(true, hB, xr(hA))
+	t.shr(true, hB, 7)
+	t.aluImm(aluAnd, false, xr(hB), (tlbSize-1)<<5)
+	t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
+	// Where in the page it starts, if the page is the entry's, and then
+	// where it ends.
+	t.aluImm(aluCmp, true, xr(hA), 1<<12)
+	slow(ccAE)
+	t.lea(true, hA, xmi(hA, hRCX, scale, 0))
+	t.aluImm(aluCmp, true, xr(hA), 1<<12)
+	slow(ccA)
+	t.mov(true, hA, xmi(hSt, hB, 0, tlbOff+16))
+	t.alu(aluSub, true, hA, xmi(hSt, hB, 0, tag))
+	t.alu(aluAdd, true, hA, xr(g))
+}
+
+// rep translates a repeated STOS or MOVS that stays in the pages it starts
+// in: the host's own instruction then runs on the host's addresses. The
+// direction flag is clear whenever translated code runs. A count of zero,
+// one that leaves a page, and a page that is not in the table are the
+// interpreter's.
+func (t *translator) rep(ti *tinst) {
+	p := &ti.p
+	size := int(ti.info.size)
+	scale := uint8(map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3}[size])
+	move := p.op == 0xa4 || p.op == 0xa5
+	slow := func(cc uint8) {
+		t.late = append(t.late, late{kind: lateStep, at: t.jcc(cc), k: t.n, off: ti.off, wrapped: true})
+	}
+	t.wrap()
+	// From one element to a page of them.
+	t.lea(true, hB, xm(hRCX, -1))
+	t.aluImm(aluCmp, true, xr(hB), int32(1<<12/size))
+	slow(ccAE)
+	t.within(hRDI, size, true, slow)
+	if move {
+		t.movTo(true, slot(slotAux), hA)
+		t.within(hRSI, size, false, slow)
+	}
+	t.unwrap()
+	// The host's registers take the host's addresses, and afterwards the
+	// guest's again, past what was filled or copied.
+	t.lea(true, hC, xmi(hRDI, hRCX, scale, 0))
+	if move {
+		t.lea(true, hB, xmi(hRSI, hRCX, scale, 0))
+		t.mov(true, hRSI, xr(hA))
+		t.mov(true, hRDI, slot(slotAux))
+	} else {
+		t.mov(true, hRDI, xr(hA))
+	}
+	t.same(p)
+	t.mov(true, hRDI, xr(hC))
+	if move {
+		t.mov(true, hRSI, xr(hB))
+	}
+}
+
+// one translates instruction ti. end says that the block ends with it.
+func (t *translator) one(ti *tinst) (ok, end bool) {
+	p, info := &ti.p, ti.info
+	t.resume = len(t.b)
+	next := int64(ti.off + ti.inst.Len)
+	switch info.kind {
+	case kNop:
+	case kSame:
+		t.same(p)
+	case kInt, kSSE, kXG, kXGw, kGX:
+		return t.generic(ti), false
+	case kDiv:
+		return t.div(ti), false
+	case kLea:
+		t.leaInst(ti)
+	case kRep:
+		t.rep(ti)
+	case kPush:
+		switch {
+		case p.op == 0x6a:
+			t.push(ti, int32(int8(p.b[p.imm])))
+		case p.op == 0x68:
+			t.push(ti, int32(le.Uint32(p.b[p.imm:])))
+		case p.op == 0xff:
+			// The value waits in the state while the stack is looked up.
+			t.ea(ti)
+			t.check(ti, 8, false, false)
+			t.mov(true, hB, xm(hA, 0))
+			t.movTo(true, slot(slotAux), hB)
+			t.lea(true, hA, xm(hSP, -8))
+			t.check(ti, 8, true, false)
+			t.mov(true, hB, slot(slotAux))
+			t.movTo(true, xm(hA, 0), hB)
+			t.lea(true, hSP, xm(hSP, -8))
+		default:
+			g := p.op&7 | p.rex&1<<3
+			t.lea(true, hA, xm(hSP, -8))
+			t.check(ti, 8, true, false)
+			src := home[g]
+			if src == homed {
+				t.mov(true, hB, homeSlot[g])
+				src = hB
+			}
+			t.movTo(true, xm(hA, 0), src)
+			t.lea(true, hSP, xm(hSP, -8))
+		}
+	case kPop:
+		g := p.op&7 | p.rex&1<<3
+		t.mov(true, hA, xr(hSP))
+		t.check(ti, 8, false, false)
+		if home[g] == homed {
+			t.mov(true, hB, xm(hA, 0))
+			t.movTo(true, homeSlot[g], hB)
+		} else {
+			t.mov(true, home[g], xm(hA, 0))
+		}
+		t.lea(true, hSP, xm(hSP, 8))
+	case kLeave:
+		t.mov(true, hA, xr(hRBP))
+		t.check(ti, 8, false, false)
+		t.lea(true, hSP, xm(hRBP, 8))
+		t.mov(true, hRBP, xm(hA, 0))
+	case kCall:
+		if p.op == 0xe8 {
+			r, ok := rel(&ti.inst)
+			if !ok {
+				return false, false
+			}
+			t.pushReturn(ti)
+			t.n++
+			t.jump(next + r)
+			return true, true
+		}
+		t.target(ti)
+		t.movTo(true, slot(slotAux), hA)
+		t.pushReturn(ti)
+		t.mov(true, hA, slot(slotAux))
+		t.n++
+		t.probe()
+		return true, true
+	case kRet:
+		pop := int32(8)
+		if p.op == 0xc2 {
+			pop += int32(le.Uint16(p.b[p.imm:]))
+		}
+		t.mov(true, hA, xr(hSP))
+		t.check(ti, 8, false, false)
+		t.mov(true, hA, xm(hA, 0))
+		t.lea(true, hSP, xm(hSP, pop))
+		t.n++
+		t.probe()
+		return true, true
+	case kJmp:
+		if p.op == 0xff {
+			t.target(ti)
+			t.n++
+			t.probe()
+			return true, true
+		}
+		r, ok := rel(&ti.inst)
+		if !ok {
+			return false, false
+		}
+		t.n++
+		t.jump(next + r)
+		return true, true
+	case kJcc:
+		r, ok := rel(&ti.inst)
+		if !ok {
+			return false, false
+		}
+		t.late = append(t.late, late{kind: lateTaken, at: t.jcc(p.op & 0xf), k: t.n + 1, target: next + r})
+	default:
+		return false, false
+	}
+	return true, false
+}
+
+// decodeBlock reads the instructions of a block from where the page has
+// off: as many as the translator takes, to the end of the page, the first
+// jump that always goes elsewhere, or maxBlock. The last one may end in the
+// page after, which the guest has at next.
+func (e *engine) decodeBlock(mem []byte, off int, next uint64) []tinst {
+	insts := e.insts[:0]
+	for len(insts) < maxBlock {
+		ti, ok := decodeOne(mem[min(off, 1<<12):], off)
+		if !ok {
+			if ti, ok = e.decodeTail(mem, off, next); !ok {
+				break
+			}
+		}
+		if ti.info.kind == kNone {
+			break
+		}
+		insts = append(insts, ti)
+		off += ti.inst.Len
+		if k := ti.info.kind; k == kCall || k == kRet || k == kJmp || ti.tail != nil {
+			break
+		}
+	}
+	e.insts = insts
+	return insts
+}
+
+// decodeOne reads the instruction that starts code, which is at off of its
+// page, if all of it is in code.
+func decodeOne(code []byte, off int) (ti tinst, ok bool) {
+	if len(code) == 0 {
+		return ti, false
+	}
+	inst, err := decode(code)
+	if err != nil || inst.Op == 0 || inst.Len > len(code) {
+		return ti, false
+	}
+	for _, p := range inst.Prefix {
+		if p&x.PrefixInvalid != 0 {
+			return ti, false
+		}
+	}
+	ti = tinst{off: off, inst: inst}
+	if p, ok := parse(code, inst.Len); ok {
+		ti.p = p
+		ti.info = classify(&ti.inst, &ti.p)
+	}
+	return ti, true
+}
+
+// decodeTail reads an instruction that starts at off of the page and ends
+// in the page that the guest has at next.
+func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool) {
+	if off >= 1<<12 || off <= 1<<12-15 || next>>47 != 0 {
+		return ti, false
+	}
+	after := e.c.mem.UserPage(next, 2)
+	if after == nil {
+		return ti, false
+	}
+	code := make([]byte, 0, 30)
+	code = append(append(code, mem[off:]...), after[:15]...)
+	if ti, ok = decodeOne(code, off); !ok || off+ti.inst.Len <= 1<<12 {
+		return ti, false
+	}
+	ti.tail = after[:off+ti.inst.Len-1<<12]
+	return ti, true
+}
+
+// ahead counts the instructions from off on that the interpreter runs in a
+// row, and says where the last of them ends. The first one counts whatever
+// it is.
+func ahead(mem []byte, off int) (n, end int) {
+	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
+		ti, ok := decodeOne(mem[end:], end)
+		if !ok || n > 0 && ti.info.kind != kNone {
+			break
+		}
+		end += ti.inst.Len
+	}
+	if n == 0 {
+		// One that does not decode here, or that the next page has the
+		// end of.
+		n, end = 1, min(off+15, 1<<12)
+	}
+	return n, end
+}
+
+// liveness sets what each instruction has to keep of the flags. Whatever
+// follows the block may read them: also what a call or a return leads to,
+// although the calling convention leaves them undefined there. Code that
+// passes a result in a flag is rare, and is wrong without this.
+func liveness(insts []tinst) {
+	live := uint8(fAll)
+	for i := len(insts) - 1; i >= 0; i-- {
+		ti := &insts[i]
+		live = ti.info.reads | live&^ti.info.kills
+		ti.live = live
+	}
+}
+
+// translate makes the block that starts at pc, whose code is in the
+// physical page mem.
+func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
+	if len(e.code)-e.pos < 64<<10 {
+		e.reset()
+		pg = nil
+		// The page has to be one that may run again.
+		e.xput(pc>>12, mem)
+	}
+	if pg == nil {
+		pg = e.notePage(mem)
+	}
+	off := int(pc & 0xfff)
+	b := &block{off: uint16(off), page: pg}
+	pg.insert(b)
+
+	insts := e.decodeBlock(mem, off, pc&^0xfff+1<<12)
+	for {
+		if len(insts) == 0 {
+			e.stats.Untranslated++
+			var end int
+			b.steps, end = ahead(mem, off)
+			b.span = uint16(end - off)
+			return b
+		}
+		if t, ok := e.emit(b, insts, mem); ok {
+			b.n = t.n
+			b.entry = e.install(t.b)
+			b.direct += b.entry
+			if last := &insts[len(insts)-1]; last.tail != nil {
+				e.depend(b, last.tail, pc&^0xfff+1<<12)
+			}
+			e.bytes = t.b[:0]
+			e.stats.Blocks++
+			e.stats.Insts += uint64(t.n)
+			e.stats.Bytes += uint64(len(t.b))
+			return b
+		} else {
+			// An instruction that has no translation after all: the
+			// block ends before it.
+			insts = insts[:t.n]
+		}
+	}
+}
+
+// emit translates the instructions of a block. If one of them fails, the
+// translator's n says which.
+func (e *engine) emit(b *block, insts []tinst, mem []byte) (*translator, bool) {
+	liveness(insts)
+	pg := b.page
+	t := &translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg}
+	t.b = e.bytes[:0]
+	mark := e.exits.n
+	links := len(pg.links)
+
+	// From another page: the pc is in hA.
+	t.lea(true, hB, xm(hA, -int32(b.off)))
+	t.movTo(true, slot(slotPage), hB)
+	direct := len(t.b)
+	wrap := insts[0].live != 0
+	if wrap {
+		t.wrap()
+	}
+	t.mov(true, hB, slot(slotIRQ))
+	t.aluImm(aluCmp, false, xm(hB, 0), 0)
+	t.late = append(t.late, late{kind: lateIRQ, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
+	// The block is charged in full before it runs.
+	t.aluImm(aluSub, true, slot(slotBudget), 1)
+	charge := len(t.b) - 1
+	t.late = append(t.late, late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
+	if wrap {
+		t.unwrap()
+	}
+
+	ended := false
+	for i := 0; i < len(insts) && !ended; {
+		if n, end := t.stack(insts[i:]); n > 0 {
+			i, ended = i+n, end
+			continue
+		}
+		ok, end := t.one(&insts[i])
+		if !ok {
+			// Nothing of this attempt stays.
+			e.exits.n = mark
+			pg.links = pg.links[:links]
+			e.bytes = t.b[:0]
+			t.n = i
+			return t, false
+		}
+		if end {
+			ended = true
+			break
+		}
+		t.n++
+		i++
+	}
+	last := &insts[len(insts)-1]
+	next := last.off + last.inst.Len
+	end := next
+	if !ended {
+		if len(insts) < maxBlock && next < 1<<12 {
+			// The next instruction is the interpreter's, and those
+			// after it that ahead counts.
+			var steps int
+			steps, end = ahead(mem, next)
+			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: steps})
+		} else if _, ok := decodeOne(mem[min(next, 1<<12):], next); !ok && next < 1<<12 {
+			// One that the next page has the end of.
+			end = 1 << 12
+			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: 1})
+		} else {
+			t.jump(int64(next))
+		}
+	}
+	b.span = uint16(min(end, 1<<12) - int(b.off))
+	t.b[charge] = byte(t.n)
+
+	for i := 0; i < len(t.late); i++ {
+		l := t.late[i]
+		if !l.linked {
+			t.bind(l.at)
+		}
+		switch l.kind {
+		case lateChain:
+			// The jump itself is what gets patched later, to a block
+			// and back to here.
+			stub := t.base + uintptr(len(t.b))
+			id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.base + uintptr(l.at-1), stub: stub, k: t.n})
+			if l.linked {
+				pg.links = append(pg.links, uint64(id))
+			}
+		case lateMiss:
+			if l.wrapped {
+				t.unwrap()
+			}
+			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(l.resume), k: l.k,
+				size: l.size, write: l.write, align: l.align})
+		case lateStep:
+			if l.wrapped {
+				t.unwrap()
+			}
+			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
+		case lateIRQ:
+			if l.wrapped {
+				t.unwrap()
+			}
+			t.exit(exitDesc{kind: xIRQ, pc: int64(l.off), k: t.n})
+		case lateBudget:
+			t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
+			if l.wrapped {
+				t.unwrap()
+			}
+			t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
+		case lateTaken:
+			// The flags are the guest's here.
+			if refund := t.n - l.k; refund != 0 {
+				t.mov(true, hB, slot(slotBudget))
+				t.lea(true, hB, xm(hB, int32(refund)))
+				t.movTo(true, slot(slotBudget), hB)
+			}
+			t.jump(l.target)
+		}
+	}
+	for _, id := range t.exits {
+		d := e.exits.at(uint64(id))
+		d.refund = uint64(t.n - d.k)
+	}
+	b.direct = uintptr(direct)
+	return t, true
+}

@@ -1,0 +1,451 @@
+package x64
+
+import (
+	"math/bits"
+	"unsafe"
+
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+func (c *CPU) step() bool {
+	i := c.inst
+	op := i.Op
+	a, b := i.Args[0], i.Args[1]
+	n := c.width(a)
+	switch op {
+	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:
+	case x.CLFLUSH:
+		// Code fetch revalidates its bytes, including writes through aliases.
+		c.page(c.address(a.(x.Mem), true), 0)
+	case x.MOV, x.MOVNTI:
+		for _, arg := range i.Args[:2] {
+			if r, ok := arg.(x.Reg); ok && r >= x.CR0 && r <= x.TR7 {
+				c.event, c.addr = gpf, c.r.rip
+				return true
+			}
+		}
+		v := c.read(b, n)
+		if c.event != running {
+			return true
+		}
+		if r, ok := a.(x.Reg); ok && r >= x.ES && r <= x.GS {
+			if r == x.CS {
+				return false
+			}
+			if d := loadSegment(c.r, uint32(r-x.ES), uint16(v)); d != 0 {
+				c.event, c.detail, c.addr = gpf, d, c.r.rip
+			}
+		} else if !c.write(a, n, v) && c.event == running {
+			return false
+		}
+	case x.MOVZX, x.MOVSX, x.MOVSXD:
+		w := c.width(b)
+		v := c.read(b, w)
+		if op != x.MOVZX {
+			v = uint64(signed(v, w))
+		}
+		c.write(a, n, v)
+	case x.LEA:
+		m, ok := b.(x.Mem)
+		if !ok {
+			return false
+		}
+		c.write(a, n, c.address(m, false))
+	case x.CBW:
+		c.write(x.AX, 2, uint64(int8(c.reg(x.AL))))
+	case x.CWDE:
+		c.write(x.EAX, 4, uint64(int16(c.reg(x.AX))))
+	case x.CDQE:
+		c.write(x.RAX, 8, uint64(int32(c.reg(x.EAX))))
+	case x.CWD:
+		c.write(x.DX, 2, uint64(int16(c.reg(x.AX))>>15))
+	case x.CDQ:
+		c.write(x.EDX, 4, uint64(int32(c.reg(x.EAX))>>31))
+	case x.CQO:
+		c.write(x.RDX, 8, uint64(int64(c.reg(x.RAX))>>63))
+	case x.ADD, x.ADC, x.SUB, x.SBB, x.CMP, x.INC, x.DEC, x.NEG, x.NOT, x.AND, x.OR, x.XOR, x.TEST, x.XADD:
+		c.alu(op, a, b, n)
+	case x.XCHG:
+		v, w := c.read(a, n), c.read(b, n)
+		if m, ok := b.(x.Mem); ok {
+			if c.write(m, n, v) {
+				c.write(a, n, w)
+			}
+		} else if c.write(a, n, w) {
+			c.write(b, n, v)
+		}
+	case x.CMPXCHG:
+		v, s := c.read(a, n), c.read(b, n)
+		if c.event != running {
+			return true
+		}
+		t := c.reg(acc(n))
+		_, f := addFlags(t, v, 0, n, true)
+		// A failed memory comparison is also a write cycle.
+		if t == v {
+			c.write(a, n, s)
+		} else {
+			if _, ok := a.(x.Mem); ok && !c.write(a, n, v) {
+				return true
+			}
+			c.write(acc(n), n, v)
+		}
+		if c.event == running {
+			c.r.flags = c.r.flags&^arithmeticFlags | f
+		}
+	case x.CMPXCHG8B:
+		m := a.(x.Mem)
+		v := c.read(m, 8)
+		match := v == c.reg(x.EDX)<<32|c.reg(x.EAX)
+		newValue := v
+		if match {
+			newValue = c.reg(x.ECX)<<32 | c.reg(x.EBX)
+		}
+		if c.write(m, 8, newValue) {
+			c.r.flags = c.r.flags&^zf | flag(match, zf)
+			if !match {
+				c.write(x.EAX, 4, v)
+				c.write(x.EDX, 4, v>>32)
+			}
+		}
+	case x.IMUL, x.MUL:
+		c.product(op, n)
+	case x.IDIV, x.DIV:
+		c.divide(op, n)
+	case x.SHL, x.SHR, x.SAR, x.ROL, x.ROR, x.RCL, x.RCR:
+		c.shift(op, a, nil, b, n)
+	case x.SHLD, x.SHRD:
+		c.shift(op, a, b, i.Args[2], n)
+	case x.BSWAP:
+		v := bits.ReverseBytes64(c.read(a, n))
+		c.write(a, n, v>>(64-8*n))
+	case x.BSF, x.BSR, x.TZCNT, x.LZCNT:
+		// REP BSF/BSR decode as TZCNT/LZCNT but use the baseline
+		// operation when BMI1/ABM are absent from CPUID.
+		v := c.read(b, n) & mask(n)
+		if c.event != running {
+			return true
+		}
+		if op == x.TZCNT && c.isa&isaBMI1 != 0 || op == x.LZCNT && c.isa&isaLZCNT != 0 {
+			count := min(n*8, bits.TrailingZeros64(v))
+			if op == x.LZCNT {
+				count = n*8 - bits.Len64(v)
+			}
+			c.r.flags = c.r.flags&^arithmeticFlags | flag(v == 0, cf) | flag(count == 0, zf)
+			return c.write(a, n, uint64(count))
+		}
+		c.r.flags = c.r.flags&^zf | flag(v == 0, zf)
+		if v != 0 {
+			index := bits.TrailingZeros64(v)
+			if op == x.BSR || op == x.LZCNT {
+				index = bits.Len64(v) - 1
+			}
+			c.write(a, n, uint64(index))
+		}
+	case x.BT, x.BTR, x.BTS, x.BTC:
+		bit := c.read(b, n)
+		if m, ok := a.(x.Mem); ok {
+			if _, ok := b.(x.Reg); ok {
+				m.Disp += int64(n) * (signed(bit, n) >> bits.TrailingZeros(uint(n*8)))
+			}
+			a = m
+		}
+		bit &= uint64(n*8 - 1)
+		v := c.read(a, n)
+		f := (v >> bit) & 1
+		switch op {
+		case x.BTR:
+			c.write(a, n, v&^(1<<bit))
+		case x.BTS:
+			c.write(a, n, v|1<<bit)
+		case x.BTC:
+			c.write(a, n, v^1<<bit)
+		}
+		if c.event == running {
+			c.r.flags = c.r.flags&^cf | f
+		}
+	case x.JMP:
+		c.next = c.read(a, 8)
+	case x.CALL:
+		target := c.read(a, 8)
+		c.push(c.next, 8)
+		c.next = target
+	case x.RET:
+		sp := c.r.gpr[4]
+		c.next = c.stack(sp, 8)
+		if c.event == running {
+			c.r.gpr[4] = sp + 8 + c.read(a, 2)
+		}
+	case x.PUSH, x.PUSHF, x.PUSHFQ:
+		w := 8
+		if i.DataSize == 16 {
+			w = 2
+		}
+		v := c.r.flags &^ uint64(1<<16|1<<17)
+		if op == x.PUSH {
+			v = c.read(a, w)
+		}
+		c.push(v, w)
+	case x.POP, x.POPF, x.POPFQ:
+		w := 8
+		if i.DataSize == 16 {
+			w = 2
+		}
+		sp := c.r.gpr[4]
+		v := c.stack(sp, w)
+		if c.event != running {
+			return true
+		}
+		c.r.gpr[4] += uint64(w)
+		if op == x.POP {
+			if !c.write(a, w, v) {
+				c.r.gpr[4] = sp
+				return c.event != running
+			}
+		} else {
+			const user = arithmeticFlags | df | 1<<8 | 1<<18 | 1<<21
+			c.r.flags = c.r.flags&^user | v&user | 2
+		}
+	case x.LEAVE:
+		bp := c.r.gpr[5]
+		v := c.stack(bp, 8)
+		if c.event == running {
+			c.r.gpr[4], c.r.gpr[5] = bp+8, v
+		}
+	case x.JCXZ, x.JECXZ, x.JRCXZ, x.LOOP, x.LOOPE, x.LOOPNE:
+		r := x.RCX
+		if i.AddrSize == 32 {
+			r = x.ECX
+		}
+		v := c.reg(r)
+		take := v == 0
+		if op == x.LOOP || op == x.LOOPE || op == x.LOOPNE {
+			c.write(r, c.width(r), v-1)
+			take = c.reg(r) != 0 && (op == x.LOOP || (op == x.LOOPE) == (c.r.flags&zf != 0))
+		}
+		if take {
+			c.next = c.read(a, 8)
+		}
+	case x.CLC:
+		c.r.flags &^= cf
+	case x.CMC:
+		c.r.flags ^= cf
+	case x.STC:
+		c.r.flags |= cf
+	case x.CLD:
+		c.r.flags &^= df
+	case x.STD:
+		c.r.flags |= df
+	case x.LAHF, x.SAHF:
+		if c.isa&isaLAHF == 0 {
+			return false
+		}
+		if op == x.LAHF {
+			c.write(x.AH, 1, c.r.flags&0xd5|2)
+		} else {
+			c.r.flags = c.r.flags&^0xd5 | c.reg(x.AH)&0xd5
+		}
+	case x.CPUID:
+		c.cpuid()
+	case x.RDTSC, x.RDTSCP:
+		c.write(x.EAX, 4, c.count)
+		c.write(x.EDX, 4, c.count>>32)
+		if op == x.RDTSCP {
+			c.write(x.ECX, 4, 0)
+		}
+	case x.SYSCALL:
+		c.r.gpr[1], c.r.gpr[11] = c.next, c.r.flags
+		c.event, c.detail = syscall, 0
+	case x.INT:
+		imm := c.read(a, 1)
+		switch imm {
+		case 3:
+			c.event, c.detail, c.addr = breakpoint, uint64(i.Opcode>>24), c.r.rip
+		case 0x80:
+			c.event, c.detail = syscall, 1
+		default:
+			c.event, c.detail, c.addr = gpf, (imm<<3)|2, c.r.rip
+		}
+	case x.HLT, x.CLI, x.STI, x.RDMSR, x.WRMSR, x.IN, x.OUT:
+		c.event, c.detail, c.addr = gpf, 0, c.r.rip
+	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.LODSB, x.LODSW, x.LODSD, x.LODSQ, x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ:
+		c.stringOp()
+	default:
+		switch {
+		case op >= x.CMOVA && op <= x.CMOVS:
+			v := c.read(b, n)
+			if c.condition(op) {
+				c.write(a, n, v)
+			} else if n == 4 && c.event == running {
+				c.write(a, n, c.read(a, n))
+			}
+		case op >= x.SETA && op <= x.SETS:
+			c.write(a, 1, flag(c.condition(op), 1))
+		case op >= x.JA && op <= x.JS:
+			if c.condition(op) {
+				c.next = c.read(a, 8)
+			}
+		default:
+			return c.vector()
+		}
+	}
+	return true
+}
+
+func (c *CPU) cpuid() {
+	var a, b, d, e uint32
+	switch uint32(c.r.gpr[0]) {
+	case 0:
+		a, b, d, e = 7, 0x756e6547, 0x49656e69, 0x6c65746e // GenuineIntel
+	case 1:
+		a, b = 0x00000663, 1<<16|8<<8
+		e = c.featureECX()
+		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
+	case 7:
+		if uint32(c.r.gpr[1]) == 0 {
+			b = uint32(flag(c.isa&isaBMI1 != 0, 1<<3) | flag(c.isa&isaBMI2 != 0, 1<<8))
+		}
+	case 0x80000000:
+		a = 0x80000001
+	case 0x80000001:
+		d = 1<<11 | 1<<20 | 1<<27 | 1<<29
+		e = uint32(flag(c.isa&isaLAHF != 0, 1) | flag(c.isa&isaLZCNT != 0, 1<<5))
+	}
+	c.r.gpr[0], c.r.gpr[3], c.r.gpr[2], c.r.gpr[1] = uint64(a), uint64(b), uint64(d), uint64(e)
+}
+
+func (c *CPU) stringOp() {
+	i := c.inst
+	n := 1
+	switch i.Op {
+	case x.MOVSW, x.LODSW, x.CMPSW, x.SCASW, x.STOSW:
+		n = 2
+	case x.MOVSD, x.LODSD, x.CMPSD, x.SCASD, x.STOSD:
+		n = 4
+	case x.MOVSQ, x.LODSQ, x.CMPSQ, x.SCASQ, x.STOSQ:
+		n = 8
+	}
+	src, dst, count := x.RSI, x.RDI, x.RCX
+	if i.AddrSize == 32 {
+		src, dst, count = x.ESI, x.EDI, x.ECX
+	}
+	rep := byte(0)
+	for _, p := range i.Prefix {
+		if p&x.PrefixIgnored == 0 && (byte(p) == 0xf2 || byte(p) == 0xf3) {
+			rep = byte(p)
+		}
+	}
+	if rep != 0 && c.reg(count) == 0 {
+		return
+	}
+	if rep != 0 && i.AddrSize == 64 && c.r.flags&df == 0 && c.repeat(n) {
+		return
+	}
+	var changeSrc, changeDst, compare bool
+	switch i.Op {
+	case x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ:
+		v := c.read(i.Args[1], n)
+		c.write(i.Args[0], n, v)
+		changeSrc, changeDst = true, true
+	case x.LODSB, x.LODSW, x.LODSD, x.LODSQ:
+		c.write(acc(n), n, c.read(i.Args[1], n))
+		changeSrc = true
+	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ:
+		c.write(i.Args[0], n, c.reg(acc(n)))
+		changeDst = true
+	default:
+		a, b := c.read(i.Args[0], n), c.read(i.Args[1], n)
+		if c.event != running {
+			return
+		}
+		_, f := addFlags(a, b, 0, n, true)
+		c.r.flags = c.r.flags&^arithmeticFlags | f
+		compare, changeDst = true, true
+		changeSrc = i.Op == x.CMPSB || i.Op == x.CMPSW || i.Op == x.CMPSD || i.Op == x.CMPSQ
+	}
+	if c.event != running {
+		return
+	}
+	step := uint64(n)
+	if c.r.flags&df != 0 {
+		step = -step
+	}
+	if changeSrc {
+		c.write(src, c.width(src), c.reg(src)+step)
+	}
+	if changeDst {
+		c.write(dst, c.width(dst), c.reg(dst)+step)
+	}
+	if rep != 0 {
+		c.write(count, c.width(count), c.reg(count)-1)
+		if c.reg(count) != 0 && (!compare || (rep == 0xf3) == (c.r.flags&zf != 0)) {
+			c.next = c.r.rip
+		}
+	}
+}
+
+// repeat runs as much of a repeated MOVS or STOS as stays in the pages that
+// it starts in, in one go: that is what copies and fills memory in programs
+// that leave it to the processor. It reports whether it did; an element
+// that spans two pages, and the other string instructions, go one at a
+// time. A fault is taken before anything of its element changes, with the
+// registers at that element.
+func (c *CPU) repeat(n int) bool {
+	i := c.inst
+	size := uint64(n)
+	dst, count := c.r.gpr[7], c.r.gpr[1]
+	room := (4096 - dst&4095) / size
+	var from []byte
+	switch i.Op {
+	case x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ:
+		if m, ok := i.Args[1].(x.Mem); !ok || m.Segment == x.FS || m.Segment == x.GS {
+			return false
+		}
+		src := c.r.gpr[6]
+		room = min(room, (4096-src&4095)/size)
+		if room == 0 {
+			return false
+		}
+		p := c.page(src, 0)
+		if p == nil {
+			return true
+		}
+		from = p[src&4095:]
+	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ:
+		if room == 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	k := min(count, room)
+	p := c.page(dst, 1)
+	if p == nil {
+		return true
+	}
+	to := p[dst&4095:][:k*size]
+	if from == nil {
+		var v [8]byte
+		le.PutUint64(v[:], c.r.gpr[0])
+		for done := copy(to, v[:n]); done < len(to); done *= 2 {
+			copy(to[done:], to[:done])
+		}
+	} else {
+		from = from[:len(to)]
+		if d, s := uintptr(unsafe.Pointer(&to[0])), uintptr(unsafe.Pointer(&from[0])); d > s && d-s < uintptr(len(to)) {
+			// The elements written are read again further on.
+			for at := 0; at < len(to); at += n {
+				copy(to[at:at+n], from[at:at+n])
+			}
+		} else {
+			copy(to, from)
+		}
+		c.r.gpr[6] += k * size
+	}
+	c.r.gpr[7] += k * size
+	c.r.gpr[1] -= k
+	if c.r.gpr[1] != 0 {
+		c.next = c.r.rip
+	}
+	return true
+}

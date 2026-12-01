@@ -1,0 +1,350 @@
+package x64
+
+import (
+	"bytes"
+	"runtime"
+	"testing"
+	"unsafe"
+)
+
+type testMemory struct {
+	page   [5][4096]byte
+	access [5]uint8
+}
+
+func (*testMemory) SetAddressSpace(uint64, uint64) {}
+func (m *testMemory) UserPage(addr uint64, access uint32) []byte {
+	n := addr >> 12
+	if n >= uint64(len(m.page)) || m.access[n]&(1<<access) == 0 {
+		return nil
+	}
+	return m.page[n][:]
+}
+
+func testCPU(t *testing.T) (*CPU, *testMemory, *registers) {
+	t.Helper()
+	m := &testMemory{}
+	m.access = [5]uint8{5, 5, 3, 1, 3}
+	c := New(make([]byte, 4096), m)
+	t.Cleanup(c.Close)
+	r := c.frame(128)
+	r.flags = 0x202
+	r.fpuCW = 0x37f
+	r.fpuTW = 0xffff
+	r.mxcsr = 0x1f80
+	return c, m, r
+}
+
+func run(c *CPU, left uint64) uint64 { le.PutUint64(c.ram[24:], left); return c.Run(0, 128) }
+
+func TestRegisterFrame(t *testing.T) {
+	var r registers
+	if unsafe.Sizeof(r) != 992 || unsafe.Offsetof(r.rip) != 128 || unsafe.Offsetof(r.fsBase) != 152 || unsafe.Offsetof(r.mxcsr) != 284 || unsafe.Offsetof(r.ymm) != 448 {
+		t.Fatal("Go register frame differs from the Linux CPU ABI")
+	}
+}
+
+func TestCrossPageRestart(t *testing.T) {
+	c, m, r := testCPU(t)
+	// A mov at the end of an executable page, writing across two data pages.
+	copy(m.page[0][4094:], []byte{0x48, 0x89})
+	m.page[1][0] = 0x07 // mov [rdi],rax
+	m.access[1] = 1
+	r.rip, r.gpr[7], r.gpr[0] = 4094, 3*4096-4, 0x8877665544332211
+	check := func(addr uint64, access uint32) {
+		t.Helper()
+		if got := run(c, 1); got != fault || r.rip != 4094 || le.Uint64(c.ram[32:]) != 0 || le.Uint64(c.ram[48:]) != addr || le.Uint32(c.ram[44:]) != access {
+			t.Fatalf("event %d rip %#x address %#x access %d", got, r.rip, le.Uint64(c.ram[48:]), le.Uint32(c.ram[44:]))
+		}
+	}
+	check(4096, 2)
+	m.access[1] = 5
+	check(3*4096, 1)
+	if !bytes.Equal(m.page[2][4092:], []byte{0, 0, 0, 0}) {
+		t.Fatal("faulting store modified its first page")
+	}
+	m.access[3] = 3
+	if got := run(c, 1); got != budget || r.rip != 4097 || le.Uint64(c.ram[32:]) != 1 || le.Uint32(m.page[2][4092:]) != 0x44332211 || le.Uint32(m.page[3][:]) != 0x88776655 {
+		t.Fatal("restarted store")
+	}
+}
+
+func TestSyscallFaultAndInterruptEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		event   uint64
+		retired uint64
+	}{
+		{"syscall", []byte{0x0f, 0x05}, syscall, 1},
+		{"undefined", []byte{0x0f, 0x0b}, illegal, 0},
+		{"privileged register", []byte{0x0f, 0x20, 0xc0}, gpf, 0},
+		{"divide by zero", []byte{0x48, 0xf7, 0xf1}, fpe, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, r := testCPU(t)
+			copy(m.page[0][:], tc.code)
+			le.PutUint64(c.ram[16:], 64)
+			le.PutUint32(c.ram[64:], 1)
+			if run(c, 2) != interrupt || r.rip != 0 {
+				t.Fatal("pending IRQ")
+			}
+			le.PutUint32(c.ram[64:], 0)
+			if ev := run(c, 2); ev != tc.event || le.Uint64(c.ram[32:]) != tc.retired || le.Uint64(c.ram[24:]) != 2-tc.retired || r.rip != tc.retired*uint64(len(tc.code)) {
+				t.Fatalf("event=%d rip=%#x retired=%d", ev, r.rip, le.Uint64(c.ram[32:]))
+			}
+			if tc.event == syscall && (r.gpr[1] != 2 || r.gpr[11] != 0x202) {
+				t.Fatal("SYSCALL clobbers")
+			}
+		})
+	}
+}
+
+func TestNativeBlockRevalidation(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("same-ISA translator")
+	}
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil {
+		t.Skip("executable memory unavailable")
+	}
+	// add rax,1; adc rcx,0; sub rdx,rcx; then hlt, which is the kernel's.
+	code := []byte{0x48, 0x83, 0xc0, 1, 0x48, 0x83, 0xd1, 0, 0x48, 0x29, 0xca, 0xf4}
+	copy(m.page[0][:], code)
+	for range 4 {
+		r.rip, r.gpr[0], r.gpr[1], r.gpr[2] = 0, ^uint64(0), 0, 7
+		if run(c, 1000) != gpf || r.rip != 11 || r.gpr[0] != 0 || r.gpr[1] != 1 || r.gpr[2] != 6 || le.Uint64(c.ram[24:]) != 997 {
+			t.Fatalf("carry across block: rip %#x rax %#x rcx %#x rdx %#x left %d", r.rip, r.gpr[0], r.gpr[1], r.gpr[2], le.Uint64(c.ram[24:]))
+		}
+	}
+	if c.NativeInstructions == 0 {
+		t.Fatal("same-ISA translator did not execute a block")
+	}
+	// The kernel says so when it changes code or what a page allows.
+	m.page[0][7] = 2
+	c.Flush(0, 4096)
+	r.rip, r.gpr[0], r.gpr[1], r.gpr[2] = 0, ^uint64(0), 0, 7
+	if run(c, 1000) != gpf || r.gpr[1] != 3 || r.gpr[2] != 4 {
+		t.Fatal("modified block ran stale instructions")
+	}
+	m.access[0] = 1
+	c.Flush(0, 4096)
+	r.rip = 0
+	if run(c, 1000) != fault || le.Uint32(c.ram[44:]) != 2 {
+		t.Fatal("native block survived execute permission removal")
+	}
+}
+
+func TestFeatureMask(t *testing.T) {
+	// Check discovery and execution independently with every other feature
+	// enabled. This catches one feature accidentally enabling another.
+	tests := []struct {
+		name     string
+		feature  uint64
+		leaf     uint64
+		reg      int
+		cpuidBit uint64
+		code     []byte
+	}{
+		{"sse3", isaSSE3, 1, 1, 1, []byte{0xf3, 0x0f, 0x12, 0xc1}},
+		{"ssse3", isaSSSE3, 1, 1, 1 << 9, []byte{0x66, 0x0f, 0x38, 0x00, 0xc1}},
+		{"cx16", isaCX16, 1, 1, 1 << 13, []byte{0x48, 0x0f, 0xc7, 0x0f}},
+		{"sse4.1", isaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x38, 0x17, 0xc1}},
+		{"sse4.1-pextrw", isaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x3a, 0x15, 0x07, 1}},
+		{"sse4.2", isaSSE42, 1, 1, 1 << 20, []byte{0xf2, 0x0f, 0x38, 0xf1, 0xc1}},
+		{"popcnt", isaPOPCNT, 1, 1, 1 << 23, []byte{0xf3, 0x0f, 0xb8, 0xc1}},
+		{"lahf", isaLAHF, 0x80000001, 1, 1, []byte{0x9f}},
+		{"movbe", isaMOVBE, 1, 1, 1 << 22, []byte{0x0f, 0x38, 0xf0, 0x07}},
+		{"bmi1", isaBMI1, 7, 3, 1 << 3, []byte{0xc4, 0xe2, 0x70, 0xf2, 0xc0}},
+		{"bmi2", isaBMI2, 7, 3, 1 << 8, []byte{0xc4, 0xe2, 0xf3, 0xf5, 0xc0}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, r := testCPU(t)
+			for _, enabled := range []bool{false, true} {
+				r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = 0, tc.leaf, 0, 8192
+				request := ^uint64(0)
+				if !enabled {
+					request &^= tc.feature
+				}
+				if got := c.SetISA(request); got != request&SupportedISA {
+					t.Fatalf("mask %#x", got)
+				}
+				copy(m.page[0][:], []byte{0x0f, 0xa2})
+				if run(c, 1) != budget || (r.gpr[tc.reg]&tc.cpuidBit != 0) != enabled {
+					t.Fatalf("enabled=%v leaf %#x registers %x", enabled, tc.leaf, r.gpr[:4])
+				}
+				copy(m.page[0][2:], tc.code)
+				want := uint64(illegal)
+				if enabled {
+					want = budget
+				}
+				if got := run(c, 1); got != want {
+					t.Fatalf("enabled=%v event=%d want=%d", enabled, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCountCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		op              byte
+		bit             uint64
+		baseline, count uint64
+	}{{0xbc, isaBMI1, 4, 4}, {0xbd, isaLZCNT, 4, 59}} {
+		c, m, r := testCPU(t)
+		copy(m.page[0][:], []byte{0xf3, 0x48, 0x0f, tc.op, 0xc1})
+		for _, enabled := range []bool{false, true} {
+			c.SetISA(0)
+			want := tc.baseline
+			if enabled {
+				c.SetISA(tc.bit)
+				want = tc.count
+			}
+			r.rip, r.gpr[1], r.flags = 0, 16, 0x203
+			if run(c, 1) != budget || r.gpr[0] != want || enabled && r.flags&(cf|zf) != 0 {
+				t.Fatalf("op=%x enabled=%v result=%d flags=%x", tc.op, enabled, r.gpr[0], r.flags)
+			}
+			if enabled {
+				r.rip, r.gpr[1] = 0, 0
+				if run(c, 1) != budget || r.gpr[0] != 64 || r.flags&(cf|zf) != cf {
+					t.Fatal("zero count")
+				}
+			}
+		}
+	}
+}
+
+func TestCX16FaultAndRestart(t *testing.T) {
+	c, m, r := testCPU(t)
+	copy(m.page[0][:], []byte{0xf0, 0x48, 0x0f, 0xc7, 0x0f})
+	r.gpr[7], r.gpr[0], r.gpr[2], r.flags = 3*4096+1, 1, 2, 0x242
+	le.PutUint64(m.page[3][:], 10)
+	le.PutUint64(m.page[3][8:], 11)
+	if run(c, 1) != gpf || r.rip != 0 {
+		t.Fatal("unaligned CMPXCHG16B")
+	}
+	r.gpr[7]--
+	if run(c, 1) != fault || c.access != 1 || r.rip != 0 || r.gpr[0] != 1 || r.gpr[2] != 2 || r.flags != 0x242 {
+		t.Fatal("read-only failed compare must raise a write fault before changing state")
+	}
+	m.access[3] = 3
+	if run(c, 1) != budget || r.flags&zf != 0 || r.gpr[0] != 10 || r.gpr[2] != 11 {
+		t.Fatal("failed compare after restart")
+	}
+	r.rip, r.gpr[3], r.gpr[1] = 0, 12, 13
+	if run(c, 1) != budget || r.flags&zf == 0 || le.Uint64(m.page[3][:]) != 12 || le.Uint64(m.page[3][8:]) != 13 {
+		t.Fatal("successful compare")
+	}
+}
+
+func TestV2MemoryWidths(t *testing.T) {
+	c, m, r := testCPU(t)
+	// PMOVZXBQ reads just two bytes. The following page is inaccessible.
+	copy(m.page[0][:], []byte{0x66, 0x0f, 0x38, 0x32, 0x07})
+	r.gpr[7] = 3*4096 - 2
+	m.access[3] = 0
+	m.page[2][4094], m.page[2][4095] = 5, 0xfc
+	if run(c, 1) != budget || le.Uint64(r.ymm[0][:]) != 5 || le.Uint64(r.ymm[0][8:]) != 0xfc {
+		t.Fatal("PMOVZXBQ source width")
+	}
+	r.rip, r.gpr[7] = 0, 3*4096-1
+	before := r.ymm[0]
+	if run(c, 1) != fault || c.addr != 3*4096 || r.ymm[0] != before {
+		t.Fatal("fault changed destination")
+	}
+}
+
+func TestLegacySIMDAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		event uint64
+	}{
+		{"HADDPS", []byte{0xf2, 0x0f, 0x7c, 0x07}, gpf},
+		{"PSHUFB", []byte{0x66, 0x0f, 0x38, 0x00, 0x07}, gpf},
+		{"PTEST", []byte{0x66, 0x0f, 0x38, 0x17, 0x07}, gpf},
+		{"LDDQU", []byte{0xf2, 0x0f, 0xf0, 0x07}, budget},
+		{"PCMPISTRI", []byte{0x66, 0x0f, 0x3a, 0x63, 0x07, 0x08}, budget},
+	} {
+		c, m, r := testCPU(t)
+		copy(m.page[0][:], tc.code)
+		r.gpr[7] = 8193
+		if got := run(c, 1); got != tc.event {
+			t.Errorf("%s event=%d, want %d", tc.name, got, tc.event)
+		}
+	}
+}
+
+func TestRoundUnmaskedException(t *testing.T) {
+	c, m, r := testCPU(t)
+	copy(m.page[0][:], []byte{0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x00}) // roundss xmm0,xmm1,nearest
+	r.mxcsr &^= 1 << 12
+	le.PutUint32(r.ymm[1][:], 0x3fc00000)
+	before := r.ymm[0]
+	if run(c, 1) != fpe || c.detail != 19<<32|6 || r.rip != 0 || r.ymm[0] != before || r.mxcsr&(1<<5) == 0 {
+		t.Fatal("unmasked precision exception must preserve the destination")
+	}
+	r.mxcsr |= 1 << 12
+	if run(c, 1) != budget || le.Uint32(r.ymm[0][:]) != 0x40000000 {
+		t.Fatal("restart after masking precision")
+	}
+}
+
+func TestReciprocal(t *testing.T) {
+	for _, tc := range []struct{ in, rc, rs uint32 }{
+		{0, 0x7f800000, 0x7f800000}, {0x80000000, 0xff800000, 0xff800000},
+		{1, 0x7f800000, 0x7f800000}, {0x7f800000, 0, 0},
+		{0xff800000, 0x80000000, 0xffc00000}, {0x7f800001, 0x7fc00001, 0x7fc00001},
+		{0x40800000, 0x3e800000, 0x3f000000}, {0xc0800000, 0xbe800000, 0xffc00000},
+	} {
+		if reciprocal(tc.in, false) != tc.rc || reciprocal(tc.in, true) != tc.rs {
+			t.Errorf("input %#x", tc.in)
+		}
+	}
+}
+
+func TestUnimplementedVectorState(t *testing.T) {
+	c, m, r := testCPU(t)
+	copy(m.page[0][:], []byte{0x0f, 0xa2})
+	for _, tc := range []struct {
+		leaf     uint64
+		reg      int
+		reserved uint64
+	}{
+		{1, 1, 1<<12 | 1<<26 | 1<<27 | 1<<28 | 1<<29},        // FMA, XSAVE, OSXSAVE, AVX, F16C
+		{7, 3, 1<<5 | 1<<16 | 1<<17 | 1<<28 | 1<<30 | 1<<31}, // AVX2 and v4's AVX-512 subsets
+	} {
+		r.rip, r.gpr[0], r.gpr[1] = 0, tc.leaf, 0
+		if run(c, 1) != budget || r.gpr[tc.reg]&tc.reserved != 0 {
+			t.Fatalf("unsupported vector state advertised in leaf %d", tc.leaf)
+		}
+	}
+	for _, code := range [][]byte{{0x0f, 0x01, 0xd0}, {0xc5, 0xf8, 0x77}} { // XGETBV and VZEROUPPER
+		r.rip = 0
+		copy(m.page[0][:], code)
+		if run(c, 1) != illegal || r.rip != 0 {
+			t.Fatalf("unsupported instruction %x", code)
+		}
+	}
+}
+
+func TestPackedStringLengthWidth(t *testing.T) {
+	for _, test := range []struct {
+		code  []byte
+		index uint64
+	}{
+		{[]byte{0x66, 0x0f, 0x3a, 0x61, 0xc1, 0}, 16},
+		{[]byte{0x66, 0x48, 0x0f, 0x3a, 0x61, 0xc1, 0}, 0},
+	} {
+		c, m, r := testCPU(t)
+		copy(m.page[0][:], test.code)
+		r.gpr[0], r.gpr[2] = 1<<32, 16
+		r.ymm[0][0], r.ymm[1][0] = 'a', 'a'
+		if run(c, 1) != budget || r.gpr[1] != test.index {
+			t.Fatalf("PCMPESTRI %x index %d, want %d", test.code, r.gpr[1], test.index)
+		}
+	}
+}

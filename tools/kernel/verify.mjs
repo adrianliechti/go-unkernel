@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 const wasm = new WebAssembly.Module(readFileSync(process.argv[2]));
 const imports = WebAssembly.Module.imports(wasm);
-for (const name of ["cpu_run", "cpu_flush", "cpu_clear", "cpu_set_isa"]) {
+for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa"]) {
     if (!imports.some(i => i.module === "unkernel" && i.name === name && i.kind === "function")) {
         throw new Error(`missing Go host import ${name}`);
     }
