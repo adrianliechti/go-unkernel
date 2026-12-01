@@ -64,12 +64,25 @@ func TestV3Features(t *testing.T) {
 		t.Fatal("xgetbv 1")
 	}
 
-	// Without AVX, which the kernel then leaves out of XCR0, the area is
-	// that of x87 and SSE; and what needs AVX goes with it.
+	// The CPU supports AVX, but this task only has x87 and SSE enabled.
+	r.xcr0 = 3
+	if got := cpuid(c, r, m, 0xd, 0); got != [4]uint32{7, 576, 832, 0} {
+		t.Errorf("leaf 0xd.0 with YMM disabled: %v", got)
+	}
+	if got := cpuid(c, r, m, 0xd, 1); got != [4]uint32{3, 576, 0, 0} {
+		t.Errorf("leaf 0xd.1 with YMM disabled: %v", got)
+	}
+
+	// Masking AVX must also hide the YMM bit in an existing task frame.
 	if got := c.SetISA(^uint64(0) &^ isaAVX); got&(isaAVX|isaAVX2|isaFMA|isaF16C) != 0 || got&isaXSAVEC == 0 {
 		t.Fatalf("closure without AVX %#x", got)
 	}
-	r.xcr0 = 3
+	r.xcr0 = 7
+	copy(m.page[0][:], []byte{0x0f, 0x01, 0xd0})
+	r.rip, r.gpr[1] = 0, 0
+	if ev := run(c, 1); ev != budget || r.gpr[0] != 3 || r.gpr[2] != 0 {
+		t.Fatalf("xgetbv without AVX: event %d, EDX:EAX %#x:%#x", ev, r.gpr[2], r.gpr[0])
+	}
 	if got := cpuid(c, r, m, 0xd, 0); got != [4]uint32{3, 576, 576, 0} {
 		t.Fatalf("leaf 0xd.0 without AVX: %x", got)
 	}

@@ -64,6 +64,40 @@ func (f fpFormat) number(x uint64, ahp bool) float64 {
 	return v
 }
 
+// Rounding a binary float to an integer leaves a value exactly
+// representable in its original format. NaNs keep their payload here so
+// the instruction can apply its own exception rules.
+func (f fpFormat) roundIntegral(x uint64, mode uint32) uint64 {
+	if x&^f.sign >= f.inf {
+		return x
+	}
+	v := f.number(x, false)
+	var rounded float64
+	switch mode {
+	case 1:
+		rounded = math.Ceil(v)
+	case 2:
+		rounded = math.Floor(v)
+	case 3:
+		rounded = math.Trunc(v)
+	case 4:
+		rounded = math.Round(v)
+	default:
+		rounded = math.RoundToEven(v)
+	}
+	if rounded == v {
+		return x
+	}
+	switch f.frac {
+	case 10:
+		return halfNearest(rounded)
+	case 23:
+		return uint64(math.Float32bits(float32(rounded)))
+	default:
+		return math.Float64bits(rounded)
+	}
+}
+
 // flushFP is the flushing of FPUnpack: a denormal number of half precision
 // is zero with FZ16; one of the other sizes with FIZ, or with FZ while AH is
 // clear, which alone raises IDC.
@@ -394,19 +428,11 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 		if v := s.processNaN(f, x); v != 0 {
 			return v, true
 		}
-		a := f.number(x, false)
-		if math.IsInf(a, 0) || a == 0 {
-			return x, true
-		}
-		r := new(big.Rat).SetFloat64(math.Abs(a))
-		q, inexact := roundQuotient(r.Num(), r.Denom(), a < 0, roundMode(op[5], mode))
-		if a < 0 {
-			q.Neg(q)
-		}
-		if op == "FRINTX" && inexact {
+		rounded := f.roundIntegral(x, roundMode(op[5], mode))
+		if op == "FRINTX" && rounded != x {
 			s.r.fpsr |= fpInexact
 		}
-		return s.roundFP(f, r.SetInt(q), 0, a < 0), true
+		return rounded, true
 	}
 	if op == "FRECPE" || op == "FRSQRTE" || op == "FRECPX" {
 		return s.estimateFP(f, op, x, mode), true

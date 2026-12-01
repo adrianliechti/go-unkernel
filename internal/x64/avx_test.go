@@ -89,6 +89,7 @@ func TestGatherFaultsAgainstEPYC(t *testing.T) {
 		r.gpr[7] = tc.rdi
 		setYMM(r, 3, 0xffffffff, 0, 0, 0xffffffff<<32)
 		setYMM(r, 6, ^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0))
+		before := r.ymm[6]
 		if ev := run(c, 1); ev != fault || le.Uint64(c.ram[48:]) != tc.fault {
 			t.Fatalf("%s: event %d for %#x", tc.name, ev, le.Uint64(c.ram[48:]))
 		}
@@ -97,9 +98,45 @@ func TestGatherFaultsAgainstEPYC(t *testing.T) {
 				t.Fatalf("%s: stored at %#x", tc.name, i)
 			}
 		}
-		if r.ymm[6] != [32]byte(ymm{}) && ymmText(r.ymm[6]) != "ffffffffffffffff_ffffffffffffffff_ffffffffffffffff_ffffffffffffffff" {
+		if r.ymm[6] != before {
 			t.Fatalf("%s: loaded %s", tc.name, ymmText(r.ymm[6]))
 		}
+	}
+}
+
+func TestMaskedStoreSplitElement(t *testing.T) {
+	c, m, r := v3CPU(t)
+	// vpmaskmovd [rdi], ymm3, ymm6. The second enabled dword crosses
+	// into a read-only page. Both dwords must be restartable.
+	copy(m.page[0][:], []byte{0xc4, 0xe2, 0x65, 0x8e, 0x37})
+	r.gpr[7] = 0x2ffb
+	setYMM(r, 3, 0x8000000080000000, 0, 0, 0)
+	setYMM(r, 6, 0x8877665544332211, 0, 0, 0)
+	if ev := run(c, 1); ev != fault || c.addr != 0x3000 || c.access != 1 || r.rip != 0 {
+		t.Fatalf("event %d, address %#x, access %d, RIP %#x", ev, c.addr, c.access, r.rip)
+	}
+	if le.Uint64(m.page[2][0xff8:]) != 0 {
+		t.Fatal("faulting masked store changed the first page")
+	}
+	m.access[3] = 3
+	if ev := run(c, 1); ev != budget || le.Uint64(m.page[2][0xff8:]) != 0x5544332211000000 || le.Uint32(m.page[3][:]) != 0x00887766 {
+		t.Fatalf("restarted store: event %d, bytes %x %x", ev, m.page[2][0xff8:], m.page[3][:4])
+	}
+}
+
+func TestVPMOVMSKBByteOrder(t *testing.T) {
+	c, m, r := v3CPU(t)
+	c.EnableNative()
+	copy(m.page[0][:], []byte{0xc5, 0xfd, 0xd7, 0xc1, 0xf4}) // vpmovmskb eax, ymm1; hlt
+	for i := range r.ymm[1] {
+		r.ymm[1][i] = 0x7f
+	}
+	for i := range r.ymm[1] {
+		r.rip, r.gpr[0], r.ymm[1][i] = 0, ^uint64(0), 0x80
+		if ev := run(c, 128); ev != gpf || r.rip != 4 || r.gpr[0] != uint64(1)<<i {
+			t.Fatalf("lane %d: event %d, RIP %#x, mask %#x", i, ev, r.rip, r.gpr[0])
+		}
+		r.ymm[1][i] = 0x7f
 	}
 }
 

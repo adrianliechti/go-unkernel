@@ -482,6 +482,22 @@ func vexFeature(i *x.Inst) int { return int(i.Opcode >> 4 & 7) }
 // isVEX reports whether i is an instruction of AVX, AVX2, FMA or F16C.
 func isVEX(i *x.Inst) bool { return i.Opcode>>24 == 0xc4 }
 
+// vexModRMBytes substitutes a MOV with the same addressing bytes for x86asm.
+// Adding delta to a MOV offset gives its position in the original instruction.
+func vexModRMBytes(buf, b []byte, vexAt, modrmAt int, rex byte) (mov []byte, delta int) {
+	n := 0
+	for _, v := range b[:vexAt] {
+		if v&0xf0 != 0x40 { // a REX before a segment or address-size prefix is ignored
+			buf[n] = v
+			n++
+		}
+	}
+	buf[n], buf[n+1] = rex, 0x8b
+	n += 2
+	k := copy(buf[n:], b[modrmAt:])
+	return buf[:n+k], modrmAt - n
+}
+
 // decodeVEX decodes the instruction whose VEX prefix is at b[p], after the
 // segment and address size prefixes b[:p].
 func decodeVEX(b []byte, p int) (x.Inst, error) {
@@ -517,7 +533,8 @@ func decodeVEX(b []byte, p int) (x.Inst, error) {
 		return x.Inst{}, x.ErrUnrecognized
 	}
 	modrm := byte(0xc0)
-	if vexHasModRM(m, code) {
+	hasModRM := vexHasModRM(m, code)
+	if hasModRM {
 		if len(b) <= at+1 {
 			return x.Inst{}, x.ErrTruncated
 		}
@@ -570,33 +587,22 @@ func decodeVEX(b []byte, p int) (x.Inst, error) {
 		inst.Prefix[n] = x.Prefix(v)
 		if v&0xf0 == 0x40 {
 			inst.Prefix[n] |= x.PrefixIgnored
+		} else if v == 0x67 {
+			inst.AddrSize = 32
 		}
 		n++
 	}
 	inst.Prefix[n] = x.Prefix(b[p]) | x.PrefixImplicit
 	length := at + 1
 	var rm x.Arg
-	if vexHasModRM(m, code) {
-		// The ModRM, SIB and displacement bytes are those of a MOV with a
-		// REX prefix of the same R, X and B: x86asm decodes them.
-		// A REX prefix in front of other prefixes counts for nothing.
-		var buf [32]byte
-		kept := 0
-		for _, v := range b[:p] {
-			if v&0xf0 != 0x40 {
-				buf[kept] = v
-				kept++
-			}
-		}
-		buf[kept] = 0x48 | r<<2 | xb<<1 | bb
-		buf[kept+1] = 0x8b
-		k := copy(buf[kept+2:], b[at+1:min(len(b), at+16)])
-		mov, err := x.Decode(buf[:kept+2+k], 64)
+	if mod != 3 {
+		var buf [15]byte
+		raw, delta := vexModRMBytes(buf[:], b, p, at+1, 0x48|r<<2|xb<<1|bb)
+		mov, err := x.Decode(raw, 64)
 		if err != nil || mov.Op != x.MOV {
 			return x.Inst{}, x.ErrTruncated
 		}
-		inst.AddrSize = mov.AddrSize
-		length = at + 1 + mov.Len - kept - 2
+		length = mov.Len + delta
 		rm = mov.Args[1]
 		if vsib {
 			// No SIB byte, or a vector index that is the destination or
@@ -613,6 +619,9 @@ func decodeVEX(b []byte, p int) (x.Inst, error) {
 				return x.Inst{}, x.ErrUnrecognized
 			}
 		}
+	} else if hasModRM {
+		rm = x.RAX + x.Reg(modrm&7|bb<<3)
+		length++
 	}
 	imm := -1
 	for _, k := range f.args[:f.n] {

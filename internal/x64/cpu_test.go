@@ -468,3 +468,15 @@ func TestTruncatedVEX(t *testing.T) {
 		}
 	}
 }
+
+func TestBMIIgnoredREX(t *testing.T) {
+	c, m, r := testCPU(t)
+	// blsr rax, fs:[ecx]. The segment prefix cancels the preceding REX.
+	code := []byte{0x4f, 0x64, 0x67, 0xc4, 0xe2, 0xf8, 0xf3, 0x09}
+	copy(m.page[0][:], code)
+	r.fsBase, r.gpr[1] = 0x2000, 0x100000020
+	le.PutUint64(m.page[2][0x20:], 13)
+	if ev := run(c, 1); ev != budget || r.rip != uint64(len(code)) || r.gpr[0] != 12 {
+		t.Fatalf("BLSR: event %d, RIP %#x, RAX %#x", ev, r.rip, r.gpr[0])
+	}
+}

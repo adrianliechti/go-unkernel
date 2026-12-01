@@ -155,6 +155,23 @@ func TestEngineMaskedISA(t *testing.T) {
 	}
 }
 
+func TestEngineV3Disabled(t *testing.T) {
+	saved := SupportedISA
+	SupportedISA = baseISA // ROOMETTE_X64_V3=0
+	t.Cleanup(func() { SupportedISA = saved })
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	// BLSR is still available. VZEROUPPER must fault before clearing YMM0.
+	copy(m.page[0][:], []byte{0xc4, 0xe2, 0xf8, 0xf3, 0xc9, 0xc5, 0xf8, 0x77, 0xf4})
+	r.gpr[1], r.ymm[0][16] = 7, 0xab
+	if ev := run(c, 128); ev != illegal || r.rip != 5 || r.gpr[0] != 6 || r.ymm[0][16] != 0xab || c.NativeInstructions != 1 {
+		t.Fatalf("event %d, RIP %#x, RAX %#x, YMM0 %x, %d translated", ev, r.rip, r.gpr[0], r.ymm[0], c.NativeInstructions)
+	}
+}
+
 // Raise an IRQ while the first load in a linked loop fills its TLB entry.
 type irqMemory struct {
 	*testMemory

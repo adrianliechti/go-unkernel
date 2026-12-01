@@ -15,6 +15,7 @@ func TestVEXDecode(t *testing.T) {
 	for _, tc := range []struct{ hex, want string }{
 		{"c5fc58c1", "vaddps ymm0, ymm0, ymm1"},
 		{"c5f858c1", "vaddps xmm0, xmm0, xmm1"},
+		{"c44105efc6", "vpxor ymm8, ymm15, ymm14"},
 		{"c5fd6f02", "vmovdqa ymm0, ymmword ptr [rdx]"},
 		{"c4e27d5a02", "vbroadcasti128 ymm0, xmmword ptr [rdx]"},
 		{"c4e37d1902aa", "vextractf128 xmmword ptr [rdx], ymm0, 0xaa"},
@@ -27,6 +28,7 @@ func TestVEXDecode(t *testing.T) {
 		{"c5f971d010", "vpsrlw xmm0, xmm0, 0x10"},
 		{"c4e3fd0001aa", "vpermq ymm0, ymmword ptr [rcx], 0xaa"},
 		{"c5f877", "vzeroupper"},
+		{strings.Repeat("64", 12) + "c5f877", "vzeroupper"}, // exactly 15 bytes
 		{"c5fc77", "vzeroall"},
 		{"4864c5fc77", "vzeroall"}, // a REX prefix that another prefix follows counts for nothing
 		{"c4e2790e02", "vtestps xmm0, xmmword ptr [rdx]"},
@@ -51,6 +53,7 @@ func TestVEXDecode(t *testing.T) {
 		{"c5f06f02", "VEX.vvvv in an instruction of two operands"},
 		{"c5e877", "VZEROUPPER with VEX.vvvv"},
 		{"c5f977", "VZEROUPPER with an implied prefix"},
+		{strings.Repeat("64", 12) + "c5f858c1", "longer than 15 bytes"},
 		{"c5f9ae10", "VLDMXCSR with an implied prefix"},
 		{"c4e27d9002", "a gather without SIB"},
 		{"c4e27d901400", "a gather whose mask is its destination"},
@@ -71,5 +74,14 @@ func TestVEXDecode(t *testing.T) {
 		if i, err := decode(b); err == nil && i.Op != 0 {
 			t.Errorf("%s (%s) decodes to %v", tc.hex, tc.why, i)
 		}
+	}
+}
+
+func TestVEXRegisterAddressSize(t *testing.T) {
+	// VMASKMOVDQU has register operands and an implicit address in EDI.
+	b := []byte{0x67, 0xc5, 0xf9, 0xf7, 0xc1}
+	i, err := decode(b)
+	if err != nil || i.Op != x.VMASKMOVDQU || i.Len != len(b) || i.AddrSize != 32 {
+		t.Fatalf("VMASKMOVDQU: %v, address size %d, error %v", i, i.AddrSize, err)
 	}
 }

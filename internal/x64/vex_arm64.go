@@ -1280,9 +1280,17 @@ func (t *translator) vexMask(i *x.Inst) bool {
 	}
 	t.frame()
 	t.upper(true, vY2, s)
-	t.mask16(hT1, vY2)
-	t.mask16(g, s)
-	t.rrs(opORR, false, g, g, hT1, 16)
+	// Each negative byte contributes its bit within a group of eight.
+	// Three pairwise sums pack the four groups into the low 32 bits.
+	t.loadq(vT2, hSt, strBit8)
+	t.emit(0x4e20a800 | s<<5 | vT0) // CMLT #0
+	t.emit(0x4e20a800 | vY2<<5 | vT1)
+	t.v3(vAND, vT0, vT0, vT2)
+	t.v3(vAND, vT1, vT1, vT2)
+	t.v3(0x4e20bc00, vT0, vT0, vT1) // ADDP .16b
+	t.v3(0x4e20bc00, vT0, vT0, vT0)
+	t.v3(0x4e20bc00, vT0, vT0, vT0)
+	t.emit(0x1e260000 | vT0<<5 | g) // FMOV Wd, Sn
 	return true
 }
 

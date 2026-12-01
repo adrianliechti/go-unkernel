@@ -239,15 +239,7 @@ func (t *translator) vector(i *x.Inst) bool {
 		if !ok || !ok2 || w < 4 {
 			return false
 		}
-		// Each byte's sign to its lowest bit, then the bits of two, four
-		// and eight bytes gathered.
-		t.emit(0x6f090400 | s<<5 | vT0)
-		t.emit(0x6f191400 | vT0<<5 | vT0)
-		t.emit(0x6f321400 | vT0<<5 | vT0)
-		t.emit(0x6f641400 | vT0<<5 | vT0)
-		t.emit(0x0e013c00 | vT0<<5 | g)   // the lower eight
-		t.emit(0x0e113c00 | vT0<<5 | hT0) // the upper
-		t.rrs(opORR, false, g, g, hT0, 8)
+		t.mask16(g, s)
 		return true
 	case x.PSLLW, x.PSLLD, x.PSLLQ, x.PSRLW, x.PSRLD, x.PSRLQ, x.PSRAW, x.PSRAD:
 		imm, constant := src.(x.Imm)

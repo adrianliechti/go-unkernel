@@ -201,7 +201,7 @@ func (c *CPU) vexMasked() bool {
 			}
 			if write {
 				c.transfer(va+uint64(j), v[j:j+n], true)
-			} else if c.page(va+uint64(j), 1) == nil || c.page(va+uint64(j+n-1), 1) == nil {
+			} else if _, _, ok := c.xarea(va+uint64(j), n, 1); !ok {
 				return true
 			}
 		}

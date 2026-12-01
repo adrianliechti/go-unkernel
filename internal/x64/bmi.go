@@ -73,16 +73,17 @@ func decodeBMI(b []byte, p int) (x.Inst, bool, error) {
 	if vex&4 != 0 {
 		return x.Inst{}, true, x.ErrUnrecognized
 	}
+	rex := 0x40 | (^b[p+1]>>5)&7 | (vex>>4)&8
 	var buf [15]byte
-	copy(buf[:], b[:p])
-	buf[p] = 0x40 | (^b[p+1]>>5)&7 | (vex>>4)&8
-	buf[p+1] = 0x8b
-	n := copy(buf[p+2:], b[p+4:])
-	i, err := x.Decode(buf[:p+2+n], 64)
+	raw, delta := vexModRMBytes(buf[:], b, p, p+4, rex)
+	i, err := x.Decode(raw, 64)
 	if err != nil || i.Op != x.MOV {
 		return x.Inst{}, true, x.ErrTruncated
 	}
-	i.Len += 2
+	i.Len += delta
+	if i.PCRel != 0 {
+		i.PCRelOff += delta
+	}
 	reg, rm := i.Args[0], i.Args[1]
 	base := x.EAX
 	if vex&0x80 != 0 {

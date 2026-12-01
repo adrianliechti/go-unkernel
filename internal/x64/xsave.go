@@ -34,17 +34,20 @@ func (c *CPU) xsaveLeaf(sub uint32) (a, b, cx, d uint32) {
 	if c.isa&isaXSAVE == 0 {
 		return
 	}
-	size := uint32(xsaveAVX)
+	maxSize, enabledSize := uint32(xsaveAVX), uint32(xsaveAVX)
 	if c.isa&isaAVX != 0 {
-		size = xsaveSize
+		maxSize = xsaveSize
+		if c.r.xcr0&4 != 0 {
+			enabledSize = xsaveSize
+		}
 	}
 	switch sub {
 	case 0:
-		a, b, cx = uint32(c.xsaveFeatures()), size, size
+		a, b, cx = uint32(c.xsaveFeatures()), enabledSize, maxSize
 	case 1:
 		a = uint32(flag(c.isa&isaXSAVEOPT != 0, 1) | flag(c.isa&isaXSAVEC != 0, 2))
 		if c.isa&isaXSAVEC != 0 {
-			b = size
+			b = enabledSize
 		}
 	case 2:
 		if c.isa&isaAVX != 0 {
@@ -209,7 +212,7 @@ func (c *CPU) xstate() bool {
 			c.event, c.addr = gpf, c.r.rip
 			return true
 		}
-		c.r.gpr[0], c.r.gpr[2] = uint64(uint32(c.r.xcr0)), c.r.xcr0>>32
+		c.r.gpr[0], c.r.gpr[2] = uint64(uint32(xcr0)), xcr0>>32
 		return true
 	}
 	switch i.Op {

@@ -369,7 +369,8 @@ func decode(b []byte) (x.Inst, error) {
 	// Segment and address-size overrides may precede a VEX prefix (vex.go),
 	// and so may a REX prefix that another prefix follows, which counts
 	// for nothing. No other prefix may.
-	for p, prefix := range b[:min(12, len(b))] {
+	// The shortest VEX instruction is three bytes, leaving room for 12 prefixes.
+	for p, prefix := range b[:min(13, len(b))] {
 		switch prefix {
 		case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67:
 			continue

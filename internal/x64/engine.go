@@ -693,6 +693,9 @@ func (e *engine) decodeAt(code []byte) (*x.Inst, bool) {
 	if err != nil || inst.Op == 0 || inst.Len > len(code) {
 		return nil, false
 	}
+	if isVEX(inst) && !e.c.vexEnabled(inst) {
+		return nil, false
+	}
 	for _, p := range inst.Prefix {
 		if p == 0 {
 			break

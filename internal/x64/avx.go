@@ -32,13 +32,9 @@ func vectorReg(a x.Arg) (n, size int, ok bool) {
 	return 0, 0, false
 }
 
-// vexAllowed reports whether the task may run the VEX instruction i: the
-// processor offers its extension and the kernel has enabled the state of
-// AVX in XCR0.
-func (c *CPU) vexAllowed(i *x.Inst) bool {
-	if c.isa&isaAVX == 0 || c.r.xcr0&6 != 6 {
-		return false
-	}
+// vexEnabled reports whether the guest CPU offers the instruction's
+// extension. isaClosure ensures that every VEX extension requires AVX.
+func (c *CPU) vexEnabled(i *x.Inst) bool {
 	switch vexFeature(i) {
 	case vexAVX2:
 		return c.isa&isaAVX2 != 0
@@ -47,7 +43,7 @@ func (c *CPU) vexAllowed(i *x.Inst) bool {
 	case vexF16C:
 		return c.isa&isaF16C != 0
 	}
-	return true
+	return c.isa&isaAVX != 0
 }
 
 // vread reads a VEX operand into the low bytes of a ymm: a vector
@@ -337,7 +333,7 @@ func (c *CPU) vexLanes(f sseForm) bool {
 // avx runs a VEX instruction, or reports that it has none such.
 func (c *CPU) avx() bool {
 	i := c.inst
-	if !c.vexAllowed(i) {
+	if !c.vexEnabled(i) || c.r.xcr0&6 != 6 {
 		return false
 	}
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]

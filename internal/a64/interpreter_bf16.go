@@ -244,41 +244,19 @@ func (s *Interpreter) frintInt(v *vectorOp, d, n operand) {
 	if name[7] == 'X' {
 		mode = s.r.fpcr >> 22 & 3
 	}
-	invalid := f.sign | uint64(f.bias-1+bits)<<f.frac
+	limit := uint64(f.bias-1+bits) << f.frac // +2^(bits-1), the exclusive upper bound
 	var out [16]byte
 	if src, ok := s.mergeSource(v); ok {
 		out = s.r.v[src]
 	}
 	for e := range n.count {
 		x := s.flushFP(f, s.lane(n.reg, e, n.size))
-		v := x
-		switch {
-		case f.nan(x) || x&^f.sign == f.inf:
+		v := f.roundIntegral(x, mode)
+		if v&^f.sign > limit || v == limit {
 			s.r.fpsr |= fpInvalid
-			v = invalid
-		case x&^f.sign != 0:
-			a := f.number(x, false)
-			r := new(big.Rat).SetFloat64(math.Abs(a))
-			q, inexact := roundQuotient(r.Num(), r.Denom(), a < 0, mode)
-			limit := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
-			if a >= 0 {
-				limit.Sub(limit, big.NewInt(1))
-			}
-			switch {
-			case q.Cmp(limit) > 0: // and not inexact
-				s.r.fpsr |= fpInvalid
-				v = invalid
-			case q.Sign() == 0:
-				v = x & f.sign
-			default:
-				if a < 0 {
-					q.Neg(q)
-				}
-				v = s.roundFP(f, r.SetInt(q), 3, false)
-			}
-			if inexact && q.CmpAbs(limit) <= 0 {
-				s.r.fpsr |= fpInexact
-			}
+			v = limit | f.sign
+		} else if v != x {
+			s.r.fpsr |= fpInexact
 		}
 		writeLane(out[e*n.size:][:n.size], v)
 	}
