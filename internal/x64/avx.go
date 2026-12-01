@@ -441,9 +441,15 @@ func (c *CPU) avx() bool {
 		if !ok {
 			return false
 		}
-		n := map[x.Op]int{x.VPMOVMSKB: 1, x.VMOVMSKPS: 4, x.VMOVMSKPD: 8}[i.Op]
+		n, size := 4, c.vexSize(b)
+		switch i.Op {
+		case x.VPMOVMSKB:
+			return c.write(a, 4, uint64(byteSignMask(v[:size])))
+		case x.VMOVMSKPD:
+			n = 8
+		}
 		var z uint64
-		for j := 0; j < c.vexSize(b)/n; j++ {
+		for j := 0; j < size/n; j++ {
 			z |= uint64(v[j*n+n-1]>>7) << j
 		}
 		return c.write(a, 4, z)
@@ -493,7 +499,7 @@ func (c *CPU) avx() bool {
 	case x.VSTMXCSR:
 		c.write(a, 4, uint64(c.r.mxcsr))
 	case x.VMASKMOVDQU:
-		return c.vexMaskStoreBytes()
+		return c.maskStoreBytes()
 	case x.VDPPS, x.VDPPD:
 		return c.vexDot()
 	case x.VCMPPS, x.VCMPPD, x.VCMPSS, x.VCMPSD:
@@ -585,47 +591,4 @@ func (c *CPU) vexWiden() bool {
 		setLane(out[j*to:], to, v)
 	}
 	return c.vwrite(i.Args[0], out)
-}
-
-// vexMaskStoreBytes is VMASKMOVDQU: the bytes of the first register whose
-// byte in the second has its top bit set, to the address in RDI. Every
-// byte that it stores has to be one that it may.
-func (c *CPU) vexMaskStoreBytes() bool {
-	i := c.inst
-	v, ok := c.vread(i.Args[0])
-	m, ok2 := c.vread(i.Args[1])
-	if !ok || !ok2 {
-		return false
-	}
-	at := x.Mem{Base: x.RDI}
-	if i.AddrSize == 32 {
-		at.Base = x.EDI
-	}
-	for _, p := range i.Prefix {
-		if p == 0 {
-			break
-		}
-		switch byte(p) {
-		case 0x64:
-			at.Segment = x.FS
-		case 0x65:
-			at.Segment = x.GS
-		}
-	}
-	va := c.address(at, true)
-	for _, write := range []bool{false, true} {
-		for j := range 16 {
-			if m[j]&0x80 == 0 {
-				continue
-			}
-			p := c.page(va+uint64(j), 1)
-			if p == nil {
-				return true
-			}
-			if write {
-				p[(va+uint64(j))&4095] = v[j]
-			}
-		}
-	}
-	return true
 }

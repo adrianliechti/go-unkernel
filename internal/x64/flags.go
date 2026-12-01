@@ -160,7 +160,7 @@ func mayFault(i *x.Inst) bool {
 	switch i.Op {
 	case x.LEA, x.NOP, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:
 		return false
-	case x.PUSH, x.POP, x.CALL, x.RET, x.LEAVE, x.DIV, x.IDIV,
+	case x.PUSH, x.POP, x.CALL, x.RET, x.LEAVE, x.DIV, x.IDIV, x.MASKMOVDQU, x.VMASKMOVDQU,
 		x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ,
 		x.LODSB, x.LODSW, x.LODSD, x.LODSQ:
 		return true

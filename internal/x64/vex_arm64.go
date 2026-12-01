@@ -263,7 +263,7 @@ func (t *translator) vex(i *x.Inst) bool {
 	case x.VPHMINPOSUW:
 		return t.vexMinPos(i)
 	case x.VMASKMOVDQU:
-		return t.vexMaskBytes(i)
+		return t.maskStoreBytes(i)
 	case x.VPGATHERDD, x.VPGATHERDQ, x.VPGATHERQD, x.VPGATHERQQ, x.VGATHERDPS, x.VGATHERDPD, x.VGATHERQPS, x.VGATHERQPD:
 		return t.vexGather(i)
 	}
@@ -1063,30 +1063,16 @@ func (t *translator) vexMinPos(i *x.Inst) bool {
 	return true
 }
 
-// vexMaskBytes translates VMASKMOVDQU: the bytes of the first register
-// whose byte in the second has its top bit set, to the address in RDI. It
-// writes the other bytes as they are, which no other task can see on one
-// processor, once the table has all sixteen in one page that may be
-// written.
-func (t *translator) vexMaskBytes(i *x.Inst) bool {
+// maskStoreBytes translates both encodings of MASKMOVDQU. Once the table
+// has all sixteen bytes in one writable page, BIT merges the selected
+// source bytes with the bytes already at the destination.
+func (t *translator) maskStoreBytes(i *x.Inst) bool {
 	v, _, ok := vecOf(i.Args[0])
 	mk, _, ok2 := vecOf(i.Args[1])
 	if !ok || !ok2 {
 		return false
 	}
-	at := x.Mem{Base: x.RDI}
-	if i.AddrSize == 32 {
-		at.Base = x.EDI
-	}
-	for _, p := range i.Prefix {
-		switch byte(p) {
-		case 0x64:
-			at.Segment = x.FS
-		case 0x65:
-			at.Segment = x.GS
-		}
-	}
-	va, ok := t.address(at, hA)
+	va, ok := t.address(maskStoreAddress(i), hA)
 	if !ok {
 		return false
 	}

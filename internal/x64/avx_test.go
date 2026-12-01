@@ -124,6 +124,59 @@ func TestMaskedStoreSplitElement(t *testing.T) {
 	}
 }
 
+func TestMaskMovDQUFaultAndRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code []byte
+	}{
+		{"sse2", []byte{0x66, 0x0f, 0xf7, 0xca}},
+		{"avx", []byte{0xc5, 0xf9, 0xf7, 0xca}},
+	} {
+		for _, native := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/native=%t", tc.name, native), func(t *testing.T) {
+				c, m, r := v3CPU(t)
+				if native {
+					c.EnableNative()
+				}
+				// ADD sets CF, PF, AF and ZF. A fault at the implicit store
+				// must expose them even though the following XOR replaces them.
+				code := append([]byte{0x83, 0xc0, 1, 0x64, 0x67}, tc.code...) // add eax,1; addr32 fs:(v)maskmovdqu xmm1,xmm2
+				copy(m.page[0][:], append(code, 0x31, 0xc9, 0xf4))
+				r.gpr[0], r.gpr[7], r.fsBase = 0xffffffff, 1<<40|0xff8, 0x2000
+				for j := range 16 {
+					r.ymm[1][j], r.ymm[2][j] = byte(j+1), 0x7f
+				}
+				for _, j := range []int{2, 7, 10, 15} {
+					r.ymm[2][j] = 0x80
+				}
+				wantFlags := uint64(0x202 | cf | pf | af | zf)
+				if ev := run(c, 128); ev != fault || c.addr != 0x3002 || c.access != 1 || r.rip != 3 || r.flags != wantFlags {
+					t.Fatalf("event %d at %#x, access %d, RIP %#x, flags %#x (want %#x)", ev, c.addr, c.access, r.rip, r.flags, wantFlags)
+				}
+				if le.Uint64(m.page[2][0xff8:]) != 0 {
+					t.Fatal("faulting store changed the first page")
+				}
+				m.access[3] = 3
+				if ev := run(c, 128); ev != gpf || r.rip != uint64(len(code)+2) || le.Uint64(m.page[2][0xff8:]) != 0x0800000000030000 || le.Uint64(m.page[3][:]) != 0x10000000000b0000 {
+					t.Fatalf("restarted store: event %d, RIP %#x, bytes %x %x", ev, r.rip, m.page[2][0xff8:], m.page[3][:8])
+				}
+			})
+		}
+	}
+}
+
+func TestMaskMovDQUWithoutAVX(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.SetISA(baseISA)
+	copy(m.page[0][:], []byte{0x66, 0x0f, 0xf7, 0xca, 0xc5, 0xf9, 0xf7, 0xca}) // legacy then VEX, xmm1,xmm2
+	r.gpr[7] = 0x2ff8
+	m.access[2], m.access[3] = 0, 3
+	r.ymm[1][9], r.ymm[2][9] = 0xa9, 0xff // only the second page is touched
+	if ev := run(c, 2); ev != illegal || r.rip != 4 || m.page[3][1] != 0xa9 {
+		t.Fatalf("event %d, RIP %#x, stored %#x", ev, r.rip, m.page[3][1])
+	}
+}
+
 func TestVPMOVMSKBByteOrder(t *testing.T) {
 	c, m, r := v3CPU(t)
 	c.EnableNative()
@@ -131,12 +184,14 @@ func TestVPMOVMSKBByteOrder(t *testing.T) {
 	for i := range r.ymm[1] {
 		r.ymm[1][i] = 0x7f
 	}
-	for i := range r.ymm[1] {
-		r.rip, r.gpr[0], r.ymm[1][i] = 0, ^uint64(0), 0x80
-		if ev := run(c, 128); ev != gpf || r.rip != 4 || r.gpr[0] != uint64(1)<<i {
-			t.Fatalf("lane %d: event %d, RIP %#x, mask %#x", i, ev, r.rip, r.gpr[0])
+	for _, tc := range []struct{ limit, event uint64 }{{1, budget}, {128, gpf}} {
+		for i := range r.ymm[1] {
+			r.rip, r.gpr[0], r.ymm[1][i] = 0, ^uint64(0), 0x80
+			if ev := run(c, tc.limit); ev != tc.event || r.rip != 4 || r.gpr[0] != uint64(1)<<i {
+				t.Fatalf("budget %d, lane %d: event %d, RIP %#x, mask %#x", tc.limit, i, ev, r.rip, r.gpr[0])
+			}
+			r.ymm[1][i] = 0x7f
 		}
-		r.ymm[1][i] = 0x7f
 	}
 }
 

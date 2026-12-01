@@ -153,6 +153,8 @@ func (t *translator) vector(i *x.Inst) bool {
 	switch i.Op {
 	case x.MOVD, x.MOVQ, x.MOVSD_XMM, x.MOVSS:
 		return t.scalarMove(i)
+	case x.MASKMOVDQU:
+		return t.maskStoreBytes(i)
 	case x.PCMPISTRI, x.PCMPISTRM, x.PCMPESTRI, x.PCMPESTRM:
 		return t.pcmpstr(i)
 	case x.MOVDQA, x.MOVAPS, x.MOVAPD, x.MOVDQU, x.MOVUPS, x.MOVUPD, x.LDDQU:

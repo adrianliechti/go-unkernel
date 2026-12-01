@@ -2,6 +2,7 @@ package x64
 
 import (
 	"math"
+	"math/bits"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -104,6 +105,83 @@ func setLane(v []byte, n int, z uint64) {
 	}
 }
 
+// byteSignMask packs the sign of each byte into one bit, low byte first.
+// Each eight-byte group contributes one byte of the result.
+func byteSignMask(v []byte) uint32 {
+	var mask uint32
+	for j := 0; j < len(v); j += 8 {
+		signs := le.Uint64(v[j:]) >> 7 & 0x0101010101010101
+		// The powers of two in the multiplier place the eight sign
+		// bits in distinct positions in the high byte of the product.
+		mask |= uint32(signs*0x0102040810204080>>56) << j
+	}
+	return mask
+}
+
+// maskStoreAddress is the implicit address in RDI or EDI for both encodings of MASKMOVDQU.
+func maskStoreAddress(i *x.Inst) x.Mem {
+	at := x.Mem{Base: x.RDI}
+	if i.AddrSize == 32 {
+		at.Base = x.EDI
+	}
+	for _, p := range i.Prefix {
+		if p == 0 {
+			break
+		}
+		switch byte(p) {
+		case 0x64:
+			at.Segment = x.FS
+		case 0x65:
+			at.Segment = x.GS
+		}
+	}
+	return at
+}
+
+func (c *CPU) maskStoreBytes() bool {
+	i := c.inst
+	data, ok := c.getVector(i.Args[0], 16)
+	m, ok2 := c.getVector(i.Args[1], 16)
+	if !ok || !ok2 {
+		return false
+	}
+	mask := byteSignMask(m[:])
+	if mask == 0 {
+		return true
+	}
+	va := c.address(maskStoreAddress(i), true)
+	if mask == 0xffff {
+		return c.transfer(va, data[:], true)
+	}
+	// Check each touched page at its first selected byte before storing.
+	split := min(16, 4096-int(va&4095))
+	left, right := mask&(1<<split-1), mask>>split
+	var first, second []byte
+	if left != 0 {
+		p := c.page(va+uint64(bits.TrailingZeros32(left)), 1)
+		if p == nil {
+			return true
+		}
+		first = p[va&4095:]
+	}
+	if right != 0 {
+		second = c.page(va+uint64(split+bits.TrailingZeros32(right)), 1)
+		if second == nil {
+			return true
+		}
+	}
+	store := func(dst, src []byte, selected uint32) {
+		for selected != 0 {
+			j := bits.TrailingZeros32(selected)
+			dst[j] = src[j]
+			selected &= selected - 1
+		}
+	}
+	store(first, data[:split], left)
+	store(second, data[split:], right)
+	return true
+}
+
 func (c *CPU) vector() bool {
 	op := c.inst.Op
 	a, b := c.inst.Args[0], c.inst.Args[1]
@@ -136,6 +214,8 @@ func (c *CPU) vector() bool {
 	case x.STMXCSR:
 		c.write(a, 4, uint64(c.r.mxcsr))
 		return true
+	case x.MASKMOVDQU:
+		return c.maskStoreBytes()
 	case x.MOVAPS, x.MOVAPD, x.MOVDQA, x.MOVNTDQ, x.MOVNTPS, x.MOVNTPD:
 		for _, arg := range []x.Arg{a, b} {
 			if m, ok := arg.(x.Mem); ok && c.address(m, true)&15 != 0 {
@@ -272,11 +352,12 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		n := 1
-		if op == x.MOVMSKPD {
+		n := 4
+		switch op {
+		case x.PMOVMSKB:
+			return c.write(a, 4, uint64(byteSignMask(v[:vectorSize(b)])))
+		case x.MOVMSKPD:
 			n = 8
-		} else if op == x.MOVMSKPS {
-			n = 4
 		}
 		var z uint64
 		for j := 0; j < 16/n; j++ {
