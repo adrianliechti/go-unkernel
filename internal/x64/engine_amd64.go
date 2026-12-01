@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
+	x "golang.org/x/arch/x86/x86asm"
 	"golang.org/x/sys/cpu"
 )
 
@@ -26,7 +27,7 @@ import (
 // when something may have written to them.
 
 const (
-	tlbBits = 16 // 256 MiB of the guest's pages at once
+	tlbBits = 18 // 1 GiB of the guest's pages at once
 	tlbSize = 1 << tlbBits
 	jcBits  = 18
 	jcSize  = 1 << jcBits
@@ -36,8 +37,9 @@ const (
 	maxBlock = 64
 
 	// codeSize is how much host code the engine keeps. When it is full the
-	// engine forgets every block and starts again.
-	codeSize = 96 << 20
+	// engine forgets every block and starts again. Only what is used of it
+	// takes memory.
+	codeSize = 256 << 20
 )
 
 // Slots of state.slot, which translated code reaches through hSt.
@@ -227,22 +229,6 @@ type xEntry struct {
 
 const noPage = ^uint64(0)
 
-// Stats counts what the engine did.
-type Stats struct {
-	Blocks, Insts, Bytes uint64 // translated
-	Untranslated         uint64 // blocks whose first instruction is the interpreter's
-	Enters               uint64
-	Misses, Fills        uint64
-	Links, Unlinks       uint64
-	Resets, Drops        uint64
-	Loosened, Changed    uint64
-	Finds, Compares      uint64
-	Flushes, FullFlushes uint64
-	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access
-	Steps                map[string]uint64 // instructions left to the interpreter, by name
-	Code, Translating    time.Duration
-}
-
 type engine struct {
 	c          *CPU
 	st         *state
@@ -264,8 +250,16 @@ type engine struct {
 	xUsed   []uint32
 	ran     [1 << 10]uint64
 	ranUsed []uint16
+	// The guest pages, by the same hash, whose blocks may end in the page
+	// after: a flush of that page is one of theirs too.
+	tailed     [1 << 10]uint64
+	tailedUsed []uint16
 
+	named     [16]uint64
+	displaced uint64 // entries of the jump cache that made room for another
+	missed    uint64 // jumps that the cache had no block for
 	base, pgd uint64 // the address space that the tables describe
+	failed    bool   // the host gave no memory for code
 
 	stats Stats
 	timed bool
@@ -282,15 +276,26 @@ func newEngine(c *CPU) *engine {
 	if !hostOK() || os.Getenv("ROOMETTE_X64_NATIVE") == "0" {
 		return nil
 	}
+	return &engine{c: c}
+}
+
+// ready maps the engine's memory when the first x86-64 program runs: a
+// guest that has none pays nothing for the translator. It reports whether
+// the host gave the memory.
+func (e *engine) ready() bool {
+	if e.st != nil || e.failed {
+		return e.st != nil
+	}
 	size := codeSize
 	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
 		size = mib << 20
 	}
 	code, err := jitmem.Map(size)
 	if err != nil {
-		return nil
+		e.failed = true
+		return false
 	}
-	e := &engine{c: c, st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e.st, e.code, e.codeBase = new(state), code, uintptr(unsafe.Pointer(&code[0]))
 	e.st.tlb[0] = tlbEntry{rtag: emptyTag(0), wtag: emptyTag(0)}
 	e.st.jc[0].neg = emptyNeg(0)
 	for i := range e.xtab {
@@ -299,14 +304,54 @@ func newEngine(c *CPU) *engine {
 	e.base, e.pgd = noPage, noPage
 	e.emitStubs()
 	e.reset()
-	return e
+	return true
 }
 
-func (e *engine) close() { jitmem.Unmap(e.code) }
+func (e *engine) close() {
+	if e.code != nil {
+		jitmem.Unmap(e.code)
+	}
+	if e.stats.Steps != nil && e.stats.Insts != 0 {
+		// How often translated code names each general register of the
+		// guest: what the choice of the ones without a host register
+		// rests on.
+		var total uint64
+		for _, n := range e.named {
+			total += n
+		}
+		fmt.Fprintf(os.Stderr, "native: x86-64: %d jumps without an entry in the cache, %d entries displaced\n", e.missed, e.displaced)
+		fmt.Fprintf(os.Stderr, "native: x86-64: of %d register names in translated code, per thousand:", total)
+		for g, n := range e.named {
+			fmt.Fprintf(os.Stderr, " %s %d", x.Reg(int(x.RAX)+g), n*1000/max(total, 1))
+		}
+		fmt.Fprintln(os.Stderr)
+	}
+}
+
+// name counts the general registers that an instruction names.
+func (e *engine) name(i *x.Inst) {
+	count := func(r x.Reg) {
+		if g, _, _ := regInfo(r); g >= 0 {
+			e.named[g]++
+		}
+	}
+	for _, a := range i.Args {
+		switch a := a.(type) {
+		case x.Reg:
+			count(a)
+		case x.Mem:
+			count(a.Base)
+			count(a.Index)
+		}
+	}
+}
 
 // space says which address space the task that runs next has: the tables
 // describe one at a time.
 func (e *engine) space(base, pgd uint64) {
+	if !e.ready() {
+		return
+	}
 	if e.base != base || e.pgd != pgd {
 		e.base, e.pgd = base, pgd
 		e.forget()
@@ -415,6 +460,10 @@ func (e *engine) forgetCode() {
 		e.ran[w] = 0
 	}
 	e.ranUsed = e.ranUsed[:0]
+	for _, w := range e.tailedUsed {
+		e.tailed[w] = 0
+	}
+	e.tailedUsed = e.tailedUsed[:0]
 }
 
 // forget empties every table of the current mappings.
@@ -436,6 +485,9 @@ func (e *engine) dropTLB(i uint64) {
 // end is 0. Code that ran from a flushed page is looked at again before it
 // runs from there again.
 func (e *engine) flush(start, end uint64) {
+	if e.st == nil {
+		return
+	}
 	e.stats.Flushes++
 	first, last := start>>12, (end-1)>>12
 	if end == 0 || end <= start || last-first >= 1<<12 {
@@ -455,7 +507,7 @@ func (e *engine) flush(start, end uint64) {
 			code = code || e.ran[word]&bit != 0
 		}
 		// The page before the first one may have blocks that end in it.
-		if word, bit := ranBit(first - 1); e.ran[word]&bit != 0 {
+		if word, bit := ranBit(first - 1); e.tailed[word]&bit != 0 {
 			e.unmap(first - 1)
 		}
 		if code {
@@ -706,6 +758,8 @@ func (e *engine) jump(pc uint64, entry uintptr) {
 	j := &e.st.jc[i]
 	if j.host == 0 {
 		e.jcUsed = append(e.jcUsed, uint32(i))
+	} else if -j.neg != pc {
+		e.displaced++
 	}
 	j.neg, j.host = -pc, uint64(entry)
 }
@@ -757,6 +811,13 @@ func (e *engine) find(pc uint64) *block {
 		}
 	}
 	b.page.note(pc >> 12)
+	if b.page.tails > 0 {
+		word, bit := ranBit(pc >> 12)
+		if e.tailed[word] == 0 {
+			e.tailedUsed = append(e.tailedUsed, uint16(word))
+		}
+		e.tailed[word] |= bit
+	}
 	return b
 }
 
@@ -842,7 +903,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 func (e *engine) usable(r *registers) bool {
 	// Every exception of SSE masked, as translated code runs with, no
 	// single stepping, and strings that go forwards.
-	return r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|df) == 0
+	return e.c.isa == SupportedISA && e.st != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|df) == 0
 }
 
 // run executes guest code from the frame's rip until an instruction is the
@@ -859,7 +920,7 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	}
 	st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
 	st.slot[slotFlags] = (r.flags&0xd5|2)<<8 | r.flags>>11&1
-	st.slot[slotMX] = uint64(r.mxcsr&0xe040 | 0x1f80)
+	st.slot[slotMX] = uint64(r.mxcsr&0xffff | 0x1f80)
 	st.slot[slotFS], st.slot[slotGS] = r.fsBase, r.gsBase
 	n := slotHome
 	for g, h := range home {
@@ -902,6 +963,7 @@ run:
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
 				case xJump:
+					e.missed++
 					pc = st.slot[slotA]
 				case xChain:
 					e.link(st.slot[slotInfo])
@@ -937,7 +999,7 @@ run:
 	r.rip = pc
 	f := st.slot[slotFlags]
 	r.flags = r.flags&^arithmeticFlags | f>>8&0xd5 | f&1<<11
-	r.mxcsr |= uint32(st.slot[slotMX]) & 0x3f
+	r.mxcsr = r.mxcsr&^0xffff | uint32(st.slot[slotMX])&0xffff
 	n = slotHome
 	for g, h := range home {
 		if h == homed {

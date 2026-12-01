@@ -6,7 +6,41 @@ import (
 	x "golang.org/x/arch/x86/x86asm"
 )
 
-func (c *CPU) fisttp() bool {
+func (c *CPU) fisttp() bool { return c.fist(3, true) }
+
+// toInteger rounds z, which is finite, to an integer the way the two bits
+// of a rounding control say: to the nearest one, and the even one of two;
+// down; up; or toward zero. exact says that z was an integer.
+func toInteger(z *big.Float, mode uint16) (i *big.Int, exact bool) {
+	i, accuracy := z.Int(nil)
+	if accuracy == big.Exact {
+		return i, true
+	}
+	// i is z without its fraction.
+	away := false
+	switch mode & 3 {
+	case 0:
+		half := new(big.Float).SetPrec(64).Sub(z, new(big.Float).SetInt(i))
+		switch half.Abs(half).Cmp(big.NewFloat(0.5)) {
+		case 1:
+			away = true
+		case 0:
+			away = i.Bit(0) == 1
+		}
+	case 1:
+		away = z.Sign() < 0
+	case 2:
+		away = z.Sign() > 0
+	}
+	if away {
+		i.Add(i, big.NewInt(int64(z.Sign())))
+	}
+	return i, false
+}
+
+// fist is FIST, FISTP and FISTTP: ST(0) as an integer in memory, rounded as
+// mode says, and popped or not.
+func (c *CPU) fist(mode uint16, pop bool) bool {
 	n := c.inst.MemBytes
 	top := c.st(0)
 	e := unpack80(c.r.st[top][:])
@@ -17,12 +51,12 @@ func (c *CPU) fisttp() bool {
 	} else if e.exponent&0x7fff == 0x7fff {
 		status = 1
 	} else {
-		i, accuracy := e.number().Int(nil)
+		i, exact := toInteger(e.number(), mode)
 		if !i.IsInt64() || signed(uint64(i.Int64()), n) != i.Int64() {
 			status = 1
 		} else {
 			v = uint64(i.Int64())
-			if accuracy != big.Exact {
+			if !exact {
 				status = 1 << 5
 			}
 		}
@@ -33,8 +67,32 @@ func (c *CPU) fisttp() bool {
 	}
 	if c.write(c.inst.Args[0], n, v) {
 		c.r.fpuSW = c.r.fpuSW&^0x200 | status
-		c.popST()
+		if pop {
+			c.popST()
+		}
 	}
+	return true
+}
+
+// frndint rounds ST(0) to an integer as the control word says.
+func (c *CPU) frndint() bool {
+	top := c.st(0)
+	if c.r.fpuTW>>(2*top)&3 == 3 {
+		c.r.fpuSW = c.r.fpuSW&^0x200 | 0x41
+		return true
+	}
+	e := unpack80(c.r.st[top][:])
+	if e.exponent&0x7fff == 0x7fff || e.exponent&0x7fff == 0 && e.significand == 0 {
+		return true
+	}
+	i, exact := toInteger(e.number(), c.r.fpuCW>>10)
+	if exact {
+		return true
+	}
+	rounded := fromNumber(new(big.Float).SetPrec(64).SetInt(i))
+	rounded.exponent |= e.exponent & 0x8000 // a zero keeps the sign
+	c.setST(0, rounded)
+	c.r.fpuSW = c.r.fpuSW&^0x200 | 1<<5
 	return true
 }
 

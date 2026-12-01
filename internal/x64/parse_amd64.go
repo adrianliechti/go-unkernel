@@ -25,6 +25,12 @@ type parsed struct {
 	ripRel       bool
 	disp         int32
 	imm          int // where the immediate starts: it ends with the instruction
+
+	// A VEX prefix of three bytes: rex has what it says of the registers
+	// and of the operand size, and esc its opcode map.
+	vex   bool
+	vvvv  uint8 // the register that the prefix names
+	vexLP uint8 // its length bit and the two bits that stand for a prefix
 }
 
 // regField and rmField are the register numbers of the two fields, with the
@@ -55,8 +61,8 @@ var noModRM = func() (t [2][256]bool) {
 }()
 
 // parse lays out an instruction that x86asm found to be n bytes long. It
-// refuses what the translator never writes again: VEX and EVEX, a REX
-// prefix that is not the last one, and prefixes in numbers that make an
+// refuses what the translator never writes again: EVEX and the short VEX, a
+// REX prefix that is not the last one, and prefixes in numbers that make an
 // instruction ambiguous.
 func parse(b []byte, n int) (p parsed, ok bool) {
 	p.b = b[:n]
@@ -91,8 +97,21 @@ prefixes:
 	}
 	p.op0 = i
 	switch b[i] {
-	case 0xc4, 0xc5, 0x62:
+	case 0xc5, 0x62:
 		return p, false
+	case 0xc4:
+		if p.opsize || p.lock || p.rep != 0 || p.rex != 0 || i+3 >= n {
+			return p, false
+		}
+		b1, b2 := b[i+1], b[i+2]
+		if m := b1 & 31; m != 2 && m != 3 {
+			return p, false
+		}
+		p.vex, p.esc = true, b1&31
+		p.rex = 0x40 | ^b1>>5&7 | b2>>4&8
+		p.vvvv, p.vexLP = ^b2>>3&15, b2&7
+		i += 3
+		p.op0 = i
 	case 0x0f:
 		i++
 		if i >= n {

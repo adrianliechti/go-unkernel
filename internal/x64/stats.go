@@ -1,0 +1,19 @@
+package x64
+
+import "time"
+
+// Stats counts what the engine did.
+type Stats struct {
+	Blocks, Insts, Bytes uint64 // translated
+	Untranslated         uint64 // blocks whose first instruction is the interpreter's
+	Enters               uint64
+	Misses, Fills        uint64
+	Links, Unlinks       uint64
+	Resets, Drops        uint64
+	Loosened, Changed    uint64
+	Finds, Compares      uint64
+	Flushes, FullFlushes uint64
+	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access
+	Steps                map[string]uint64 // instructions left to the interpreter, by name
+	Code, Translating    time.Duration
+}

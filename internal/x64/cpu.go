@@ -68,8 +68,8 @@ type CPU struct {
 
 func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
 
-// EnableNative makes an x86-64 host translate the guest's code instead of
-// interpreting it, if the host lets a process run code that it wrote.
+// EnableNative enables block translation on amd64 and arm64 hosts that
+// allow executable memory. The interpreter handles the remaining instructions.
 func (c *CPU) EnableNative() {
 	if c.eng == nil {
 		c.eng = newEngine(c)
@@ -153,7 +153,7 @@ func (c *CPU) Run(cpu, frame uint32) uint64 {
 			c.event = budget
 			break
 		}
-		if steps == 0 && left >= maxBlock && left < 1<<62 && c.eng != nil && c.isa == SupportedISA && c.eng.usable(c.r) {
+		if steps == 0 && left >= maxBlock && left < 1<<62 && c.eng != nil && c.eng.usable(c.r) {
 			steps = c.eng.run(&left, pending)
 			continue
 		}

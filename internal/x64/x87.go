@@ -93,12 +93,24 @@ func (c *CPU) setST(i int, e extended) {
 }
 func (c *CPU) popST() { p := c.st(0); c.r.fpuTW |= 3 << (2 * p); c.setTop(p + 1) }
 
+// x87bytes is the size of the instruction's memory operand. x86asm has none
+// for the 80-bit forms of FLD and FSTP, which are DB /5 and DB /7.
+func (c *CPU) x87bytes() int {
+	n := c.inst.MemBytes
+	if n == 0 && c.inst.Opcode>>24 == 0xdb {
+		if reg := c.inst.Opcode >> 19 & 7; reg == 5 || reg == 7 {
+			return 10
+		}
+	}
+	return n
+}
+
 func (c *CPU) x87arg(a x.Arg, integer bool) extended {
 	switch t := a.(type) {
 	case x.Reg:
 		return unpack80(c.r.st[c.st(int(t-x.F0))][:])
 	case x.Mem:
-		n := c.inst.MemBytes
+		n := c.x87bytes()
 		var b [10]byte
 		if n > len(b) || !c.transfer(c.address(t, true), b[:n], false) {
 			return extended{}
@@ -192,6 +204,23 @@ func (c *CPU) x87() bool {
 		q := quotient.Uint64()
 		c.r.fpuSW = c.r.fpuSW&^0x4700 | uint16((q&4)<<6|(q&2)<<13|(q&1)<<9)
 		return true
+	case x.FIST, x.FISTP:
+		return c.fist(c.r.fpuCW>>10, op == x.FISTP)
+	case x.FRNDINT:
+		return c.frndint()
+	case x.FSQRT:
+		value = c.x87arg(nil, false)
+		switch {
+		case value.nan(), value.exponent&0x7fff == 0 && value.significand == 0:
+		case value.negative():
+			// The default NaN, and an invalid operation.
+			value = extended{0xc000000000000000, 0xffff}
+			c.r.fpuSW |= 1
+		case value.exponent&0x7fff != 0x7fff:
+			value = fromNumber(new(big.Float).SetPrec(64).Sqrt(value.number()))
+		}
+		c.setST(0, value)
+		return true
 	case x.FABS, x.FCHS:
 		value = c.x87arg(nil, false)
 		if op == x.FABS {
@@ -208,7 +237,7 @@ func (c *CPU) x87() bool {
 			c.setST(int(dest-x.F0), value)
 		case x.Mem:
 			var out [10]byte
-			n := c.inst.MemBytes
+			n := c.x87bytes()
 			if n == 10 {
 				value.store(out[:])
 			} else {

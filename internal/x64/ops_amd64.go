@@ -38,6 +38,9 @@ const (
 	kJcc
 	kDiv
 	kRep
+	kVex   // general registers in three places, behind a VEX prefix
+	kTouch // reaches for memory and does nothing with it
+	kMXCSR // loads the control and status of SSE
 )
 
 // An opInfo says how one mnemonic is translated. Only what is listed here
@@ -92,6 +95,11 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kRep, size: 2}, x.STOSW, x.MOVSW)
 	set(opInfo{kind: kRep, size: 4}, x.STOSD, x.MOVSD)
 	set(opInfo{kind: kRep, size: 8}, x.STOSQ, x.MOVSQ)
+	set(opInfo{kind: kVex, kills: fAll}, opANDN, opBEXTR, opBZHI, opBLSI, opBLSMSK, opBLSR)
+	set(opInfo{kind: kVex}, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX)
+	set(opInfo{kind: kTouch}, x.CLFLUSH)
+	set(opInfo{kind: kMXCSR}, x.LDMXCSR)
+	set(opInfo{kind: kSSE, size: 4, store: true}, x.STMXCSR)
 	set(opInfo{kind: kLea}, x.LEA)
 	set(opInfo{kind: kNop}, x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE,
 		x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW)
@@ -184,7 +192,7 @@ func condFlags(cc byte) uint8 {
 // The kind is kNone for everything that it leaves to the interpreter.
 func classify(i *x.Inst, p *parsed) opInfo {
 	info, ok := ops[i.Op]
-	if !ok {
+	if !ok || p.vex != (info.kind == kVex) {
 		return opInfo{}
 	}
 	var mem, high, sp bool
@@ -221,6 +229,9 @@ func classify(i *x.Inst, p *parsed) opInfo {
 	if mem && p.addr32 {
 		return opInfo{}
 	}
+	// The operand size prefix means nothing beside REX.W, where compilers
+	// use it to pad the code that looks a thread's variable up.
+	narrow := p.opsize && p.rex&8 == 0
 	// AH, CH, DH and BH have no encoding beside a REX prefix, which the
 	// host's registers for an address and for the guest's stack pointer
 	// need: only as the guest wrote it, between registers that the host
@@ -243,6 +254,10 @@ func classify(i *x.Inst, p *parsed) opInfo {
 		if p.modrm {
 			return opInfo{}
 		}
+	case kVex:
+		if !p.vex || p.vexLP&4 != 0 || !p.modrm {
+			return opInfo{}
+		}
 	case kDiv:
 		// The host must not see a division that traps: the translator
 		// tests for the two that compilers leave to chance, and only
@@ -253,13 +268,21 @@ func classify(i *x.Inst, p *parsed) opInfo {
 	case kSSE, kXG, kXGw, kGX:
 		return classifySSE(i, p, info, mem)
 	case kLea:
-		if !mem || p.opsize {
+		if !mem || narrow {
+			return opInfo{}
+		}
+	case kTouch:
+		if !mem || p.esc != 1 || p.op != 0xae || p.reg != 7 || p.rep != 0 || p.lock {
+			return opInfo{}
+		}
+	case kMXCSR:
+		if !mem || p.esc != 1 || p.op != 0xae || p.reg != 2 || p.rep != 0 || p.lock || p.opsize {
 			return opInfo{}
 		}
 	case kPush:
 		// A register, a constant or memory, 64 bits wide.
 		switch {
-		case p.opsize, p.esc != 0:
+		case narrow, p.esc != 0:
 			return opInfo{}
 		case p.op == 0x68, p.op == 0x6a, p.op&0xf8 == 0x50:
 		case p.op == 0xff && p.reg == 6 && mem:
@@ -267,16 +290,22 @@ func classify(i *x.Inst, p *parsed) opInfo {
 			return opInfo{}
 		}
 	case kPop:
-		if p.opsize || p.esc != 0 || p.op&0xf8 != 0x58 || sp {
+		// To a register or to memory.
+		switch {
+		case narrow, p.esc != 0:
+			return opInfo{}
+		case p.op&0xf8 == 0x58:
+		case p.op == 0x8f && p.reg == 0 && mem:
+		default:
 			return opInfo{}
 		}
 	case kLeave:
-		if p.opsize {
+		if narrow {
 			return opInfo{}
 		}
 	case kCall, kJmp:
 		switch {
-		case p.esc != 0, p.opsize:
+		case p.esc != 0, narrow:
 			return opInfo{}
 		case p.op == 0xe8, p.op == 0xe9, p.op == 0xeb:
 		case p.op == 0xff && (p.reg == 2 || p.reg == 4):
@@ -284,7 +313,7 @@ func classify(i *x.Inst, p *parsed) opInfo {
 			return opInfo{}
 		}
 	case kRet:
-		if p.opsize || p.op != 0xc3 && p.op != 0xc2 {
+		if narrow || p.op != 0xc3 && p.op != 0xc2 {
 			return opInfo{}
 		}
 	case kJcc:
@@ -454,6 +483,10 @@ func classifySSE(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
 		}
 	case x.MOVHLPS, x.MOVLHPS, x.MOVMSKPS, x.MOVMSKPD, x.PMOVMSKB:
 		if mem {
+			return none
+		}
+	case x.STMXCSR:
+		if !mem || p.opsize || p.rep != 0 || p.op != 0xae || p.reg != 3 {
 			return none
 		}
 	case x.MOVLPS, x.MOVLPD, x.MOVHPS, x.MOVHPD, x.MOVNTDQ, x.MOVNTPS, x.MOVNTPD, x.MOVNTDQA, x.LDDQU:

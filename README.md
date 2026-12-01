@@ -19,7 +19,7 @@ The bundled kernel runs little-endian Linux ELF64 programs. Both guest architect
 | Guest executable | ARM64 host (`arm64`) | x86-64 host (`amd64`) |
 | --- | --- | --- |
 | AArch64 Linux ELF64 (`linux/arm64`) | Translates blocks to ARM64, with a Go interpreter for remaining instructions | Translates blocks to x86-64, with a Go interpreter for remaining instructions |
-| x86-64 Linux ELF64 (`linux/amd64`, baseline or v2) | Experimental. Go interpreter | Experimental. Translates blocks to x86-64, with a Go interpreter for remaining instructions |
+| x86-64 Linux ELF64 (`linux/amd64`, baseline or v2) | Experimental. Translates blocks to ARM64, with a Go interpreter for remaining instructions | Experimental. Translates blocks to x86-64, with a Go interpreter for remaining instructions |
 | x86-64 Linux ELF64 requiring the full v3 or v4 level | Unsupported | Unsupported |
 | Other Linux ELF targets, including 32-bit Arm, i386 and RISC-V | Unsupported | Unsupported |
 | macOS Mach-O, Windows PE or a standalone Wasm/WASI guest program | Unsupported | Unsupported |
@@ -79,6 +79,7 @@ Each example is a small program. Run one with `go run ./examples/hello`.
 | Example | Shows |
 | --- | --- |
 | [hello](examples/hello) | The smallest guest: one script that replaces `/init`. |
+| [amd64](examples/amd64) | Running a static Linux x86-64 executable with arguments on an ARM64 or amd64 host. |
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
 | [debian](examples/debian) | Booting Debian with a persistent disk and running a command in it. |
 | [bench](examples/bench) | Timing fixed CPU, memory and disk workloads in a guest. |
@@ -134,7 +135,7 @@ The task requires Docker with BuildKit. It fetches pinned Linux and LLVM revisio
 
 | Component | Where it lives |
 | --- | --- |
-| Guest CPU | Roomette executes AArch64 and x86-64 user instructions in Go. AArch64 has native translators for arm64 and amd64 hosts. x86-64 has one for amd64 hosts, and runs in the Go interpreter on arm64 hosts. Guest memory, system calls and exceptions use the same Wasm Linux kernel. The kernel calls these through a small C adapter. The bundle builds without the upstream Zig emulator, `kwemu`. |
+| Guest CPU | Roomette translates both AArch64 and x86-64 guest instructions on arm64 and amd64 hosts. Each guest CPU has a Go interpreter for instructions its translator hands back. Guest memory, system calls and exceptions use the same Wasm Linux kernel. The kernel calls these through a small C adapter. The bundle builds without the upstream Zig emulator, `kwemu`. |
 | User MMU | This repo walks the four-level Sv48-style page tables for each guest address space, checks user read, write and execute permissions, caches translations in software TLBs, and reports faults. The Linux port defines the page-table format. Linux owns the tables, maps pages, implements copy-on-write and handles the faults. |
 | Kernel execution | This repo compiles the kernel's Wasm to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Host-side networking uses gVisor. |
 | Linux and boot | Roomette maintains the `arch/wasm` port, device and linker patches, CPU ABI, base initramfs, disk template and bundle writer under `tools/kernel/`. Upstream Linux supplies syscalls, processes, signals, scheduling, filesystems and the guest TCP/IP stack. |
@@ -165,14 +166,19 @@ Linux supplies the user register frame, page tables and instruction budget throu
 
 The Go interpreter executes instructions the native translator hands back, including floating-point and AdvSIMD operations that the host cannot execute directly. Both paths share the register frame, exclusive monitor and page-table format. They report system calls, faults, breakpoints, illegal instructions, alignment faults, interrupts and exhausted budgets to Linux. The interpreter completes the tail of a budget when a full native block would exceed it.
 
-x86-64 guest code runs through `internal/x64`. On x86-64 hosts its translator makes blocks the same way: one physical page each, whatever address the guest has it at, with a table of the guest's pages for loads and stores (65,536 of them), a cache of where blocks start and the same comparison of pages that the guest stores into.
+x86-64 guest code runs through `internal/x64`. On x86-64 hosts its translator makes blocks the same way: one physical page each, whatever address the guest has it at, with a table of the guest's pages for loads and stores (262,144 of them), a cache of where blocks start and the same comparison of pages that the guest stores into.
 
 - Most instructions run as the guest wrote them, written again with the host's registers and with the host's address for a memory operand. Eleven of the guest's general registers are in host registers: RAX, RCX, RDX, RBX, RBP, RSI, RDI, R8 and R9 in their own, RSP and R12 in others. R10, R11 and R13 to R15 are in memory, which leaves the host three registers to work with and one for its state. The XMM registers are the host's.
 - The guest's flags stay in the host's flags. Looking an address up changes them, so the translator works out for every block where something still reads the flags, and saves and restores them around the look-ups there. A jump to another page finds its block without reading or changing a flag.
-- Only the instructions on a list run on the host. System calls, x87 and MMX, the VEX encodings, string instructions and everything that could trap or reach the host's own state go to the Go interpreter, one instruction at a time. A division runs on the host after a test that it cannot trap there. A repeated MOVS or STOS copies or fills up to a page for each visit to the interpreter.
+- Only the instructions on a list run on the host. System calls, x87 and MMX, the other string instructions and everything that could trap or reach the host's own state go to the Go interpreter, one instruction at a time. A division runs on the host after a test that it cannot trap there. A repeated MOVS or STOS that stays inside the pages it starts in is the host's own instruction on the host's addresses; one that does not is the interpreter's, which copies or fills up to a page each time.
+- A run of pushes, or of pops that a return may end, looks the stack's page up once.
 - An instruction that ends in the next page is translated with the bytes that it has there. Its block is made again where another mapping has other bytes there.
 
-Set `ROOMETTE_X64_NATIVE=0` to leave x86-64 code to the interpreter while AArch64 code is still translated. On the EPYC, PostgreSQL 19 from the amd64 image is ready 5.1 to 5.4 s after the process starts, and from the arm64 image after 4.6 s.
+On ARM64 hosts, the x86-64 translator emits ARM integer and NEON instructions for common scalar and packed operations. Translated blocks jump directly to cached destinations and check the instruction budget and pending interrupts at block boundaries. CALL and RET preserve x86 flags in the guest register frame. Memory accesses use the Linux page permissions. Cross-page accesses, faults and stores into the running block go back to the interpreter at the original instruction.
+
+Set `ROOMETTE_X64_NATIVE=0` to leave x86-64 code to the interpreter while AArch64 code is still translated. The default x86-64 code cache is 96 MiB on ARM64 hosts and 256 MiB on amd64 hosts. Roomette maps it when the first x86-64 program runs. On the EPYC, PostgreSQL 19 from the amd64 image is ready 4.7 to 4.9 s after the process starts, and from the arm64 image after 4.6 s.
+
+On an Apple silicon Mac, the ARM64 translator started the cached amd64 PostgreSQL 19.0 image in **8.7–9.2 s** over three runs. The same image took **125.2–126.2 s** over two runs with `ROOMETTE_X64_NATIVE=0`. Each run used a fresh data directory and measured from process launch through `initdb` to the final server reporting readiness. The benchmark used Roomette’s ELF loader directly and disabled timing instrumentation.
 
 Timmy startup times on an Apple M4 Max, with a fresh data directory for every run, were measured from process launch. The cold column includes pulling the arm64 image. The previous runtime is `9dbf0440bcf6`, tested with the same cached images.
 
@@ -206,14 +212,23 @@ What it does not do yet:
 
 - macOS on AArch64 and Linux on x86-64 are tested. The Linux build for AArch64 passes its tests run inside a guest, where it also boots a guest of its own. The Windows builds and the macOS build for x86-64 compile and have never run, neither the kernel's compiler nor the translators.
 - A guest that makes machine code as it runs, such as a Java virtual machine, is still slow: Elasticsearch needs about a minute to start on the M4 and more than three on the EPYC, nearly all of it in translated code. All its threads share the guest's one CPU, the compiler's among them: with the first of the virtual machine's two compilers only (`-XX:TieredStopAtLevel=1` in `ES_JAVA_OPTS`) the start on the M4 takes 35 s. Its interpreter jumps through the cache of where blocks start for every bytecode, and the code that it makes and runs fills the translator's 96 MiB three times during a start, after which all translations are made again.
-- x86-64 guests are translated on x86-64 hosts only. On ARM64 hosts the Go interpreter runs every one of their instructions.
-- The translator of x86-64 guests leaves each `rep` string instruction, x87 instruction and VEX encoding to the interpreter, which costs a few hundred nanoseconds every time. Flags that nothing reads any more may have other values in a signal handler's context than the processor would have left. Code that the kernel itself writes into a page is seen when the kernel flushes the page's mapping, as it does for `ptrace`, and not after a plain `read` into memory that code already ran from.
+- On ARM64, x86-64 blocks end at a guest page boundary. The interpreter handles x87, scalar floating-point arithmetic, locked operations and SIMD instructions outside the ARM64 translator’s coverage.
+- The same-ISA translator of x86-64 guests leaves x87 and MMX instructions, system calls and the string instructions other than a repeated MOVS or STOS to the interpreter, which costs a few hundred nanoseconds every time. Flags that nothing reads any more may have other values in a signal handler's context than the processor would have left. Code that the kernel itself writes into a page is seen when the kernel flushes the page's mapping, as it does for `ptrace`, and not after a plain `read` into memory that code already ran from.
 - A system call still crosses from the kernel's compiled code into Go and from there into translated code, and the same way back. In a loop of nothing but system calls that is about a quarter of the time.
 - On x86-64 most of the guest's registers are still in memory, every load and store costs about nine host instructions for the look-up of its address, and the AdvSIMD instructions that none of the workloads above ran run in the Go interpreter. SHA-256 and AES run on the processor's own instructions for them where it has them, and use the Go interpreter on other processors. SHA-512, the instructions of SHA-3 and CRC-32 are worked out in general registers and by carry-less multiplication; SHA-1 runs in the Go interpreter on x86-64.
 
 `ROOMETTE_NATIVE_STATS=1` prints what was translated and what was handed back by kind of instruction (`2`: by instruction). It also times the run, which itself costs about a tenth: translated code, making blocks, the rest of the translator, the kernel, and the kernel's calls of the host by name, with each disk's reads, writes and flushes. On macOS trust these numbers over a CPU profile, which counts code that enters the kernel often, such as page faults and system calls, many times over.
 
 ## amd64 guests and CPU tests
+
+These commands build the Go assembler as a static Linux x86-64-v2 executable and run it from the repository root.
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -o /tmp/amd64-asm cmd/asm
+go run ./examples/amd64 /tmp/amd64-asm -V
+```
+
+The second command runs on your host. On ARM64, Roomette selects the ARM64 translator automatically. Supply your own static amd64 Linux executable and its arguments in place of `/tmp/amd64-asm -V`.
 
 The bundle lists `arm64 amd64` in its `roomette.guest_arches` section. Guest programs see the same amd64 features on either host.
 
