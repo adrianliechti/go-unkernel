@@ -55,6 +55,9 @@ const (
 	// For each group (groups.go) that is open: the host's address of its
 	// bytes less the guest's. Translated code has group 0's in hG.
 	slotGroup
+	slotDivFlags = slotGroup + groupSlots // the flags while divide128 runs
+	// From slotStrConst (pcmpstr_arm64.go) on: constants of the packed
+	// string comparisons.
 	nSlots = 32
 
 	tlbOff = nSlots * 8
@@ -213,13 +216,91 @@ func (e *engine) emitStubs() {
 		a.movImm(hB, 0)
 		a.emit(0xd65f03c0)
 	}
+	div := a.divide128()
 	e.entry = e.install(a.bytes(nil))
+	e.div128 = e.entry + uintptr(4*div)
 	e.exitCommon = e.entry + uintptr(4*exit)
 	e.fpOn = e.entry + uintptr(4*fp)
 	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
 	e.st.slot[slotStack] = noStack
+	e.strConsts()
 	e.stubs = e.pos
 	e.st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&e.st.jc[0])))
+}
+
+// divide128 emits the stub that divides the 128 bits of RDX:RAX by hT1, of
+// which RDX is less: the quotient goes to RAX and the remainder to RDX,
+// and hA is zero. If RDX is not less, the quotient does not fit, and the
+// stub changes nothing but hA, which is not zero. It keeps the flags, and
+// uses hB, hC, hT0, hT1, hT2, vT1 and vT2. It returns where it starts.
+//
+// It is Hacker's Delight's divlu: the divisor shifted until its top bit is
+// set, and two digits of 32 bits of the quotient, each estimated from the
+// upper half of the divisor and corrected at most twice.
+func (a *asm) divide128() int {
+	const rax, rdx = 0, 2
+	start := a.pos()
+	a.mrsNZCV(hC)
+	a.store(8, hC, hSt, 8*slotDivFlags)
+	a.movImm(hA, 1)
+	a.rrr(opSUBS, true, zr, rdx, hT1)
+	over := a.bcond(cHS)
+	a.emit(0xdac01000 | hT1<<5 | hT0) // CLZ: the shift
+	a.shiftv(0, true, hT1, hT1, hT0)
+	a.shiftv(0, true, rdx, rdx, hT0)
+	a.lsr(true, hA, rax, 1)
+	a.logic(opEORi, opEOR, true, hB, hT0, 63, hB)
+	a.shiftv(1, true, hA, hA, hB) // what RAX has for RDX: none for no shift
+	a.rrr(opORR, true, rdx, rdx, hA)
+	a.shiftv(0, true, rax, rax, hT0)
+	a.emit(0x9e670000 | hT0<<5 | vT2) // the shift, kept for the remainder
+	a.lsr(true, hA, hT1, 32)          // the divisor's upper half
+	// The first digit in hC, from RDX and the upper half of RAX.
+	digit := func(high uint32, low func(d uint32)) {
+		a.emit(0x9ac00800 | hA<<16 | high<<5 | hC)           // UDIV
+		a.emit(0x9b008000 | hA<<16 | high<<10 | hC<<5 | hT2) // MSUB: the rest
+		again := a.pos()
+		a.lsr(true, hT0, hC, 32)
+		adjust := a.cbnz(true, hT0)
+		a.logic(opANDi, opAND, true, hT0, hT1, 0xffffffff, hT0)
+		a.emit(0x9b007c00 | hT0<<16 | hC<<5 | hT0) // MUL: digit times the lower half
+		a.lsl(true, hB, hT2, 32)
+		low(hB)
+		a.rrr(opSUBS, true, zr, hT0, hB)
+		done := a.bcond(cLS)
+		a.bind(adjust)
+		a.addImm(true, hC, hC, -1, hC)
+		a.rrr(opADD, true, hT2, hT2, hA)
+		a.lsr(true, hT0, hT2, 32)
+		a.to(a.cbz(true, hT0), again)
+		a.bind(done)
+	}
+	upper := func(d uint32) { a.rrsr(opADD, true, d, d, rax, 1, 32) }
+	lower := func(d uint32) { a.emit(0x8b204000 | rax<<16 | d<<5 | d) } // ADD, UXTW
+	digit(rdx, upper)
+	// What is left: RDX and the upper half of RAX less the digit times
+	// the divisor.
+	a.lsl(true, hB, rdx, 32)
+	upper(hB)
+	a.emit(0x9b008000 | hT1<<16 | hB<<10 | hC<<5 | hB) // MSUB
+	a.mov(true, rdx, hC)                               // the first digit
+	a.emit(0x9e670000 | hB<<5 | vT1)
+	digit(hB, lower)
+	// The remainder, shifted back, and the quotient.
+	a.emit(0x9e660000 | vT1<<5 | hB)
+	a.lsl(true, hB, hB, 32)
+	lower(hB)
+	a.emit(0x9b008000 | hT1<<16 | hB<<10 | hC<<5 | hB) // MSUB
+	a.emit(0x9e660000 | vT2<<5 | hT0)
+	a.shiftv(1, true, hB, hB, hT0)
+	a.rrs(opADD, true, rax, hC, rdx, 32)
+	a.mov(true, rdx, hB)
+	a.movImm(hA, 0)
+	a.bind(over)
+	a.load(8, hC, hSt, 8*slotDivFlags)
+	a.msrNZCV(hC)
+	a.emit(0xd65f03c0) // RET
+	return start
 }
 
 // missAt says which access exit d left for: its place in the table and the

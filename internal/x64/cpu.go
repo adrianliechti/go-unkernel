@@ -83,6 +83,7 @@ func (c *CPU) Close() {
 		c.eng.close()
 		c.eng = nil
 	}
+	c.memo = nil
 }
 
 // Flush tells the translator that the kernel changed the mappings in

@@ -3,6 +3,7 @@ package x64
 import (
 	"math/bits"
 	"slices"
+	"unsafe"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -1198,6 +1199,9 @@ func (t *translator) shiftCL(i *x.Inst, n int) bool {
 
 // double translates SHLD and SHRD by a constant.
 func (t *translator) double(i *x.Inst, n int) bool {
+	if r, ok := i.Args[2].(x.Reg); ok && r == x.CL && (n == 4 || n == 8) {
+		return t.doubleCL(i, n)
+	}
 	imm, constant := i.Args[2].(x.Imm)
 	if !constant || n != 4 && n != 8 {
 		return false
@@ -1243,6 +1247,98 @@ func (t *translator) double(i *x.Inst, n int) bool {
 	t.carry = true
 	if !p.mem {
 		t.put(p, hT2)
+	}
+	return true
+}
+
+// doubleCL translates SHLD and SHRD by CL. A count of zero changes no flag,
+// so the carry has the same sense on both ways through: inverted. AF stays
+// as it is, as the interpreter leaves it. A result in memory is stored
+// before hB, which has its page, is used for the flags.
+func (t *translator) doubleCL(i *x.Inst, n int) bool {
+	w := uint32(8 * n)
+	wide := n == 8
+	t.inverted()
+	p, a, ok := t.open(i.Args[0], n, true, hT0)
+	if !ok {
+		return false
+	}
+	b, ok := t.value(i.Args[1], n, hT1)
+	if !ok || b == hT1 {
+		return false
+	}
+	t.logic(opANDi, opAND, false, hT1, 1, uint64(w-1), hA) // the count
+	left := i.Op == x.SHLD
+	// What a gives, and what b gives: shifted the other way by the
+	// width less the count, which a shift by its negation is.
+	t.rrr(opSUB, false, hA, zr, hT1)
+	if left {
+		t.shiftv(0, wide, hT2, a, hT1)
+		t.shiftv(1, wide, hA, b, hA)
+	} else {
+		t.shiftv(1, wide, hT2, a, hT1)
+		t.shiftv(0, wide, hA, b, hA)
+	}
+	zero := t.cbz(false, hT1) // a as it is
+	t.rrr(opORR, wide, hT2, hT2, hA)
+	t.bind(zero)
+	if p.mem {
+		t.put(p, hT2)
+	}
+	if t.need != 0 {
+		// No flag for a count of zero. The carry is the last bit of a
+		// that left: bit w-count for a shift to the left, count-1 to
+		// the right. Only a count of one has an overflow, whether the
+		// sign changed.
+		zero := t.cbz(false, hT1)
+		if left {
+			t.rrr(opSUB, false, hC, zr, hT1)
+		} else {
+			t.addImm(false, hC, hT1, -1, hC)
+		}
+		t.shiftv(1, wide, hC, a, hC)
+		t.rrr(opANDS, wide, zr, hT2, hT2)
+		if t.parity {
+			t.rrr(opEOR, true, hAF, hAF, hPF)
+			t.rrr(opEOR, true, hAF, hAF, hT2)
+			t.mov(true, hPF, hT2)
+		}
+		t.rrr(opEOR, true, hA, a, hT2)
+		t.addImm(false, hT0, hT1, -1, hT0)
+		one := t.cbz(false, hT0)
+		t.movImm(hA, 0)
+		t.bind(one)
+		t.flagBit(flagV, hA, w-1)
+		t.flagBit(flagC, hC, 0)
+		t.cfinv()
+		t.bind(zero)
+	}
+	if !p.mem {
+		t.put(p, hT2)
+	}
+	return true
+}
+
+// control translates FNSTCW and FLDCW: the control word of x87 is in the
+// task's frame, and nothing that translated code runs uses it.
+func (t *translator) control(i *x.Inst) bool {
+	m, isMem := i.Args[0].(x.Mem)
+	if !isMem {
+		return false
+	}
+	va, ok := t.ea(m)
+	if !ok {
+		return false
+	}
+	frame := int(unsafe.Offsetof(registers{}.fpuCW))
+	t.lookup(va, 2, i.Op == x.FNSTCW, false)
+	t.load(8, hT1, hSt, 8*slotRegs)
+	if i.Op == x.FNSTCW {
+		t.load(2, hT0, hT1, frame)
+		t.storex(2, hT0, t.page, hOff)
+	} else {
+		t.loadx(2, hT0, t.page, hOff)
+		t.store(2, hT0, hT1, frame)
 	}
 	return true
 }
@@ -1344,20 +1440,31 @@ func (t *translator) divide(i *x.Inst, n int) bool {
 	}
 	if n == 8 {
 		// The upper half of the dividend has to be nothing but the
-		// extension of the lower.
+		// extension of the lower: for a division without sign, a stub
+		// divides one that has more (divide128).
+		wider := -1
 		if signedOp {
 			t.rrsr(opEOR, true, hA, 2, 0, 2, 63)
 			step(t.cbnz(true, hA))
 			t.addImm(true, hA, d, 1, hA)
 			step(t.cbz(true, hA))
+			step(t.cbz(true, d))
 		} else {
-			step(t.cbnz(true, 2))
+			step(t.cbz(true, d))
+			wider = t.cbnz(true, 2)
 		}
-		step(t.cbz(true, d))
 		t.emit(div | d<<16 | 0<<5 | hT2)
 		t.emit(0x9b008000 | d<<16 | 0<<10 | hT2<<5 | hA) // MSUB: the remainder
 		t.mov(true, 0, hT2)
 		t.mov(true, 2, hA)
+		if wider >= 0 {
+			done := t.b()
+			t.bind(wider)
+			t.mov(true, hT1, d)
+			t.call(t.e.div128)
+			step(t.cbnz(true, hA)) // a quotient that does not fit
+			t.bind(done)
+		}
 		return true
 	}
 	// The dividend of 64 bits, divided as such: the quotient has to fit
@@ -2013,6 +2120,8 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		return true, false
 	case x.STMXCSR, x.LDMXCSR:
 		return t.mxcsr(i), false
+	case x.FNSTCW, x.FLDCW:
+		return t.control(i), false
 	case x.CALL:
 		if i.DataSize == 16 {
 			return false, false
@@ -2223,7 +2332,7 @@ func translatable(i *x.Inst) bool {
 		x.LOOP, x.LOOPE, x.LOOPNE, x.JCXZ:
 		return false
 	}
-	if i.Op >= x.FABS && i.Op <= x.FYL2XP1 {
+	if i.Op >= x.FABS && i.Op <= x.FYL2XP1 && i.Op != x.FNSTCW && i.Op != x.FLDCW {
 		return false
 	}
 	for _, p := range i.Prefix {

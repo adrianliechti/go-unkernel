@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"testing"
 	"unsafe"
+	"weak"
 )
 
 type testMemory struct {
@@ -24,7 +25,14 @@ func (m *testMemory) UserPage(addr uint64, access uint32) []byte {
 func testCPU(t *testing.T) (*CPU, *testMemory, *registers) {
 	t.Helper()
 	c, m, r := bareCPU()
-	t.Cleanup(c.Close)
+	// Only what the test has not closed itself: a processor that it
+	// closed and dropped is garbage before the test ends.
+	w := weak.Make(c)
+	t.Cleanup(func() {
+		if c := w.Value(); c != nil {
+			c.Close()
+		}
+	})
 	return c, m, r
 }
 

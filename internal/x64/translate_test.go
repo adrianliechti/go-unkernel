@@ -156,6 +156,18 @@ func snippetCPU(t *testing.T, native bool, at uint64, code []byte, rwx bool, see
 	return c, m, r
 }
 
+// maskExceptionFlags clears the exception flags of SSE in MXCSR of an
+// interpreter and a translator that are compared, except on an x86-64 host:
+// there translated code runs the instructions of SSE themselves and has
+// the processor's flags, which the interpreter has to have too. Translated
+// code on an ARM64 host does not keep all of them.
+func maskExceptionFlags(ri, rn *registers) {
+	if runtime.GOARCH != "amd64" {
+		ri.mxcsr &^= 0x3f
+		rn.mxcsr &^= 0x3f
+	}
+}
+
 // snippetRegisters sets the registers that a snippet starts from.
 func snippetRegisters(r *registers, at, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, 2))
@@ -208,10 +220,7 @@ func TestTranslatorMatchesInterpreter(t *testing.T) {
 					if en != ei {
 						t.Fatalf("seed %d round %d: event %d at %#x, the interpreter's is %d at %#x", seed, round, en, rn.rip, ei, ri.rip)
 					}
-					// The interpreter does not raise every exception flag
-					// of SSE that the processor does.
-					ri.mxcsr &^= 0x3f
-					rn.mxcsr &^= 0x3f
+					maskExceptionFlags(ri, rn)
 					if s.undefined {
 						ri.flags &^= arithmeticFlags
 						rn.flags &^= arithmeticFlags
@@ -246,6 +255,8 @@ func TestTranslatorMatchesInterpreter(t *testing.T) {
 				if cn.NativeInstructions == 0 && !(s.vexOnly && runtime.GOARCH == "arm64") {
 					t.Fatal("nothing ran translated")
 				}
+				ci.Close()
+				cn.Close()
 			}
 		})
 	}

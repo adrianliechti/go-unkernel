@@ -130,28 +130,42 @@ func (c *CPU) sse41() bool {
 			le.PutUint64(d[j:], uint64(v))
 		}
 	case x.DPPD, x.DPPS:
-		// Each product and each sum is a number of n bytes, rounded as
-		// MXCSR says.
-		var product [4]float64
+		// Each product and each sum is an operation of its own, which
+		// rounds as MXCSR says and has exceptions of its own, also for
+		// a product that is a denormal operand of a sum. The products
+		// that imm leaves out are +0. An exception that is not masked
+		// stops the instruction at the step that has it: the products,
+		// the sums of two, or their sum.
+		var t vector
 		n, mul, add := 4, x.MULPS, x.ADDPS
 		if i.Op == x.DPPD {
 			n, mul, add = 8, x.MULPD, x.ADDPD
 		}
-		for j := 0; j < 16/n; j++ {
-			if imm&(0x10<<j) != 0 {
-				l, r := c.input(d[j*n:], n), c.input(s[j*n:], n)
-				product[j] = c.float(mul, l, r, l*r, n)
+		var status uint32
+		for j := 0; j < 16; j += n {
+			if imm&(0x10<<(j/n)) != 0 {
+				copy(t[j:j+n], d[j:j+n])
+				status |= c.arithmetic(mul, t[j:], s[j:], n)
 			}
 		}
-		sum := c.float(add, product[0], product[1], product[0]+product[1], n)
+		if c.raise(status) {
+			return true
+		}
+		status = c.arithmetic(add, t[:], t[n:], n)
 		if n == 4 {
-			r := c.float(add, product[2], product[3], product[2]+product[3], n)
-			sum = c.float(add, sum, r, sum+r, n)
+			status |= c.arithmetic(add, t[8:], t[12:], n)
+			if c.raise(status) {
+				return true
+			}
+			status = c.arithmetic(add, t[:], t[8:], n)
+		}
+		if c.raise(status) {
+			return true
 		}
 		d = vector{}
 		for j := 0; j < 16/n; j++ {
 			if imm&(1<<j) != 0 {
-				setFloat(d[j*n:], n, sum)
+				copy(d[j*n:], t[:n])
 			}
 		}
 	case x.ROUNDPD, x.ROUNDPS, x.ROUNDSD, x.ROUNDSS:
@@ -172,29 +186,24 @@ func (c *CPU) sse41() bool {
 			}
 			if raw&expMask == expMask && raw&(2*quiet-1) != 0 {
 				if raw&quiet == 0 {
-					status |= 1
+					status |= invalidFlag
 				}
 				setLane(d[j:], n, raw|quiet)
 				continue
 			}
+			// A denormal operand is no exception to ROUND, and
+			// imm says whether an inexact result is.
 			f := floating(s[j:], n)
-			if c.r.mxcsr&(1<<6) != 0 && raw&expMask == 0 {
+			if c.r.mxcsr&mxcsrDAZ != 0 && raw&expMask == 0 {
 				f = math.Copysign(0, f)
 			}
 			v := roundMode(f, mode)
 			if v != f && imm&8 == 0 {
-				status |= 1 << 5
+				status |= precisionFlag
 			}
 			setFloat(d[j:], n, v)
 		}
-		c.r.mxcsr |= status
-		unmasked := status &^ (c.r.mxcsr >> 7)
-		if unmasked != 0 {
-			code := uint64(6) // FPE_FLTRES
-			if unmasked&1 != 0 {
-				code = 7
-			} // FPE_FLTINV
-			c.event, c.addr, c.detail = fpe, c.r.rip, (19<<32)|code
+		if c.raise(status) {
 			return true
 		}
 	default: // packed min/max, equality, greater-than and low multiply

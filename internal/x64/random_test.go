@@ -1215,8 +1215,7 @@ func randomRun(pair *randomPair, seed uint64) (code *randomProgram, problem stri
 		if en != ei {
 			return code, fmt.Sprintf("round %d: event %d at %#x, the interpreter's is %d at %#x", round, en, rn.rip, ei, ri.rip)
 		}
-		ri.mxcsr &^= 0x3f
-		rn.mxcsr &^= 0x3f
+		maskExceptionFlags(ri, rn)
 		// Where the program ended, some flags may be undefined.
 		undefined, known := code.before[ri.rip]
 		if !known {

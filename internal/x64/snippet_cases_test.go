@@ -35,8 +35,7 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 			if en != ei {
 				t.Fatalf("seed %d round %d: event %d at %#x, the interpreter's is %d at %#x", seed, round, en, rn.rip, ei, ri.rip)
 			}
-			ri.mxcsr &^= 0x3f
-			rn.mxcsr &^= 0x3f
+			maskExceptionFlags(ri, rn)
 			if undefined {
 				ri.flags &^= arithmeticFlags
 				rn.flags &^= arithmeticFlags
@@ -71,6 +70,8 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 		if cn.NativeInstructions == 0 {
 			t.Fatal("nothing ran translated")
 		}
+		ci.Close()
+		cn.Close()
 	}
 }
 
@@ -242,6 +243,32 @@ func TestBudgets(t *testing.T) {
 						ci, left, round, e1, r1.rip, r1.flags, e0, r0.rip, r0.flags, c1.ram[24:64], c0.ram[24:64])
 				}
 			}
+			c0.Close()
+			c1.Close()
 		}
 	}
+}
+
+// SHLD and SHRD by CL, of every count that matters, to registers and to
+// memory, and the flags that they define: AF never, OF for a count of one.
+func TestSnippetDoubleShiftCL(t *testing.T) {
+	for _, count := range []string{"00", "01", "02", "1f", "20", "21", "3f", "40", "ff"} {
+		// mov cl,count; shld rax,rbx,cl; setc dl; sets bl; shrd ebx,esi,cl;
+		// setc al; setz ah; shld [rsp+8],rdi,cl; shrd [rsp+16],ebp,cl;
+		// setc ch; mov rsi,[rsp+8]
+		snippet(t, 0, "b1 "+count+`  48 0f a5 d8  0f 92 c2  0f 98 c3  0f ad f3  0f 92 c0  0f 94 c4
+			48 0f a5 7c 24 08  0f ad 6c 24 10  0f 92 c5  48 8b 74 24 08`, false, true, 0)
+	}
+	// By one: mov cl,1; shld rax,rbx,cl; seto dl; shrd ebx,esi,cl; seto dh
+	snippet(t, 0, `b1 01  48 0f a5 d8  0f 90 c2  0f ad f3  0f 90 c6`, false, true, 0)
+}
+
+// FNSTCW and FLDCW: the control word that x87 instructions, which the
+// interpreter runs, then round with.
+func TestSnippetControlWord(t *testing.T) {
+	// fnstcw [rsp+8]; mov ax,[rsp+8]; or ah,0x0c (toward zero);
+	// mov [rsp+10],ax; fldcw [rsp+10]; fnstcw [rsp+12]; fld qword [rsp+16];
+	// fistp dword [rsp+24]; mov ebx,[rsp+24]; fldcw [rsp+8]
+	snippet(t, 0, `d9 7c 24 08  66 8b 44 24 08  80 cc 0c  66 89 44 24 0a  d9 6c 24 0a  d9 7c 24 0c
+		dd 44 24 10  db 5c 24 18  8b 5c 24 18  d9 6c 24 08`, false, false, 0)
 }

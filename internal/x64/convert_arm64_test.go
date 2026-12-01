@@ -20,6 +20,8 @@ func mxcsrRun(t *testing.T, code string, setup func(r *registers)) (ri, rn regis
 	}
 	ci, _, rip := snippetCPU(t, false, 0, b, false, 1)
 	cn, _, rnp := snippetCPU(t, true, 0, b, false, 1)
+	defer ci.Close()
+	defer cn.Close()
 	snippetRegisters(rip, 0, 1)
 	snippetRegisters(rnp, 0, 1)
 	setup(rip)
@@ -151,6 +153,8 @@ func featureRun(t *testing.T, rc featureCase) (problems []string) {
 	for seed := range uint64(6) {
 		ci, mi, ri := snippetCPU(t, false, rc.at, code, false, seed)
 		cn, mn, rn := snippetCPU(t, true, rc.at, code, false, seed)
+		defer ci.Close()
+		defer cn.Close()
 		for round := range 2 {
 			snippetRegisters(ri, rc.at, seed)
 			snippetRegisters(rn, rc.at, seed)

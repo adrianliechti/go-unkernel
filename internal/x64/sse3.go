@@ -135,6 +135,7 @@ func (c *CPU) sse3() bool {
 		if n == 8 {
 			add, sub = x.ADDPD, x.SUBPD
 		}
+		var status uint32
 		for j := 0; j < 16; j += n {
 			l, r := d[j:j+n], s[j:j+n]
 			if i.Op != x.ADDSUBPS && i.Op != x.ADDSUBPD {
@@ -151,7 +152,10 @@ func (c *CPU) sse3() bool {
 				op = sub
 			}
 			copy(out[j:j+n], l)
-			c.arithmetic(op, out[j:], r, n)
+			status |= c.arithmetic(op, out[j:], r, n)
+		}
+		if c.raise(status) {
+			return true
 		}
 	}
 	return c.putVector(a, out, 16)

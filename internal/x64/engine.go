@@ -226,6 +226,9 @@ type engine struct {
 	// An AArch64 host: the stubs that look the stack's page up in the
 	// table, to read and to write.
 	stackRead, stackWrite uintptr
+	// An AArch64 host: the stub that divides RDX:RAX by a number of 64
+	// bits (divide128).
+	div128 uintptr
 
 	pages  map[uintptr]*page
 	exits  exitTable

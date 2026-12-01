@@ -204,8 +204,12 @@ func (c *CPU) vector() bool {
 		case x.ADDPS, x.SUBPS, x.MULPS, x.DIVPS, x.MINPS, x.MAXPS, x.SQRTPS:
 			n = 4
 		}
+		var status uint32
 		for j := 0; j < 16; j += n {
-			c.arithmetic(op, d[j:], v[j:], n)
+			status |= c.arithmetic(op, d[j:], v[j:], n)
+		}
+		if c.raise(status) {
+			return true
 		}
 		return c.putVector(a, d, 16)
 	case x.CVTDQ2PS, x.CVTDQ2PD, x.CVTPS2DQ, x.CVTTPS2DQ, x.CVTPD2DQ, x.CVTTPD2DQ, x.CVTPS2PD, x.CVTPD2PS:
@@ -221,29 +225,27 @@ func (c *CPU) vector() bool {
 			return false
 		}
 		var out vector
+		var status uint32
 		for j := range count {
 			switch op {
 			case x.CVTDQ2PD:
 				setFloat(out[j*8:], 8, float64(int32(lane(v[j*4:], 4))))
 			case x.CVTDQ2PS:
-				setFloat(out[j*4:], 4, fromInteger(int64(int32(lane(v[j*4:], 4))), 4, c.rounding()))
+				f, s := fromInteger(int64(int32(lane(v[j*4:], 4))), 4, c.rounding())
+				setFloat(out[j*4:], 4, f)
+				status |= s
 			case x.CVTPD2PS:
-				setFloat(out[j*4:], 4, c.narrow(c.input(v[j*8:], 8), 4))
+				status |= c.narrow(out[j*4:], v[j*8:])
 			case x.CVTPS2PD:
-				setFloat(out[j*8:], 8, c.input(v[j*4:], 4))
+				status |= c.widened(out[j*8:], v[j*4:])
 			default:
-				f := c.input(v[j*n:], n)
-				if op == x.CVTTPS2DQ || op == x.CVTTPD2DQ {
-					f = math.Trunc(f)
-				} else {
-					f = c.round(f)
-				}
-				if math.IsNaN(f) || f < -2147483648 || f >= 2147483648 {
-					f = -2147483648
-					c.r.mxcsr |= 1
-				}
-				setLane(out[j*4:], 4, uint64(int32(f)))
+				i, s := c.integer(v[j*n:], n, 4, op == x.CVTTPS2DQ || op == x.CVTTPD2DQ)
+				setLane(out[j*4:], 4, i)
+				status |= s
 			}
+		}
+		if c.raise(status) {
+			return true
 		}
 		return c.putVector(a, out, 16)
 	case x.PINSRW:
@@ -390,8 +392,13 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
+		// Less than and its kin, and their negations, take any NaN for
+		// an invalid operand; the others only one that signals.
 		predicate := c.read(c.inst.Args[2], 1) & 7
+		signaling := predicate&3 == 1 || predicate&3 == 2
+		var status uint32
 		for i := 0; i < total; i += n {
+			status |= c.comparison(d[i:], v[i:], n, signaling)
 			l, r := c.input(d[i:], n), c.input(v[i:], n)
 			condition := false
 			switch predicate {
@@ -414,6 +421,9 @@ func (c *CPU) vector() bool {
 			}
 			setLane(d[i:], n, flag(condition, mask(n)))
 		}
+		if c.raise(status) {
+			return true
+		}
 		return c.putVector(a, d, total)
 	case x.UCOMISD, x.COMISD, x.UCOMISS, x.COMISS:
 		n := 8
@@ -427,6 +437,11 @@ func (c *CPU) vector() bool {
 		v, ok := c.getVector(b, n)
 		if !ok {
 			return false
+		}
+		// COMISS takes any NaN for an invalid operand, UCOMISS only one
+		// that signals.
+		if c.raise(c.comparison(d[:], v[:], n, op == x.COMISS || op == x.COMISD)) {
+			return true
 		}
 		l, r := c.input(d[:], n), c.input(v[:], n)
 		f := flag(l < r, cf) | flag(l == r, zf)
