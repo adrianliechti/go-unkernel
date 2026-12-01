@@ -205,7 +205,7 @@ func (c *CPU) vector() bool {
 			n = 4
 		}
 		for j := 0; j < 16; j += n {
-			arithmetic(op, d[j:], v[j:], n)
+			c.arithmetic(op, d[j:], v[j:], n)
 		}
 		return c.putVector(a, d, 16)
 	case x.CVTDQ2PS, x.CVTDQ2PD, x.CVTPS2DQ, x.CVTTPS2DQ, x.CVTPD2DQ, x.CVTTPD2DQ, x.CVTPS2PD, x.CVTPD2PS:
@@ -226,13 +226,13 @@ func (c *CPU) vector() bool {
 			case x.CVTDQ2PD:
 				setFloat(out[j*8:], 8, float64(int32(lane(v[j*4:], 4))))
 			case x.CVTDQ2PS:
-				setFloat(out[j*4:], 4, float64(int32(lane(v[j*4:], 4))))
+				setFloat(out[j*4:], 4, fromInteger(int64(int32(lane(v[j*4:], 4))), 4, c.rounding()))
 			case x.CVTPD2PS:
-				setFloat(out[j*4:], 4, floating(v[j*8:], 8))
+				setFloat(out[j*4:], 4, c.narrow(c.input(v[j*8:], 8), 4))
 			case x.CVTPS2PD:
-				setFloat(out[j*8:], 8, floating(v[j*4:], 4))
+				setFloat(out[j*8:], 8, c.input(v[j*4:], 4))
 			default:
-				f := floating(v[j*n:], n)
+				f := c.input(v[j*n:], n)
 				if op == x.CVTTPS2DQ || op == x.CVTTPD2DQ {
 					f = math.Trunc(f)
 				} else {
@@ -392,7 +392,7 @@ func (c *CPU) vector() bool {
 		}
 		predicate := c.read(c.inst.Args[2], 1) & 7
 		for i := 0; i < total; i += n {
-			l, r := floating(d[i:], n), floating(v[i:], n)
+			l, r := c.input(d[i:], n), c.input(v[i:], n)
 			condition := false
 			switch predicate {
 			case 0:
@@ -428,7 +428,7 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		l, r := floating(d[:], n), floating(v[:], n)
+		l, r := c.input(d[:], n), c.input(v[:], n)
 		f := flag(l < r, cf) | flag(l == r, zf)
 		if math.IsNaN(l) || math.IsNaN(r) {
 			f = zf | pf | cf

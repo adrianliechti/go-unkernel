@@ -2,6 +2,7 @@ package x64
 
 import (
 	"math/bits"
+	"slices"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -11,6 +12,10 @@ type tinst struct {
 	off  int // in the page
 	inst x.Inst
 	tail []byte // what the instruction has of the page after the block's
+	// The flags that something reads after the instruction before
+	// anything sets them, and of those the ones that it may set: what
+	// its code has to compute of the flags (liveness).
+	live, need uint8
 }
 
 // A late stub is code that the block's straight path jumps to: it is
@@ -31,17 +36,18 @@ type late struct {
 	// lateStack: the branch for an access that ends in the next page, if
 	// there is one, and where the path goes on once the page is found.
 	at2, join int
+	first     int // lateGroup: the leader
 }
 
 const (
 	lateMiss   = iota // an address is not in the table
-	lateIRQ           // a pending interrupt at block entry
 	lateBudget        // the budget does not cover the block
 	lateTaken         // a conditional branch is taken
 	lateChain         // the target's block is not known yet
 	lateStep          // the instruction is the interpreter's after all
 	lateFP            // the host's control of floating point is still in place
 	lateStack         // an address of the stack is not in the page that the state remembers
+	lateGroup         // the bytes of a group are not in one page of the table
 )
 
 type translator struct {
@@ -64,7 +70,29 @@ type translator struct {
 	// The guest's control of floating point is known to be in place: an
 	// instruction found it so, and nothing since can have left for Go,
 	// which puts the host's back.
-	fpOn  bool
+	fpOn bool
+	// Of the instruction being translated: the flags that it has to
+	// compute, and whether PF or AF is among them.
+	need   uint8
+	parity bool
+	// The groups of the block (groups.go), the group of each
+	// instruction's access, and the bytes that it has of it. plain says
+	// that the code being made is the copy without them, and at and
+	// carryAt have where each of its instructions starts and the sense of
+	// the carry there. grouped is the register that ea has just put the
+	// address of the instruction's access in that is in a group.
+	groups  []group
+	in      []int8
+	sizes   []uint8
+	plain   bool
+	at      []int
+	carryAt []bool
+	grouped uint32
+	// page is the register with what the last look at the table found:
+	// the host's address of the page, or of a group's bytes less the
+	// guest's. stray says that an access in a group looked for itself.
+	page  uint32
+	stray bool
 	late  []late
 	exits []int
 }
@@ -187,45 +215,6 @@ func (t *translator) cond(cc uint32) (uint32, bool) {
 	return hostCond[cc], true
 }
 
-// ccOf returns the condition that a conditional jump, move or set tests.
-func ccOf(op x.Op) (uint32, bool) {
-	switch op {
-	case x.JO, x.CMOVO, x.SETO:
-		return 0, true
-	case x.JNO, x.CMOVNO, x.SETNO:
-		return 1, true
-	case x.JB, x.CMOVB, x.SETB:
-		return 2, true
-	case x.JAE, x.CMOVAE, x.SETAE:
-		return 3, true
-	case x.JE, x.CMOVE, x.SETE:
-		return 4, true
-	case x.JNE, x.CMOVNE, x.SETNE:
-		return 5, true
-	case x.JBE, x.CMOVBE, x.SETBE:
-		return 6, true
-	case x.JA, x.CMOVA, x.SETA:
-		return 7, true
-	case x.JS, x.CMOVS, x.SETS:
-		return 8, true
-	case x.JNS, x.CMOVNS, x.SETNS:
-		return 9, true
-	case x.JP, x.CMOVP, x.SETP:
-		return 10, true
-	case x.JNP, x.CMOVNP, x.SETNP:
-		return 11, true
-	case x.JL, x.CMOVL, x.SETL:
-		return 12, true
-	case x.JGE, x.CMOVGE, x.SETGE:
-		return 13, true
-	case x.JLE, x.CMOVLE, x.SETLE:
-		return 14, true
-	case x.JG, x.CMOVG, x.SETG:
-		return 15, true
-	}
-	return 0, false
-}
-
 // gpr returns the general register that r is all or part of, how many
 // bytes of it, and whether those are its second byte.
 func gpr(r x.Reg) (g uint32, n int, high, ok bool) {
@@ -286,12 +275,27 @@ func (t *translator) eaInto(d uint32, m x.Mem) bool {
 // ea returns a register with the guest address of m: its base register if
 // that is all there is to it, else hA.
 func (t *translator) ea(m x.Mem) (uint32, bool) {
+	t.grouped = noReg
+	if !t.plain && t.in[t.n] >= 0 {
+		if _, disp, ok := groupable(&t.ti.inst); ok && disp == m.Disp {
+			// The offset that a member of a group adds to what the
+			// leader found is the guest's address.
+			va, ok := t.address(m, hOff)
+			t.grouped = va
+			return va, ok
+		}
+	}
+	return t.address(m, hA)
+}
+
+// address is ea without groups, into d.
+func (t *translator) address(m x.Mem, d uint32) (uint32, bool) {
 	fs := m.Segment == x.FS || m.Segment == x.GS
 	t.sp = !fs && m.Base == x.RSP && m.Index == 0 && t.ti.inst.AddrSize == 64
 	if !fs && m.Index == 0 && m.Disp == 0 && t.ti.inst.AddrSize == 64 && m.Base >= x.RAX && m.Base <= x.R15 {
 		return uint32(m.Base - x.RAX), true
 	}
-	if !t.eaInto(hA, m) {
+	if !t.eaInto(d, m) {
 		return 0, false
 	}
 	if fs {
@@ -300,15 +304,40 @@ func (t *translator) ea(m x.Mem) (uint32, bool) {
 			s = slotGS
 		}
 		t.load(8, hB, hSt, 8*s)
-		t.rrr(opADD, true, hA, hA, hB)
+		t.rrr(opADD, true, d, d, hB)
 	}
-	return hA, true
+	return d, true
 }
 
 // lookup turns the guest address in va into the host's, for an access of
 // size bytes: the page is in hB then, and hOff is where in it. It uses hC
 // and changes no flag.
 func (t *translator) lookup(va uint32, size int, write, align bool) {
+	if g := t.grouped; g != noReg {
+		t.grouped = noReg
+		gr := &t.groups[t.in[t.n]]
+		if g == va && !align && (!write || gr.write) && size <= int(t.sizes[t.n]) {
+			// The leader has found the page: its host address less the
+			// guest's is in hG or the state, and the guest's address is
+			// the offset to that.
+			t.sp = false
+			t.page = hG
+			if gr.slot != 0 {
+				t.load(8, hB, hSt, 8*(slotGroup+gr.slot))
+				t.page = hB
+			}
+			t.mov(true, hOff, va)
+			return
+		}
+	}
+	t.strayed()
+	t.page = hB
+	if va == hOff {
+		// ea's for an access of a group, which looks for itself after
+		// all: a leader's that has to be aligned, say.
+		t.mov(true, hA, hOff)
+		va = hA
+	}
 	if t.again {
 		panic("x64: a look at the table after the carry was inverted")
 	}
@@ -349,6 +378,42 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 	t.load(8, hB, hB, tlbOff+16)
 }
 
+// lead looks up the page of the bytes of group g, before its leader i:
+// the state then has the host's address of them less the guest's. If the
+// table does not have them all in one page, the rest of the block runs
+// from the copy without groups.
+func (t *translator) lead(g *group, i int) {
+	t.addImm(true, hA, uint32(g.base), g.low, hB)
+	t.ubfx(true, hB, hA, 12, tlbBits)
+	t.rrs(opADD, true, hB, hSt, hB, 5)
+	tag := tlbOff
+	if g.write {
+		tag += 8
+	}
+	t.load(8, hOff, hB, tag)
+	t.rrr(opEOR, true, hOff, hOff, hA)
+	t.addImm(true, hC, hOff, g.high-g.low-1, hC)
+	t.lsr(true, hC, hC, 12)
+	t.late = append(t.late, late{kind: lateGroup, at: t.cbnz(true, hC), first: i, carry: t.carry})
+	t.load(8, hB, hB, tlbOff+16)
+	t.rrr(opADD, true, hB, hB, hOff)
+	if g.slot == 0 {
+		t.rrr(opSUB, true, hG, hB, hA)
+	} else {
+		t.rrr(opSUB, true, hB, hB, hA)
+		t.store(8, hB, hSt, 8*(slotGroup+g.slot))
+	}
+}
+
+// strayed notes an access of the table that is not a group's, by an
+// instruction whose access was to be one: the flags were not kept for it
+// to fault (liveness), and the block is made again without groups.
+func (t *translator) strayed() {
+	if !t.plain && t.in[t.n] >= 0 && t.groups[t.in[t.n]].first != t.n {
+		t.stray = true
+	}
+}
+
 // lookupStack is lookup for an address that the stack pointer gives. Most
 // of them are in the page that the stack was last written in, and the
 // state remembers that page: its number and where the host has it. That
@@ -356,6 +421,8 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 // address. Any other page is looked for in the table by a stub, which also
 // remembers it if it may be written to.
 func (t *translator) lookupStack(va uint32, size int, write bool) {
+	t.strayed()
+	t.page = hB
 	t.looked = true
 	t.pair(true, hC, hB, hSt, 8*slotStack)
 	t.rrsr(opEOR, true, hC, hC, va, 1, 12)
@@ -405,7 +472,7 @@ func (t *translator) open(a x.Arg, n int, write bool, tmp uint32) (p place, v ui
 			return p, 0, false
 		}
 		t.lookup(va, n, write, false)
-		t.loadx(n, tmp, hB, hOff)
+		t.loadx(n, tmp, t.page, hOff)
 		return place{n: n, mem: true}, tmp, true
 	}
 	return p, 0, false
@@ -415,7 +482,7 @@ func (t *translator) open(a x.Arg, n int, write bool, tmp uint32) (p place, v ui
 func (t *translator) put(p place, src uint32) {
 	switch {
 	case p.mem:
-		t.storex(p.n, src, hB, hOff)
+		t.storex(p.n, src, t.page, hOff)
 	case p.n == 8:
 		t.mov(true, p.reg, src)
 	case p.n == 4:
@@ -556,13 +623,27 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 		}
 		return true
 	}
+	if t.need == 0 && op != x.ADC && op != x.SBB {
+		// Nothing reads the flags before they are set again: the
+		// result is all there is to compute.
+		if !writes {
+			return true
+		}
+		t.bare(op, wide, d, a, b, imm, n)
+		if d != p.reg || p.mem || narrow {
+			t.put(p, d)
+		}
+		return true
+	}
 	saved, zero := false, false
 	switch op {
 	case x.INC, x.DEC:
-		// The carry is not theirs to change.
 		imm = 1
-		t.cset(hT1, cHS)
-		saved = true
+		// The carry is not theirs to change, if anything reads it.
+		if t.ti.live&fC != 0 {
+			t.cset(hT1, cHS)
+			saved = true
+		}
 	case x.NEG:
 		a, b = zr, a
 	}
@@ -570,9 +651,11 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 	sense := t.carry
 	switch op {
 	case x.ADD, x.ADC, x.SUB, x.SBB, x.CMP, x.INC, x.DEC, x.NEG:
-		if op == x.NEG {
+		switch {
+		case !t.parity:
+		case op == x.NEG:
 			t.mov(true, hAF, b)
-		} else {
+		default:
 			t.auxiliary(a, b, imm)
 		}
 		if !narrow {
@@ -580,7 +663,7 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 				d = hPF
 			}
 			t.arith(wide, sub, op == x.ADC || op == x.SBB, d, a, b, imm)
-			if d != hPF {
+			if d != hPF && t.parity {
 				t.mov(true, hPF, d)
 			}
 			break
@@ -633,11 +716,14 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 			t.rrs(o, false, hT2, hT2, b, shift)
 		}
 		t.carry = !sub
-		if op == x.CMP {
-			t.lsr(false, hPF, hT2, shift)
-		} else {
+		switch {
+		case op != x.CMP:
 			t.lsr(false, hT2, hT2, shift)
-			t.mov(true, hPF, hT2)
+			if t.parity {
+				t.mov(true, hPF, hT2)
+			}
+		case t.parity:
+			t.lsr(false, hPF, hT2, shift)
 		}
 	default:
 		// AND, OR, XOR, TEST: no carry, no overflow, no auxiliary carry.
@@ -678,8 +764,10 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 				t.carry = true
 			}
 		}
-		t.mov(true, hPF, d)
-		t.mov(true, hAF, d)
+		if t.parity {
+			t.mov(true, hPF, d)
+			t.mov(true, hAF, d)
+		}
 	}
 	if writes && (d != p.reg || p.mem || narrow) {
 		t.put(p, d)
@@ -692,6 +780,48 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 		t.flagBit(flagZ, hT1, 63)
 	}
 	return true
+}
+
+// bare computes what alu does without the flags: d = a op b, or a op imm
+// if b is none, in n bytes.
+func (t *translator) bare(op x.Op, wide bool, d, a, b uint32, imm int64, n int) {
+	switch op {
+	case x.INC:
+		t.addImm(wide, d, a, 1, hA)
+	case x.DEC:
+		t.addImm(wide, d, a, -1, hA)
+	case x.NEG:
+		t.rrr(opSUB, wide, d, zr, a)
+	case x.ADD, x.SUB:
+		if op == x.SUB {
+			imm = -imm
+		}
+		switch {
+		case b == noReg && imm == 0:
+			// Still a write, which clears the upper half of a register
+			// of four bytes.
+			t.mov(wide, d, a)
+		case b == noReg:
+			t.addImm(wide, d, a, imm, hA)
+		case op == x.SUB:
+			t.rrr(opSUB, wide, d, a, b)
+		default:
+			t.rrr(opADD, wide, d, a, b)
+		}
+	default:
+		o, oi := uint32(opAND), uint32(opANDi)
+		switch op {
+		case x.OR:
+			o, oi = opORR, opORRi
+		case x.XOR:
+			o, oi = opEOR, opEORi
+		}
+		if b == noReg {
+			t.logic(oi, o, wide, d, a, uint64(imm)&mask(n), hA)
+		} else {
+			t.rrr(o, wide, d, a, b)
+		}
+	}
 }
 
 // move translates MOV.
@@ -716,7 +846,7 @@ func (t *translator) move(i *x.Inst) bool {
 			return false
 		}
 		t.lookup(va, n, true, false)
-		t.storex(n, v, hB, hOff)
+		t.storex(n, v, t.page, hOff)
 		return true
 	}
 	g, w, high, ok := gpr(dst.(x.Reg))
@@ -739,10 +869,10 @@ func (t *translator) move(i *x.Inst) bool {
 		}
 		t.lookup(va, n, false, false)
 		if n >= 4 {
-			t.loadx(n, g, hB, hOff)
+			t.loadx(n, g, t.page, hOff)
 			return true
 		}
-		t.loadx(n, hT0, hB, hOff)
+		t.loadx(n, hT0, t.page, hOff)
 		t.put(p, hT0)
 	default:
 		v, ok := t.value(src, n, hT0)
@@ -775,12 +905,12 @@ func (t *translator) extend(i *x.Inst) bool {
 		}
 		t.lookup(va, w, false, false)
 		if sign {
-			t.loadsx(w, d, hB, hOff)
+			t.loadsx(w, d, t.page, hOff)
 			if !wide {
 				t.mov(false, d, d)
 			}
 		} else {
-			t.loadx(w, d, hB, hOff)
+			t.loadx(w, d, t.page, hOff)
 		}
 	} else {
 		s, sw, high, ok := gpr(src.(x.Reg))
@@ -835,6 +965,12 @@ func (t *translator) shift(i *x.Inst, n int) bool {
 		t.put(p, a)
 		return true
 	}
+	// Without flags to compute, a register of four or eight bytes takes
+	// the result itself.
+	r := uint32(hT2)
+	if t.need == 0 && !p.mem && n >= 4 {
+		r = p.reg
+	}
 	if rotate && n < 4 {
 		// The operand twice, one above the other: the bits from where
 		// the rotation starts are the result. A count of the width or
@@ -851,7 +987,13 @@ func (t *translator) shift(i *x.Inst, n int) bool {
 		if op == x.ROL {
 			amount = w - k
 		}
-		t.ror(wide, hT2, a, amount)
+		t.ror(wide, r, a, amount)
+	}
+	if rotate && t.need == 0 {
+		if r == hT2 {
+			t.put(p, hT2)
+		}
+		return true
 	}
 	if rotate {
 		if p.mem {
@@ -886,13 +1028,13 @@ func (t *translator) shift(i *x.Inst, n int) bool {
 	switch {
 	case op == x.SHL:
 		carryBit, has = w-k, k <= w
-		t.lsl(wide, hT2, a, k)
+		t.lsl(wide, r, a, k)
 	case n >= 4 && op == x.SHR:
 		carryBit = k - 1
-		t.lsr(wide, hT2, a, k)
+		t.lsr(wide, r, a, k)
 	case n >= 4:
 		carryBit = k - 1
-		t.asr(wide, hT2, a, k)
+		t.asr(wide, r, a, k)
 	case op == x.SHR:
 		carryBit, has = k-1, k <= w
 		if k < w {
@@ -908,6 +1050,12 @@ func (t *translator) shift(i *x.Inst, n int) bool {
 			t.sbfx(false, hT2, a, w-1, 1)
 		}
 	}
+	if t.need == 0 {
+		if r == hT2 {
+			t.put(p, hT2)
+		}
+		return true
+	}
 	// The sign and zero of the result, no carry and no overflow yet.
 	if n >= 4 {
 		t.rrr(opANDS, wide, zr, hT2, hT2)
@@ -915,7 +1063,9 @@ func (t *translator) shift(i *x.Inst, n int) bool {
 		t.lsl(false, hT1, hT2, 32-w)
 		t.rrr(opANDS, false, zr, hT1, hT1)
 	}
-	t.mov(true, hPF, hT2)
+	if t.parity {
+		t.mov(true, hPF, hT2)
+	}
 	if p.mem {
 		t.put(p, hT2)
 	}
@@ -980,6 +1130,10 @@ func (t *translator) shiftCL(i *x.Inst, n int) bool {
 	case x.ROL:
 		t.rrr(opSUB, false, hA, zr, hT1)
 		t.shiftv(3, big, hT2, a, hA)
+	}
+	if t.need == 0 {
+		t.put(p, hT2)
+		return true
 	}
 	if p.mem {
 		t.put(p, hT2)
@@ -1458,7 +1612,7 @@ func (t *translator) stack(i *x.Inst) bool {
 		}
 		t.addImm(true, hA, sp, -8, hA)
 		t.lookupStack(hA, 8, true)
-		t.storex(8, v, hB, hOff)
+		t.storex(8, v, t.page, hOff)
 		t.addImm(true, sp, sp, -8, hA)
 	case x.POP:
 		switch a := i.Args[0].(type) {
@@ -1468,7 +1622,7 @@ func (t *translator) stack(i *x.Inst) bool {
 				return false
 			}
 			t.lookupStack(sp, 8, false)
-			t.loadx(8, g, hB, hOff)
+			t.loadx(8, g, t.page, hOff)
 			if g != sp {
 				t.addImm(true, sp, sp, 8, hA)
 			}
@@ -1476,7 +1630,7 @@ func (t *translator) stack(i *x.Inst) bool {
 			// To memory, at an address that counts the stack pointer
 			// as it is after the pop.
 			t.lookupStack(sp, 8, false)
-			t.loadx(8, hT0, hB, hOff)
+			t.loadx(8, hT0, t.page, hOff)
 			if a.Base == x.RSP || a.Base == x.ESP {
 				a.Disp += 8
 			}
@@ -1485,14 +1639,14 @@ func (t *translator) stack(i *x.Inst) bool {
 				return false
 			}
 			t.lookup(va, 8, true, false)
-			t.storex(8, hT0, hB, hOff)
+			t.storex(8, hT0, t.page, hOff)
 			t.addImm(true, sp, sp, 8, hA)
 		default:
 			return false
 		}
 	case x.LEAVE:
 		t.lookup(bp, 8, false, false)
-		t.loadx(8, hT0, hB, hOff)
+		t.loadx(8, hT0, t.page, hOff)
 		t.addImm(true, sp, bp, 8, hA)
 		t.mov(true, bp, hT0)
 	}
@@ -1580,14 +1734,14 @@ func (t *translator) rep(i *x.Inst) bool {
 		v := uint32(0)
 		if move || load {
 			t.lookup(source, size, false, false)
-			t.loadx(size, hT0, hB, hOff)
+			t.loadx(size, hT0, t.page, hOff)
 			v = hT0
 		}
 		if load {
 			t.put(place{reg: 0, n: size}, hT0)
 		} else {
 			t.lookup(dest, size, true, false)
-			t.storex(size, v, hB, hOff)
+			t.storex(size, v, t.page, hOff)
 			t.addImm(true, dest, dest, int64(size), hA)
 		}
 		if move || load {
@@ -1655,11 +1809,11 @@ func (t *translator) mxcsr(i *x.Inst) bool {
 		t.rrs(opORR, false, hT0, hT0, hT2, 1)
 		t.ubfx(false, hT2, hA, 7, 1)
 		t.rrs(opORR, false, hT0, hT0, hT2, 1)
-		t.storex(4, hT0, hB, hOff)
+		t.storex(4, hT0, t.page, hOff)
 		return true
 	}
 	t.lookup(va, 4, false, false)
-	t.loadx(4, hT0, hB, hOff)
+	t.loadx(4, hT0, t.page, hOff)
 	// Every exception masked, no denormals taken for zero and no results
 	// flushed to it, and no bit that the processor refuses: any other
 	// value is the interpreter's.
@@ -1734,6 +1888,8 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.fpOn = false
 	}
 	t.looked, t.again, t.sp = false, false, false
+	t.need, t.parity = ti.need, ti.need&(fP|fA) != 0
+	t.grouped, t.page = noReg, hB
 	i := &ti.inst
 	next := int64(ti.off + i.Len)
 	lock := false
@@ -1885,7 +2041,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.addImm(true, hA, sp, -8, hA)
 		t.lookupStack(hA, 8, true)
 		t.pcConst(hT0, next)
-		t.storex(8, hT0, hB, hOff)
+		t.storex(8, hT0, t.page, hOff)
 		t.addImm(true, sp, sp, -8, hA)
 		t.n++
 		if direct {
@@ -1905,7 +2061,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 			pop += int64(uint16(imm))
 		}
 		t.lookupStack(sp, 8, false)
-		t.loadx(8, hA, hB, hOff)
+		t.loadx(8, hA, t.page, hOff)
 		t.addImm(true, sp, sp, pop, hB)
 		t.n++
 		t.probe()
@@ -1963,7 +2119,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 					return false, false
 				}
 				t.lookup(va, 1, true, false)
-				t.storex(1, hT2, hB, hOff)
+				t.storex(1, hT2, t.page, hOff)
 				return true, false
 			}
 			g, w, high, isReg := gpr(dst.(x.Reg))
@@ -2037,6 +2193,25 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	return t.vector(i), false
 }
 
+// liveness sets what each instruction has to compute of the flags.
+// Whatever follows the block may read them: also what a call or a return
+// leads to, although the calling convention leaves them undefined there.
+// So may whoever handles a fault: an instruction that may fault needs
+// every flag as it is before it. An access of a group whose leader found
+// its page cannot fault: safe says which instruction makes one, if any.
+func liveness(insts []tinst, safe func(int) bool) {
+	live := uint8(fAll)
+	for i := len(insts) - 1; i >= 0; i-- {
+		ti := &insts[i]
+		reads, writes, kills := flagEffects(&ti.inst)
+		ti.live, ti.need = live, writes&live
+		live = reads | live&^kills
+		if mayFault(&ti.inst) && (safe == nil || !safe(i)) {
+			live = fAll
+		}
+	}
+}
+
 // translatable reports whether one may have a translation for the
 // instruction: it is what ends a block before the instruction, and what
 // counts the instructions that the interpreter runs in a row.
@@ -2072,155 +2247,45 @@ func (e *engine) decodeOne(code []byte, off int) (ti tinst, ok bool) {
 	return tinst{off: off, inst: *inst}, true
 }
 
-// decodeBlock reads the instructions of a block from where the page has
-// off: as many as the translator takes, to the end of the page, the first
-// jump that always goes elsewhere, the start of a block that page pg has
-// already, or maxBlock. The last one may end in the page after, which the
-// guest has at next. joined says that the block ends where another starts:
-// code that runs into a place which something jumped to before goes on in
-// the block made then, instead of being translated a second time.
-func (e *engine) decodeBlock(mem []byte, off int, next uint64, pg *page) (insts []tinst, joined bool) {
-	insts = e.insts[:0]
-	for len(insts) < maxBlock {
-		if len(insts) > 0 && off < 1<<12 {
-			if b := pg.block(uint16(off)); b != nil && b.entry != 0 {
-				joined = true
-				break
-			}
-		}
-		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off)
-		if !ok {
-			if ti, ok = e.decodeTail(mem, off, next); !ok {
-				break
-			}
-		}
-		if !translatable(&ti.inst) {
-			break
-		}
-		insts = append(insts, ti)
-		off += ti.inst.Len
-		if op := ti.inst.Op; op == x.CALL || op == x.RET || op == x.JMP || ti.tail != nil {
-			break
-		}
-	}
-	e.insts = insts
-	return insts, joined
+// translatable reports whether the translator may have a translation for
+// the instruction.
+func (ti *tinst) translatable() bool { return translatable(&ti.inst) }
+
+// groupAccess says what the translator may do with the memory operand of
+// i: read as many bytes as it has, and write them if it is the first
+// operand of an instruction that writes it. An access that turns out to be
+// another is looked for by itself.
+func groupAccess(i *x.Inst) access {
+	n := i.MemBytes
+	_, first := i.Args[0].(x.Mem)
+	write := first && i.Op != x.CMP && i.Op != x.TEST && i.Op != x.BT
+	return access{ok: n >= 1 && n <= 16, size: n, write: write}
 }
 
-// decodeTail reads an instruction that starts at off of the page and ends
-// in the page that the guest has at next.
-func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool) {
-	if off >= 1<<12 || off <= 1<<12-15 || next>>47 != 0 {
-		return ti, false
-	}
-	after := e.c.mem.UserPage(next, 2)
-	if after == nil {
-		return ti, false
-	}
-	code := make([]byte, 0, 30)
-	code = append(append(code, mem[off:]...), after[:15]...)
-	if ti, ok = e.decodeOne(code, off); !ok || off+ti.inst.Len <= 1<<12 {
-		return ti, false
-	}
-	ti.tail = after[:off+ti.inst.Len-1<<12]
-	return ti, true
-}
-
-// ahead counts the instructions from off on that the interpreter runs in a
-// row, and says where the last of them ends. The first one counts whatever
-// it is.
-func (e *engine) ahead(mem []byte, off int) (n, end int) {
-	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
-		ti, ok := e.decodeOne(mem[end:], end)
-		if !ok || n > 0 && translatable(&ti.inst) {
-			break
-		}
-		end += ti.inst.Len
-	}
-	if n == 0 {
-		// One that does not decode here, or that the next page has the
-		// end of.
-		n, end = 1, min(off+15, 1<<12)
-	}
-	return n, end
-}
-
-// translate makes the block that starts at pc, whose code is in the
-// physical page mem.
-func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
-	if len(e.code)-e.pos < 64<<10 {
-		e.reset()
-		pg = nil
-		// The page has to be one that may run again.
-		e.xput(pc>>12, mem)
-	}
-	if pg == nil {
-		pg = e.notePage(mem)
-	}
-	off := int(pc & 0xfff)
-	b := &block{off: uint16(off), page: pg}
-	pg.insert(b)
-
-	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
-	for {
-		if len(insts) == 0 {
-			e.stats.Untranslated++
-			var end int
-			b.steps, end = e.ahead(mem, off)
-			b.span = uint16(end - off)
-			return b
-		}
-		if t, ok := e.emit(b, insts, mem, joined); ok {
-			b.n = t.n
-			e.bytes = t.bytes(e.bytes[:0])
-			b.entry = e.install(e.bytes)
-			b.direct += b.entry
-			if last := &insts[len(insts)-1]; last.tail != nil {
-				e.depend(b, last.tail, pc&^0xfff+1<<12)
-			}
-			e.words = t.w[:0]
-			e.stats.Blocks++
-			e.stats.Insts += uint64(t.n)
-			e.stats.Bytes += uint64(4 * len(t.w))
-			return b
-		} else {
-			// An instruction that has no translation after all: the
-			// block ends before it.
-			insts, joined = insts[:t.n], false
-		}
-	}
-}
-
-// emit translates the instructions of a block. If one of them fails, the
-// translator's n says which.
-func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
-	pg := b.page
-	t := &e.t
-	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0]}
-	t.w = e.words[:0]
-	mark := e.exits.n
-	links := len(pg.links)
-
-	// From another page: the pc is in hA.
-	t.addImm(true, hPg, hA, -int64(b.off), hB)
-	direct := t.pos()
-	t.load(4, hB, hIRQ, 0)
-	t.late = append(t.late, late{kind: lateIRQ, at: t.cbnz(false, hB), off: int(b.off)})
-	// The block is charged in full before it runs.
-	charge := t.pos()
-	t.addImm(true, hBud, hBud, -1, hB)
-	t.late = append(t.late, late{kind: lateBudget, at: t.tbnz(hBud, 63), off: int(b.off)})
-
+// body translates the instructions of a block from insts[from] on, and
+// what follows the last of them. It returns where the bytes end that the
+// block was made from, and if an instruction has no translation after
+// all, says so and leaves its number in n.
+func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end int, ok bool) {
+	e := t.e
+	t.n = from
 	ended := false
-	for i := 0; i < len(insts) && !ended; {
+	for i := from; i < len(insts) && !ended; {
+		if t.plain {
+			// A leader's code in the copy is where the path that has
+			// the group's goes on, which may not have the guest's
+			// control of floating point in place.
+			t.at[i], t.carryAt[i] = t.pos(), t.carry
+			if g := t.in[i]; g >= 0 && t.groups[g].first == i {
+				t.fpOn = false
+			}
+		} else if g := t.in[i]; g >= 0 && t.groups[g].first == i {
+			t.lead(&t.groups[g], i)
+		}
 		ok, end := t.one(&insts[i])
 		if !ok {
-			// Nothing of this attempt stays.
-			e.exits.n = mark
-			pg.links = pg.links[:links]
-			e.words = t.w[:0]
 			t.n = i
-			return t, false
+			return 0, false
 		}
 		if end {
 			ended = true
@@ -2231,7 +2296,7 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 	}
 	last := &insts[len(insts)-1]
 	next := last.off + last.inst.Len
-	end := next
+	end = next
 	if !ended {
 		if joined {
 			t.jump(int64(next))
@@ -2248,6 +2313,76 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 		} else {
 			t.jump(int64(next))
 		}
+	}
+	return end, true
+}
+
+// place puts the code of block that t made where it runs, and keeps the
+// buffers for the next block.
+func (e *engine) place(t *translator) uintptr {
+	e.bytes = t.bytes(e.bytes[:0])
+	entry := e.install(e.bytes)
+	e.stats.Bytes += uint64(len(e.bytes))
+	e.words = t.w[:0]
+	return entry
+}
+
+// emit translates the instructions of a block. If one of them fails, the
+// translator's n says which.
+func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
+	t, ok := e.emitWith(b, insts, mem, joined, true)
+	if !ok && t.stray {
+		e.stats.Strays++
+		return e.emitWith(b, insts, mem, joined, false)
+	}
+	return t, ok
+}
+
+// emitWith is emit, with groups or without.
+func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bool) (*translator, bool) {
+	pg := b.page
+	t := &e.t
+	n := len(insts)
+	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
+		groups: t.groups[:0], in: slices.Grow(t.in[:0], n)[:n], sizes: slices.Grow(t.sizes[:0], n)[:n],
+		at: t.at[:0], carryAt: t.carryAt[:0], grouped: noReg, page: hB}
+	t.w = e.words[:0]
+	if groups {
+		t.groups = planGroups(n, func(i int) *x.Inst { return &insts[i].inst }, func(i int) access {
+			a := groupAccess(&insts[i].inst)
+			t.sizes[i] = uint8(a.size)
+			return a
+		}, t.in, t.groups)
+	} else {
+		for i := range t.in {
+			t.in[i] = -1
+		}
+	}
+	liveness(insts, func(i int) bool {
+		g := t.in[i]
+		return g >= 0 && t.groups[g].first != i && insts[i].inst.Op != x.DIV && insts[i].inst.Op != x.IDIV
+	})
+	mark := e.exits.n
+	links := len(pg.links)
+	fail := func() (*translator, bool) {
+		// Nothing of this attempt stays.
+		e.exits.n = mark
+		pg.links = pg.links[:links]
+		e.words = t.w[:0]
+		return t, false
+	}
+
+	// From another page: the pc is in hA.
+	t.addImm(true, hPg, hA, -int64(b.off), hB)
+	direct := t.pos()
+	// The block is charged in full before it runs.
+	charge := t.pos()
+	t.addImm(true, hBud, hBud, -1, hB)
+	t.late = append(t.late, late{kind: lateBudget, at: t.tbnz(hBud, 63), off: int(b.off)})
+
+	end, ok := t.body(insts, 0, mem, joined)
+	if !ok || t.stray {
+		return fail()
 	}
 	b.span = uint16(min(end, 1<<12) - int(b.off))
 	t.w[charge] = t.w[charge]&^(0xfff<<10) | uint32(t.n)<<10
@@ -2273,6 +2408,26 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 			}
 			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(4*l.resume), k: l.k,
 				size: l.size, write: l.write, align: l.align})
+		case lateGroup:
+			if len(t.at) == 0 {
+				// The rest of the block from the first leader on,
+				// with each access looking for itself.
+				n := t.n
+				t.at = slices.Grow(t.at, len(insts))[:len(insts)]
+				t.carryAt = slices.Grow(t.carryAt, len(insts))[:len(insts)]
+				t.plain = true
+				// Where every access may fault.
+				liveness(insts, nil)
+				if _, ok := t.body(insts, l.first, mem, joined); !ok {
+					return fail()
+				}
+				t.plain, t.n = false, n
+				break
+			}
+			if t.carryAt[l.first] != t.carry {
+				t.cfinv()
+			}
+			t.to(t.b(), t.at[l.first])
 		case lateStep:
 			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
 		case lateFP:
@@ -2304,8 +2459,6 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 				t.mov(true, hA, l.va)
 				t.to(t.b(), out)
 			}
-		case lateIRQ:
-			t.exit(exitDesc{kind: xIRQ, pc: int64(l.off), k: t.n})
 		case lateBudget:
 			t.addImm(true, hBud, hBud, int64(t.n), hB)
 			t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})

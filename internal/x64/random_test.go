@@ -1197,6 +1197,10 @@ func randomRun(pair *randomPair, seed uint64) (code *randomProgram, problem stri
 		for _, r := range pair.r {
 			*r = registers{fpuCW: 0x37f, fpuTW: 0xffff}
 			snippetRegisters(r, at, seed)
+			// One program in eight rounds down, up or toward zero.
+			if seed%8 == 5 {
+				r.mxcsr |= uint32(1+seed/8%3) << 13
+			}
 			r.gpr[14] = seed >> 3 & 15
 			r.flags = 0x202 | seed>>1&0x8d5
 			rng := rand.New(rand.NewPCG(seed, 3))

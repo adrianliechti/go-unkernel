@@ -30,7 +30,6 @@ const maxCode = 127 << 20
 // Slots of state.slot, which translated code reaches through hSt.
 const (
 	slotBudget = iota // instructions left, signed
-	slotIRQ           // host address of the pending-interrupt word (or of a zero)
 	slotPage          // the guest address of the page whose code is running
 	slotInfo          // which exit was taken
 	slotRegs          // host address of the task's register frame
@@ -50,11 +49,13 @@ const (
 	slotStackHost
 	slotFS
 	slotGS
-	slotA    // hA as an exit left it: a guest pc, or the address of an access
-	slotLR   // where the entry stub returns to
-	slotJC   // host address of the jump cache
-	slotZero // stays zero
-	nSlots   = 32
+	slotA  // hA as an exit left it: a guest pc, or the address of an access
+	slotLR // where the entry stub returns to
+	slotJC // host address of the jump cache
+	// For each group (groups.go) that is open: the host's address of its
+	// bytes less the guest's. Translated code has group 0's in hG.
+	slotGroup
+	nSlots = 32
 
 	tlbOff = nSlots * 8
 )
@@ -125,7 +126,7 @@ func (e *engine) emitStubs() {
 	a.load(8, hAF, hSt, slot(slotAF))
 	a.load(8, hBud, hSt, slot(slotBudget))
 	a.load(8, hPg, hSt, slot(slotPage))
-	a.load(8, hIRQ, hSt, slot(slotIRQ))
+	a.load(8, hG, hSt, slot(slotGroup))
 	for g := uint32(0); g < 16; g += 2 {
 		a.pair(true, g, g+1, hB, frameGPR+8*int(g))
 	}
@@ -150,6 +151,7 @@ func (e *engine) emitStubs() {
 	a.store(8, hAF, hSt, slot(slotAF))
 	a.store(8, hBud, hSt, slot(slotBudget))
 	a.store(8, hPg, hSt, slot(slotPage))
+	a.store(8, hG, hSt, slot(slotGroup))
 	// The host's control of floating point again, if the guest's took its
 	// place, and what the guest raised kept for save.
 	a.load(8, hA, hSt, slot(slotFPOn))

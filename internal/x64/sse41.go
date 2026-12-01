@@ -130,21 +130,23 @@ func (c *CPU) sse41() bool {
 			le.PutUint64(d[j:], uint64(v))
 		}
 	case x.DPPD, x.DPPS:
+		// Each product and each sum is a number of n bytes, rounded as
+		// MXCSR says.
 		var product [4]float64
-		n := 4
+		n, mul, add := 4, x.MULPS, x.ADDPS
 		if i.Op == x.DPPD {
-			n = 8
+			n, mul, add = 8, x.MULPD, x.ADDPD
 		}
 		for j := 0; j < 16/n; j++ {
 			if imm&(0x10<<j) != 0 {
-				product[j] = float64(floating(d[j*n:], n) * floating(s[j*n:], n))
+				l, r := c.input(d[j*n:], n), c.input(s[j*n:], n)
+				product[j] = c.float(mul, l, r, l*r, n)
 			}
 		}
-		sum := product[0] + product[1]
+		sum := c.float(add, product[0], product[1], product[0]+product[1], n)
 		if n == 4 {
-			l := float32(float32(product[0]) + float32(product[1]))
-			r := float32(float32(product[2]) + float32(product[3]))
-			sum = float64(l + r)
+			r := c.float(add, product[2], product[3], product[2]+product[3], n)
+			sum = c.float(add, sum, r, sum+r, n)
 		}
 		d = vector{}
 		for j := 0; j < 16/n; j++ {

@@ -151,7 +151,7 @@ func (c *CPU) sse3() bool {
 				op = sub
 			}
 			copy(out[j:j+n], l)
-			arithmetic(op, out[j:], r, n)
+			c.arithmetic(op, out[j:], r, n)
 		}
 	}
 	return c.putVector(a, out, 16)

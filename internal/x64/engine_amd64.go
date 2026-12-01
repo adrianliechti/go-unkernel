@@ -20,7 +20,6 @@ const maxCode = 1024 << 20
 // Slots of state.slot, which translated code reaches through hSt.
 const (
 	slotBudget = iota // instructions left, signed
-	slotIRQ           // host address of the pending-interrupt word (or of a zero)
 	slotPage          // the guest address of the page whose code is running
 	slotInfo          // which exit was taken
 	slotRegs          // host address of the task's register frame
@@ -30,11 +29,13 @@ const (
 	slotMX            // the guest's
 	slotFS
 	slotGS
-	slotA    // hA as an exit left it: a guest pc, or what remains of an address
-	slotB    // hB
-	slotAux  // the target of a call while its return address is pushed
-	slotZero // stays zero
-	slotHome // the guest registers that have no host register, in order
+	slotA   // hA as an exit left it: a guest pc, or what remains of an address
+	slotB   // hB
+	slotAux // the target of a call while its return address is pushed
+	// The host's addresses of the bytes of the groups (groups.go) that
+	// are open.
+	slotGroup
+	slotHome = slotGroup + groupSlots // the guest registers that have no host register, in order
 	nSlots   = 32
 
 	tlbOff = nSlots * 8

@@ -2,17 +2,6 @@ package x64
 
 import x "golang.org/x/arch/x86/x86asm"
 
-// The six status flags, as the translator counts them.
-const (
-	fC = 1 << iota
-	fP
-	fA
-	fZ
-	fS
-	fO
-	fAll = fC | fP | fA | fZ | fS | fO
-)
-
 // How the translator writes an instruction that it translates.
 const (
 	kNone = iota // not at all: the interpreter runs it
@@ -182,12 +171,6 @@ var ops = func() map[x.Op]opInfo {
 	return m
 }()
 
-// condFlags is what condition cc reads: the low four bits of the opcode of
-// a conditional jump, move or set.
-func condFlags(cc byte) uint8 {
-	return [...]uint8{fO, fC, fZ, fC | fZ, fS, fP, fS | fO, fZ | fS | fO}[cc>>1&7]
-}
-
 // classify says how the translator writes instruction i, whose layout is p.
 // The kind is kNone for everything that it leaves to the interpreter.
 func classify(i *x.Inst, p *parsed) opInfo {
@@ -354,11 +337,7 @@ func classifyInt(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
 			if op < 0xd0 {
 				n = p.b[p.imm]
 			}
-			if i.DataSize == 64 {
-				n &= 63
-			} else {
-				n &= 31
-			}
+			n &= byte(countMask(i))
 			switch {
 			case p.reg == 6:
 				return none
@@ -404,7 +383,7 @@ func classifyInt(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
 				return none
 			}
 		case op == 0xa4, op == 0xac: // shld, shrd by a constant
-			if p.b[p.imm]&63 != 0 {
+			if p.b[p.imm]&byte(countMask(i)) != 0 {
 				info.kills = fAll
 			}
 		case op == 0xa5, op == 0xad, op == 0xaf, op == 0xb0, op == 0xb1, op == 0xb6, op == 0xb7,

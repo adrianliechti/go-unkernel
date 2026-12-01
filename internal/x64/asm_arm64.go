@@ -16,7 +16,7 @@ const (
 	hT0  = 24 // scratch of an instruction
 	hT1  = 25
 	hT2  = 26
-	hIRQ = 27 // host address of the pending-interrupt word
+	hG   = 27 // group 0's host address of its bytes less the guest's (groups.go)
 	hC   = 29 // scratch of a look at the table
 	hOff = 30 // where in its page a guest address is
 	zr   = 31

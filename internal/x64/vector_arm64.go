@@ -36,7 +36,7 @@ func (t *translator) vsrc(a x.Arg, tmp uint32, align bool) (uint32, bool) {
 		return 0, false
 	}
 	t.lookup(va, 16, false, align)
-	t.loadqx(tmp, hB, hOff)
+	t.loadqx(tmp, t.page, hOff)
 	return tmp, true
 }
 
@@ -160,7 +160,7 @@ func (t *translator) vector(i *x.Inst) bool {
 					return false
 				}
 				t.lookup(va, 16, false, align)
-				t.loadqx(d, hB, hOff)
+				t.loadqx(d, t.page, hOff)
 				return true
 			}
 			s, ok := xmm(src)
@@ -179,7 +179,7 @@ func (t *translator) vector(i *x.Inst) bool {
 			return false
 		}
 		t.lookup(va, 16, true, align)
-		t.storeqx(s, hB, hOff)
+		t.storeqx(s, t.page, hOff)
 		return true
 	case x.MOVLPS, x.MOVLPD, x.MOVHPS, x.MOVHPD:
 		high := uint32(0)
@@ -197,10 +197,10 @@ func (t *translator) vector(i *x.Inst) bool {
 			}
 			t.lookup(va, 8, true, false)
 			if high == 0 {
-				t.storefx(8, s, hB, hOff)
+				t.storefx(8, s, t.page, hOff)
 			} else {
 				t.emit(0x4e183c00 | s<<5 | hT0) // the upper eight bytes
-				t.storex(8, hT0, hB, hOff)
+				t.storex(8, hT0, t.page, hOff)
 			}
 			return true
 		}
@@ -214,7 +214,7 @@ func (t *translator) vector(i *x.Inst) bool {
 			return false
 		}
 		t.lookup(va, 8, false, false)
-		t.loadfx(8, vT0, hB, hOff)
+		t.loadfx(8, vT0, t.page, hOff)
 		t.ins(3, d, high, vT0, 0)
 		return true
 	case x.MOVHLPS, x.MOVLHPS:
@@ -558,7 +558,7 @@ func (t *translator) vector(i *x.Inst) bool {
 				return false
 			}
 			t.lookup(va, 8, false, false)
-			t.loadfx(8, vT0, hB, hOff)
+			t.loadfx(8, vT0, t.page, hOff)
 			s = vT0
 		}
 		t.emit(0x4e080400 | s<<5 | d)
@@ -636,7 +636,7 @@ func (t *translator) scalarMove(i *x.Inst) bool {
 				return false
 			}
 			t.lookup(va, n, false, false)
-			t.loadfx(n, d, hB, hOff)
+			t.loadfx(n, d, t.page, hOff)
 		case x.Reg:
 			if v, isXMM := xmm(s); isXMM {
 				if i.Op == x.MOVSS || i.Op == x.MOVSD_XMM {
@@ -671,7 +671,7 @@ func (t *translator) scalarMove(i *x.Inst) bool {
 			return false
 		}
 		t.lookup(va, n, true, false)
-		t.storefx(n, s, hB, hOff)
+		t.storefx(n, s, t.page, hOff)
 	case x.Reg:
 		g, w, _, ok := gpr(d)
 		if !ok || w != n {
@@ -750,7 +750,7 @@ func (t *translator) fsrc(a x.Arg, f floatOp, tmp uint32) (uint32, bool) {
 		return 0, false
 	}
 	t.lookup(va, f.n, false, false)
-	t.loadfx(f.n, tmp, hB, hOff)
+	t.loadfx(f.n, tmp, t.page, hOff)
 	return tmp, true
 }
 
@@ -899,35 +899,49 @@ func (t *translator) float(i *x.Inst, f floatOp) bool {
 		}
 		if f.kind == fToInt {
 			// To an integer as FPCR rounds, which is as the guest's
-			// MXCSR says.
-			frinti := uint32(0x1e27c000)
+			// MXCSR says, and inexact if the number is not one.
+			frintx := uint32(0x1e274000)
 			if f.n == 8 {
-				frinti = 0x1e67c000
+				frintx = 0x1e674000
 			}
-			t.emit(frinti | s<<5 | vT1)
+			t.emit(frintx | s<<5 | vT1)
 			s = vT1
 		}
-		t.emit(f.word | s<<5 | hT2)
+		// To as many bits as the register has: the host then raises
+		// the invalid operation for a number that does not fit, as the
+		// guest's processor does, and not also the inexact result.
+		word := f.word
+		if w == 4 {
+			word &^= 1 << 31
+		}
+		t.emit(word | s<<5 | hT2)
 		t.ordered(s, f)
 		// The guest's processor has one integer for all that does not
 		// fit, the most negative one. The host gives zero for a NaN and
-		// the nearest integer for a number that is too large.
-		if w == 8 {
-			t.logic(opEORi, opEOR, true, hC, hT2, 1<<63-1, hC)
-		} else {
-			t.sbfx(true, hC, hT2, 0, 32)
-			t.rrr(opEOR, true, hC, hC, hT2)
-		}
+		// the nearest integer for a number that is too large: the
+		// largest. A double or float that converts to the largest of 64
+		// bits is too large; for 32 bits, its bits say whether it is.
+		t.logic(opEORi, opEOR, w == 8, hC, hT2, 1<<(8*w-1)-1, hC)
 		nan := t.cbz(true, hA)
-		var fits int
-		if w == 8 {
-			fits = t.cbnz(true, hC)
-		} else {
-			fits = t.cbz(true, hC)
+		fits := t.cbnz(true, hC)
+		largest := -1
+		if w == 4 {
+			if f.n == 8 {
+				t.emit(0x9e660000 | s<<5 | hC) // FMOV, the bits of the double
+				t.movImm(hB, 0x41e0000000000000)
+			} else {
+				t.emit(0x1e260000 | s<<5 | hC)
+				t.movImm(hB, 0x4f000000)
+			}
+			t.rrr(opSUB, true, hC, hC, hB)
+			largest = t.tbnz(hC, 63) // below 2^31
 		}
 		t.bind(nan)
 		t.movImm(hT2, 1<<(8*w-1))
 		t.bind(fits)
+		if largest >= 0 {
+			t.bind(largest)
+		}
 		t.mov(w == 8, g, hT2)
 		return true
 	case fCompare:
@@ -1004,7 +1018,7 @@ func (t *translator) extract(i *x.Inst) bool {
 		}
 		t.lookup(va, 1<<size, true, false)
 		t.emit(word | hT0)
-		t.storex(1<<size, hT0, hB, hOff)
+		t.storex(1<<size, hT0, t.page, hOff)
 	default:
 		return false
 	}
@@ -1033,7 +1047,7 @@ func (t *translator) insert(i *x.Inst) bool {
 			return false
 		}
 		t.lookup(va, 1<<size, false, false)
-		t.loadx(1<<size, hT0, hB, hOff)
+		t.loadx(1<<size, hT0, t.page, hOff)
 		v = hT0
 	default:
 		return false
@@ -1083,7 +1097,7 @@ func (t *translator) widen(i *x.Inst) bool {
 		}
 		n := 8 >> (steps - 1)
 		t.lookup(va, n, false, false)
-		t.loadfx(n, vT0, hB, hOff)
+		t.loadfx(n, vT0, t.page, hOff)
 		s = vT0
 	}
 	long := uint32(0x2f00a400) // USHLL by nothing

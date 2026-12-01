@@ -1,6 +1,8 @@
 package x64
 
 import (
+	"slices"
+
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -26,7 +28,7 @@ type late struct {
 	target  int64 // lateTaken, lateChain: where to, from the start of the page
 	off     int   // else: the instruction
 	resume  int   // lateMiss: where the instruction's code starts
-	first   int   // lateRun: the run's first instruction, how many it has,
+	first   int   // lateRun, lateGroup: the first instruction; lateRun: how many it has,
 	count   int   // and where the block's path goes on after it
 	cont    int
 	size    uint8
@@ -38,12 +40,12 @@ type late struct {
 
 const (
 	lateMiss   = iota // an address is not in the table
-	lateIRQ           // a pending interrupt at block entry
 	lateBudget        // the budget does not cover the block
 	lateTaken         // a conditional branch is taken
 	lateChain         // the target's block is not known yet
 	lateStep          // the instruction is the interpreter's after all
 	lateRun           // a run of pushes or pops is not in one page of the table
+	lateGroup         // the bytes of a group are not in one page of the table
 )
 
 type translator struct {
@@ -58,6 +60,64 @@ type translator struct {
 	held  bool
 	late  []late
 	exits []int
+	// The groups of the block (groups.go), and the group of each
+	// instruction's access. plain says that the code being made is the
+	// copy without them, and at has where each of its instructions
+	// starts.
+	groups []group
+	in     []int8
+	plain  bool
+	at     []int
+}
+
+// member returns the group that the access of the instruction being
+// translated is in, if it is in one.
+func (t *translator) member() *group {
+	if t.plain {
+		return nil
+	}
+	if g := t.in[t.n]; g >= 0 {
+		return &t.groups[g]
+	}
+	return nil
+}
+
+// grouped puts in hA the host's address of the first byte of group g, and
+// returns the memory operand of ti: the leader looks the page up for all
+// of the group's accesses, and the others take it from the state.
+func (t *translator) grouped(ti *tinst, g *group) opnd {
+	if g.first == t.n {
+		lead := *ti
+		lead.p.disp = int32(g.low)
+		t.ea(&lead)
+		t.check(ti, int(g.high-g.low), g.write, false)
+		l := &t.late[len(t.late)-1]
+		l.kind, l.first = lateGroup, t.n
+		t.movTo(true, slot(slotGroup+g.slot), hA)
+	} else {
+		t.mov(true, hA, slot(slotGroup+g.slot))
+	}
+	return xm(hA, ti.p.disp-int32(g.low))
+}
+
+// groupAccess says what the translator does with the memory operand of ti:
+// what generic writes again on the host's address may be in a group.
+func groupAccess(ti *tinst) access {
+	p, info := &ti.p, ti.info
+	switch info.kind {
+	case kInt, kSSE, kXG, kXGw, kGX:
+	default:
+		return access{}
+	}
+	if !p.modrm || p.mod == 3 || info.align || info.high || p.ripRel || p.seg != 0 {
+		return access{}
+	}
+	size := int(info.size)
+	if size == 0 {
+		size = ti.inst.MemBytes
+	}
+	_, first := ti.inst.Args[0].(x.Mem)
+	return access{ok: size > 0 && size <= 16, size: size, write: info.store && first}
 }
 
 // exit emits the way out to the engine through exit d.
@@ -337,9 +397,13 @@ func (t *translator) generic(ti *tinst) bool {
 			return false
 		}
 		_, first := ti.inst.Args[0].(x.Mem)
-		t.ea(ti)
-		t.check(ti, size, info.store && first, info.align)
-		rm = xm(hA, 0)
+		if g := t.member(); g != nil {
+			rm = t.grouped(ti, g)
+		} else {
+			t.ea(ti)
+			t.check(ti, size, info.store && first, info.align)
+			rm = xm(hA, 0)
+		}
 		if info.high {
 			// RSI, which the instruction cannot name beside a high
 			// byte, has the address for it, and needs no prefix.
@@ -924,41 +988,6 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	return true, false
 }
 
-// decodeBlock reads the instructions of a block from where the page has
-// off: as many as the translator takes, to the end of the page, the first
-// jump that always goes elsewhere, the start of a block that page pg has
-// already, or maxBlock. The last one may end in the page after, which the
-// guest has at next. joined says that the block ends where another starts:
-// code that runs into a place which something jumped to before goes on in
-// the block made then, instead of being translated a second time.
-func (e *engine) decodeBlock(mem []byte, off int, next uint64, pg *page) (insts []tinst, joined bool) {
-	insts = e.insts[:0]
-	for len(insts) < maxBlock {
-		if len(insts) > 0 && off < 1<<12 {
-			if b := pg.block(uint16(off)); b != nil && b.entry != 0 {
-				joined = true
-				break
-			}
-		}
-		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off)
-		if !ok {
-			if ti, ok = e.decodeTail(mem, off, next); !ok {
-				break
-			}
-		}
-		if ti.info.kind == kNone {
-			break
-		}
-		insts = append(insts, ti)
-		off += ti.inst.Len
-		if k := ti.info.kind; k == kCall || k == kRet || k == kJmp || ti.tail != nil {
-			break
-		}
-	}
-	e.insts = insts
-	return insts, joined
-}
-
 // decodeOne reads the instruction that starts code, which is at off of its
 // page, if all of it is in code.
 func (e *engine) decodeOne(code []byte, off int) (ti tinst, ok bool) {
@@ -974,44 +1003,6 @@ func (e *engine) decodeOne(code []byte, off int) (ti tinst, ok bool) {
 	return ti, true
 }
 
-// decodeTail reads an instruction that starts at off of the page and ends
-// in the page that the guest has at next.
-func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool) {
-	if off >= 1<<12 || off <= 1<<12-15 || next>>47 != 0 {
-		return ti, false
-	}
-	after := e.c.mem.UserPage(next, 2)
-	if after == nil {
-		return ti, false
-	}
-	code := make([]byte, 0, 30)
-	code = append(append(code, mem[off:]...), after[:15]...)
-	if ti, ok = e.decodeOne(code, off); !ok || off+ti.inst.Len <= 1<<12 {
-		return ti, false
-	}
-	ti.tail = after[:off+ti.inst.Len-1<<12]
-	return ti, true
-}
-
-// ahead counts the instructions from off on that the interpreter runs in a
-// row, and says where the last of them ends. The first one counts whatever
-// it is.
-func (e *engine) ahead(mem []byte, off int) (n, end int) {
-	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
-		ti, ok := e.decodeOne(mem[end:], end)
-		if !ok || n > 0 && ti.info.kind != kNone {
-			break
-		}
-		end += ti.inst.Len
-	}
-	if n == 0 {
-		// One that does not decode here, or that the next page has the
-		// end of.
-		n, end = 1, min(off+15, 1<<12)
-	}
-	return n, end
-}
-
 // liveness sets what each instruction has to keep of the flags. Whatever
 // follows the block may read them: also what a call or a return leads to,
 // although the calling convention leaves them undefined there. Code that
@@ -1025,95 +1016,30 @@ func liveness(insts []tinst) {
 	}
 }
 
-// translate makes the block that starts at pc, whose code is in the
-// physical page mem.
-func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
-	if len(e.code)-e.pos < 64<<10 {
-		e.reset()
-		pg = nil
-		// The page has to be one that may run again.
-		e.xput(pc>>12, mem)
-	}
-	if pg == nil {
-		pg = e.notePage(mem)
-	}
-	off := int(pc & 0xfff)
-	b := &block{off: uint16(off), page: pg}
-	pg.insert(b)
+// translatable reports whether the translator may have a translation for
+// the instruction.
+func (ti *tinst) translatable() bool { return ti.info.kind != kNone }
 
-	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
-	for {
-		if len(insts) == 0 {
-			e.stats.Untranslated++
-			var end int
-			b.steps, end = e.ahead(mem, off)
-			b.span = uint16(end - off)
-			return b
-		}
-		if t, ok := e.emit(b, insts, mem, joined); ok {
-			b.n = t.n
-			b.entry = e.install(t.b)
-			b.direct += b.entry
-			if last := &insts[len(insts)-1]; last.tail != nil {
-				e.depend(b, last.tail, pc&^0xfff+1<<12)
-			}
-			e.bytes = t.b[:0]
-			e.stats.Blocks++
-			e.stats.Insts += uint64(t.n)
-			e.stats.Bytes += uint64(len(t.b))
-			return b
-		} else {
-			// An instruction that has no translation after all: the
-			// block ends before it.
-			insts, joined = insts[:t.n], false
-		}
-	}
-}
-
-// emit translates the instructions of a block. If one of them fails, the
-// translator's n says which.
-func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
-	liveness(insts)
-	pg := b.page
-	t := &e.t
-	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0]}
-	t.b = e.bytes[:0]
-	mark := e.exits.n
-	links := len(pg.links)
-
-	// From another page: the pc is in hA.
-	t.lea(true, hB, xm(hA, -int32(b.off)))
-	t.movTo(true, slot(slotPage), hB)
-	direct := len(t.b)
-	wrap := insts[0].live != 0
-	if wrap {
-		t.wrap()
-	}
-	t.mov(true, hB, slot(slotIRQ))
-	t.aluImm(aluCmp, false, xm(hB, 0), 0)
-	t.late = append(t.late, late{kind: lateIRQ, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
-	// The block is charged in full before it runs.
-	t.aluImm(aluSub, true, slot(slotBudget), 1)
-	charge := len(t.b) - 1
-	t.late = append(t.late, late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
-	if wrap {
-		t.unwrap()
-	}
-
+// body translates the instructions of a block from insts[from] on, and
+// what follows the last of them. It returns where the bytes end that the
+// block was made from, and if an instruction has no translation after
+// all, says so and leaves its number in n.
+func (t *translator) body(insts []tinst, from int, mem []byte, joined bool) (end int, ok bool) {
+	e := t.e
+	t.n = from
 	ended := false
-	for i := 0; i < len(insts) && !ended; {
+	for i := from; i < len(insts) && !ended; {
+		if t.plain {
+			t.at[i] = len(t.b)
+		}
 		if n, end := t.stack(insts, i); n > 0 {
 			i, ended = i+n, end
 			continue
 		}
 		ok, end := t.one(&insts[i])
 		if !ok {
-			// Nothing of this attempt stays.
-			e.exits.n = mark
-			pg.links = pg.links[:links]
-			e.bytes = t.b[:0]
 			t.n = i
-			return t, false
+			return 0, false
 		}
 		if end {
 			ended = true
@@ -1124,7 +1050,7 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 	}
 	last := &insts[len(insts)-1]
 	next := last.off + last.inst.Len
-	end := next
+	end = next
 	if !ended {
 		if joined {
 			t.jump(int64(next))
@@ -1141,6 +1067,59 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 		} else {
 			t.jump(int64(next))
 		}
+	}
+	return end, true
+}
+
+// place puts the code of block that t made where it runs, and keeps the
+// buffer for the next block.
+func (e *engine) place(t *translator) uintptr {
+	entry := e.install(t.b)
+	e.stats.Bytes += uint64(len(t.b))
+	e.bytes = t.b[:0]
+	return entry
+}
+
+// emit translates the instructions of a block. If one of them fails, the
+// translator's n says which.
+func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*translator, bool) {
+	liveness(insts)
+	pg := b.page
+	t := &e.t
+	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0],
+		groups: t.groups, in: slices.Grow(t.in[:0], len(insts))[:len(insts)], at: t.at[:0]}
+	t.b = e.bytes[:0]
+	t.groups = planGroups(len(insts), func(i int) *x.Inst { return &insts[i].inst },
+		func(i int) access { return groupAccess(&insts[i]) }, t.in, t.groups)
+	mark := e.exits.n
+	links := len(pg.links)
+	fail := func() (*translator, bool) {
+		// Nothing of this attempt stays.
+		e.exits.n = mark
+		pg.links = pg.links[:links]
+		e.bytes = t.b[:0]
+		return t, false
+	}
+
+	// From another page: the pc is in hA.
+	t.lea(true, hB, xm(hA, -int32(b.off)))
+	t.movTo(true, slot(slotPage), hB)
+	direct := len(t.b)
+	wrap := insts[0].live != 0
+	if wrap {
+		t.wrap()
+	}
+	// The block is charged in full before it runs.
+	t.aluImm(aluSub, true, slot(slotBudget), 1)
+	charge := len(t.b) - 1
+	t.late = append(t.late, late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
+	if wrap {
+		t.unwrap()
+	}
+
+	end, ok := t.body(insts, 0, mem, joined)
+	if !ok {
+		return fail()
 	}
 	b.span = uint16(min(end, 1<<12) - int(b.off))
 	t.b[charge] = byte(t.n)
@@ -1181,16 +1160,29 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 				at := t.jmp()
 				le.PutUint32(t.b[at:], uint32(l.cont-at-4))
 			}
+		case lateGroup:
+			if l.wrapped {
+				t.unwrap()
+			}
+			if len(t.at) == 0 {
+				// The rest of the block from the first leader on,
+				// with each access looking for itself.
+				n := t.n
+				t.at = slices.Grow(t.at, len(insts))[:len(insts)]
+				t.plain = true
+				if _, ok := t.body(insts, l.first, mem, joined); !ok {
+					return fail()
+				}
+				t.plain, t.n = false, n
+				break
+			}
+			at := t.jmp()
+			le.PutUint32(t.b[at:], uint32(t.at[l.first]-at-4))
 		case lateStep:
 			if l.wrapped {
 				t.unwrap()
 			}
 			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
-		case lateIRQ:
-			if l.wrapped {
-				t.unwrap()
-			}
-			t.exit(exitDesc{kind: xIRQ, pc: int64(l.off), k: t.n})
 		case lateBudget:
 			t.aluImm(aluAdd, true, slot(slotBudget), int32(t.n))
 			if l.wrapped {

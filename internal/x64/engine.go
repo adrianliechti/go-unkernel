@@ -145,7 +145,6 @@ const (
 	xMiss          // a load or store reached an address that is not in the table
 	xBudget        // the budget does not cover the block at pc
 	xStep          // the instruction at pc is the interpreter's
-	xIRQ           // an interrupt is pending before the block at pc
 )
 
 type exitDesc struct {
@@ -195,6 +194,26 @@ type xEntry struct {
 
 const noPage = ^uint64(0)
 
+// A usedList has the places of a table that may have an entry, so that
+// emptying the table writes only those. A place that is emptied by itself
+// stays on the list, and is put on it again when it is filled again: when
+// the list has grown to twice what it had after it was last tidied, the
+// places that are empty or on it twice leave it. A place is added once it
+// has its entry.
+type usedList struct {
+	at   []uint32
+	tidy int
+}
+
+func (u *usedList) add(i uint32, empty func(uint32) bool) {
+	u.at = append(u.at, i)
+	if len(u.at) > u.tidy {
+		slices.Sort(u.at)
+		u.at = slices.DeleteFunc(slices.Compact(u.at), empty)
+		u.tidy = max(2*len(u.at), 64)
+	}
+}
+
 type engine struct {
 	c          *CPU
 	st         *state
@@ -216,10 +235,10 @@ type engine struct {
 	insts  []tinst
 	t      translator // the last block's, for what it allocated
 
-	jcUsed  []uint32
-	tlbUsed []uint32
+	jcUsed  usedList
+	tlbUsed usedList
 	xtab    [xSize]xEntry
-	xUsed   []uint32
+	xUsed   usedList
 	ran     [1 << 10]uint64
 	ranUsed []uint16
 	// The guest pages, by the same hash, whose blocks may end in the page
@@ -332,14 +351,14 @@ func ranBit(vpn uint64) (word, bit uint64) {
 // forgetCode empties what says where code is: the jump cache and the
 // executable pages. Only the entries in use are written.
 func (e *engine) forgetCode() {
-	for _, i := range e.jcUsed {
+	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
-	e.jcUsed = e.jcUsed[:0]
-	for _, i := range e.xUsed {
+	e.jcUsed.at = e.jcUsed.at[:0]
+	for _, i := range e.xUsed.at {
 		e.xtab[i] = xEntry{vpn: noPage}
 	}
-	e.xUsed = e.xUsed[:0]
+	e.xUsed.at = e.xUsed.at[:0]
 	for _, w := range e.ranUsed {
 		e.ran[w] = 0
 	}
@@ -354,11 +373,11 @@ func (e *engine) forgetCode() {
 func (e *engine) forget() {
 	e.forgetCode()
 	e.unstack()
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		tag := emptyTag(uint64(i))
 		e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
 	}
-	e.tlbUsed = e.tlbUsed[:0]
+	e.tlbUsed.at = e.tlbUsed.at[:0]
 }
 
 func (e *engine) dropTLB(i uint64) {
@@ -404,17 +423,17 @@ func (e *engine) flush(start, end uint64) {
 		return
 	}
 	first--
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		if t := &e.st.tlb[i]; in(t.rtag>>12) || in(t.wtag>>12) {
 			e.dropTLB(uint64(i))
 		}
 	}
-	for _, i := range e.xUsed {
+	for _, i := range e.xUsed.at {
 		if x := &e.xtab[i]; in(x.vpn) {
 			*x = xEntry{vpn: noPage}
 		}
 	}
-	for _, i := range e.jcUsed {
+	for _, i := range e.jcUsed.at {
 		if j := &e.st.jc[i]; j.host != 0 && in(-j.neg>>12) {
 			*j = jcEntry{neg: emptyNeg(uint64(i))}
 		}
@@ -441,10 +460,11 @@ func (e *engine) exec(pc uint64) (mem []byte, fresh bool) {
 func (e *engine) xput(vpn uint64, mem []byte) {
 	i := vpn & (xSize - 1)
 	x := &e.xtab[i]
-	if x.vpn == noPage {
-		e.xUsed = append(e.xUsed, uint32(i))
-	}
+	listed := x.vpn != noPage
 	x.vpn, x.mem = vpn, mem
+	if !listed {
+		e.xUsed.add(uint32(i), func(i uint32) bool { return e.xtab[i].vpn == noPage })
+	}
 	word, bit := ranBit(vpn)
 	if e.ran[word] == 0 {
 		e.ranUsed = append(e.ranUsed, uint16(word))
@@ -459,7 +479,7 @@ func (e *engine) notePage(mem []byte) *page {
 	host := key(mem)
 	e.pages[host] = pg
 	e.unstack()
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		if t := &e.st.tlb[i]; uintptr(t.host) == host {
 			t.wtag = emptyTag(uint64(i))
 		}
@@ -514,19 +534,28 @@ func (e *engine) behead(pg *page) {
 }
 
 // depend records that block b ends with tail, the first bytes of the page
-// that the guest has at next. That page is tracked like one with blocks of
-// its own: a store into it has to be seen.
-func (e *engine) depend(b *block, tail []byte, next uint64) {
+// after the block's. That page is tracked like one with blocks of its own:
+// a store into it has to be seen. Where else the guest has the block's
+// page, another page may follow it, which the block does not end in: those
+// places are looked at again (find) before code runs from them.
+func (e *engine) depend(b *block, tail []byte) {
 	b.tail = bytes.Clone(tail)
 	b.page.tails++
-	after := e.pages[key(tail[:1])]
-	if after == nil {
-		after = e.notePage(tail[: 1<<12 : 1<<12])
+	e.unseen(b.page)
+	e.follow(b.page, tail[:1<<12:1<<12])
+}
+
+// follow tracks the page after pg, which the guest has as after, for the
+// blocks of pg that end in it.
+func (e *engine) follow(pg *page, after []byte) {
+	p := e.pages[key(after)]
+	if p == nil {
+		p = e.notePage(after)
 	}
-	if !slices.Contains(after.heads, b.page) {
-		after.heads = append(after.heads, b.page)
+	if !slices.Contains(p.heads, pg) {
+		p.heads = append(p.heads, pg)
 	}
-	e.settle(after)
+	e.settle(p)
 }
 
 // settle makes a loose page tight, so that the next store into it is seen.
@@ -565,10 +594,8 @@ func (e *engine) checkTails(pg *page, next uint64) (dropped bool) {
 		e.unlink(pg)
 		e.unseen(pg)
 	}
-	if after != nil {
-		if p := e.pages[key(after)]; p != nil {
-			e.settle(p)
-		}
+	if after != nil && pg.tails > 0 {
+		e.follow(pg, after)
 	}
 	return dropped
 }
@@ -644,10 +671,11 @@ func (e *engine) unmap(vpn uint64) {
 func (e *engine) jump(pc uint64, entry uintptr) {
 	i := jcIndex(pc)
 	j := &e.st.jc[i]
-	if j.host == 0 {
-		e.jcUsed = append(e.jcUsed, uint32(i))
-	}
+	listed := j.host != 0
 	j.neg, j.host = -pc, uint64(entry)
+	if !listed {
+		e.jcUsed.add(uint32(i), func(i uint32) bool { return e.st.jc[i].host == 0 })
+	}
 }
 
 // decodeAt reads the instruction that starts code, if all of it is in
@@ -730,6 +758,123 @@ func (e *engine) find(pc uint64) *block {
 	return b
 }
 
+// decodeBlock reads the instructions of a block from where the page has
+// off: as many as the translator takes, to the end of the page, the first
+// jump that always goes elsewhere, the start of a block that page pg has
+// already, or maxBlock. The last one may end in the page after, which the
+// guest has at next. joined says that the block ends where another starts:
+// code that runs into a place which something jumped to before goes on in
+// the block made then, instead of being translated a second time.
+func (e *engine) decodeBlock(mem []byte, off int, next uint64, pg *page) (insts []tinst, joined bool) {
+	insts = e.insts[:0]
+	for len(insts) < maxBlock {
+		if len(insts) > 0 && off < 1<<12 {
+			if b := pg.block(uint16(off)); b != nil && b.entry != 0 {
+				joined = true
+				break
+			}
+		}
+		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off)
+		if !ok {
+			if ti, ok = e.decodeTail(mem, off, next); !ok {
+				break
+			}
+		}
+		if !ti.translatable() {
+			break
+		}
+		insts = append(insts, ti)
+		off += ti.inst.Len
+		if op := ti.inst.Op; op == x.CALL || op == x.RET || op == x.JMP || ti.tail != nil {
+			break
+		}
+	}
+	e.insts = insts
+	return insts, joined
+}
+
+// decodeTail reads an instruction that starts at off of the page and ends
+// in the page that the guest has at next.
+func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool) {
+	if off >= 1<<12 || off <= 1<<12-15 || next>>47 != 0 {
+		return ti, false
+	}
+	after := e.c.mem.UserPage(next, 2)
+	if after == nil {
+		return ti, false
+	}
+	code := make([]byte, 0, 30)
+	code = append(append(code, mem[off:]...), after[:15]...)
+	if ti, ok = e.decodeOne(code, off); !ok || off+ti.inst.Len <= 1<<12 {
+		return ti, false
+	}
+	ti.tail = after[:off+ti.inst.Len-1<<12]
+	return ti, true
+}
+
+// ahead counts the instructions from off on that the interpreter runs in a
+// row, and says where the last of them ends. The first one counts whatever
+// it is.
+func (e *engine) ahead(mem []byte, off int) (n, end int) {
+	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
+		ti, ok := e.decodeOne(mem[end:], end)
+		if !ok || n > 0 && ti.translatable() {
+			break
+		}
+		end += ti.inst.Len
+	}
+	if n == 0 {
+		// One that does not decode here, or that the next page has the
+		// end of.
+		n, end = 1, min(off+15, 1<<12)
+	}
+	return n, end
+}
+
+// translate makes the block that starts at pc, whose code is in the
+// physical page mem.
+func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
+	if len(e.code)-e.pos < 64<<10 {
+		e.reset()
+		pg = nil
+		// The page has to be one that may run again.
+		e.xput(pc>>12, mem)
+	}
+	if pg == nil {
+		pg = e.notePage(mem)
+	}
+	off := int(pc & 0xfff)
+	b := &block{off: uint16(off), page: pg}
+	pg.insert(b)
+
+	insts, joined := e.decodeBlock(mem, off, pc&^0xfff+1<<12, pg)
+	for {
+		if len(insts) == 0 {
+			e.stats.Untranslated++
+			var end int
+			b.steps, end = e.ahead(mem, off)
+			b.span = uint16(end - off)
+			return b
+		}
+		t, ok := e.emit(b, insts, mem, joined)
+		if !ok {
+			// An instruction that has no translation after all: the
+			// block ends before it.
+			insts, joined = insts[:t.n], false
+			continue
+		}
+		b.n = t.n
+		b.entry = e.place(t)
+		b.direct += b.entry
+		if last := &insts[len(insts)-1]; last.tail != nil {
+			e.depend(b, last.tail)
+		}
+		e.stats.Blocks++
+		e.stats.Insts += uint64(t.n)
+		return b
+	}
+}
+
 // link makes the branch of exit id go straight to the block at its target,
 // which is in the page of the branch.
 func (e *engine) link(id uint64) {
@@ -806,14 +951,18 @@ func (e *engine) fill(d *exitDesc) uintptr {
 	}
 	host, page := uint64(key(mem)), vpn<<12
 	empty := emptyTag(i)
-	if t.rtag == empty && t.wtag == empty {
-		e.tlbUsed = append(e.tlbUsed, uint32(i))
-	}
+	listed := t.rtag != empty || t.wtag != empty
 	if t.host != host || t.rtag != page {
 		t.rtag, t.wtag, t.host = page, empty, host
 	}
 	if d.write {
 		t.wtag = page
+	}
+	if !listed {
+		e.tlbUsed.add(uint32(i), func(i uint32) bool {
+			t, empty := &e.st.tlb[i], emptyTag(uint64(i))
+			return t.rtag == empty && t.wtag == empty
+		})
 	}
 	return d.resume
 }
@@ -829,14 +978,15 @@ func (e *engine) usable(r *registers) bool {
 // interpreter's, and returns how many it should run before run is called
 // again: none if the caller has to look at the budget and at the pending
 // interrupts first. It keeps left and the count of retired instructions.
+//
+// Only Go raises an interrupt, and translated code does not look for one:
+// one that is pending when Go goes back to it (after a look for a page or
+// for a block) makes its budget none until the next block starts, and the
+// block then leaves for the engine.
 func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	c, st := e.c, e.st
 	r := c.r
 	st.slot[slotBudget] = *left
-	st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.slot[slotZero])))
-	if irq != nil {
-		st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(irq)))
-	}
 	st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
 	st.slot[slotFS], st.slot[slotGS] = r.fsBase, r.gsBase
 	e.load(r)
@@ -844,6 +994,13 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	var last *exitDesc
 	rst := uintptr(unsafe.Pointer(&st.slot[0]))
 	steps = 1
+	holding, held := false, uint64(0) // the budget without the interrupt
+	hold := func() {
+		if !holding && irq != nil && *irq != 0 {
+			holding, held = true, st.slot[slotBudget]
+			st.slot[slotBudget] = 0
+		}
+	}
 	var began time.Time
 	if e.timed {
 		began = time.Now()
@@ -879,17 +1036,18 @@ run:
 					pc = st.slot[slotA]
 				case xChain:
 					e.link(st.slot[slotInfo])
+					hold()
 				case xBudget:
 					e.stats.Why[1]++
 					steps = st.slot[slotBudget]
+					if holding {
+						steps = 0
+					}
 					break run
 				case xStep:
 					e.stats.Why[2]++
 					st.slot[slotBudget] += d.refund
 					steps = uint64(max(d.steps, 1))
-					break run
-				case xIRQ:
-					steps = 0
 					break run
 				}
 				break
@@ -902,8 +1060,10 @@ run:
 				break run
 			}
 			e.stats.Fills++
+			hold()
 		}
 	}
+	st.slot[slotBudget] += held
 
 	if e.timed {
 		e.stats.Code += time.Since(began)
