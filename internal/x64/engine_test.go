@@ -172,6 +172,47 @@ func TestEngineV3Disabled(t *testing.T) {
 	}
 }
 
+func TestEngineBEXTR(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	const src = 0x8123456789abcdef
+	le.PutUint64(m.page[2][:], src)
+	for k, tc := range []struct {
+		vex, modrm byte
+		ctrl, want uint64
+	}{
+		{0x70, 0xc0, 0x2000, 0x89abcdef}, // 32-bit destination also clears the high bits
+		{0x70, 0xc0, 0xff20, 0},          // start at the width
+		{0xf0, 0xc8, 0x2020, 0x81234567}, // destination aliases RCX, the control
+		{0xf0, 0xc0, 0xff3f, 1},          // clamp length at the end of the source
+		{0xf0, 0xc0, 0xff40, 0},
+		{0xf0, 0xc0, 0x003f, 0},        // zero length
+		{0xf0, 0x07, 0x12340808, 0xcd}, // memory source, upper control bits ignored
+	} {
+		at := k * 16
+		copy(m.page[0][at:], []byte{0xc4, 0xe2, tc.vex, 0xf7, tc.modrm, 0xf4})
+		r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = uint64(at), src, tc.ctrl, 0x2000
+		r.flags = 0x202 | cf | of | zf
+		before := c.NativeInstructions
+		ev := run(c, 128)
+		got := r.gpr[tc.modrm>>3&7]
+		if ev != gpf || r.rip != uint64(at+5) || got != tc.want || r.flags&(cf|of|zf) != flag(tc.want == 0, zf) || c.NativeInstructions != before+1 {
+			t.Fatalf("BEXTR %x/%x control %#x: event %d, RIP %#x, got %#x, flags %#x, %d translated",
+				tc.vex, tc.modrm, tc.ctrl, ev, r.rip, got, r.flags, c.NativeInstructions-before)
+		}
+	}
+	// A fault fetching the source precedes changes to the destination or flags.
+	copy(m.page[0][0x100:], []byte{0xc4, 0xe2, 0xf0, 0xf7, 0x07, 0xf4})
+	r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = 0x100, src, 0x0808, 0x5000
+	r.flags = 0x202 | cf | of
+	if ev := run(c, 128); ev != fault || c.addr != 0x5000 || c.access != 0 || r.rip != 0x100 || r.gpr[0] != src || r.flags != 0x202|cf|of {
+		t.Fatalf("faulting BEXTR: event %d at %#x, RIP %#x, RAX %#x, flags %#x", ev, c.addr, r.rip, r.gpr[0], r.flags)
+	}
+}
+
 // Raise an IRQ while the first load in a linked loop fills its TLB entry.
 type irqMemory struct {
 	*testMemory

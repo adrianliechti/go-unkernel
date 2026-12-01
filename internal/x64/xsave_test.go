@@ -105,6 +105,32 @@ func TestV3Features(t *testing.T) {
 	}
 }
 
+func TestFXSaveSoftwareBytes(t *testing.T) {
+	c, m, r := testCPU(t)
+	m.access[3] = 3
+	r.ymm[15][15] = 0x5a
+	for _, code := range [][]byte{{0x0f, 0xae, 0x07}, {0x48, 0x0f, 0xae, 0x07}} { // fxsave and fxsave64 [rdi]
+		copy(m.page[0][:], code)
+		for _, at := range []uint64{0x2200, 0x2e20, 0x2f00} {
+			for off := uint64(0); off < 512; off++ {
+				va := at + off
+				m.page[va>>12][va&4095] = byte(off)
+			}
+			r.rip, r.gpr[7] = 0, at
+			if ev := run(c, 1); ev != budget || m.page[(at+415)>>12][(at+415)&4095] != 0x5a {
+				t.Fatalf("%x at %#x: event %d, XMM15 was not saved", code, at, ev)
+			}
+			for off := uint64(464); off < 512; off++ {
+				va := at + off
+				if got := m.page[va>>12][va&4095]; got != byte(off) {
+					t.Errorf("%x at %#x: software byte %d = %#x, want %#x", code, at, off, got, byte(off))
+					break
+				}
+			}
+		}
+	}
+}
+
 // TestXSaveAgainstEPYC runs what testdata/xsaveprobe.c ran on an AMD EPYC
 // and compares with what it printed, testdata/xsave_epyc.txt: XSAVE,
 // XSAVEOPT and XSAVEC of every subset of the components from states in

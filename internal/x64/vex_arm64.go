@@ -124,7 +124,7 @@ func (t *translator) vexOperand(a x.Arg, wide bool, lo, hi uint32, size int, ali
 // interpreter does not run yet has none either.
 func vexArm64(i *x.Inst) bool {
 	switch i.Op {
-	case opANDN, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opRORX, opSARX, opSHLX, opSHRX:
+	case opANDN, opBEXTR, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opRORX, opSARX, opSHLX, opSHRX:
 		return true
 	}
 	if !isVEX(i) || !vexInterpreted(i.Op) {
@@ -1667,7 +1667,7 @@ func (t *translator) vexLanes(i *x.Inst, f sseForm) bool {
 }
 
 // bmi translates the instructions of BMI1 and BMI2 that the host has an
-// instruction or a few for: all but BEXTR, PDEP and PEXT. Those that set
+// instruction or a few for: all but PDEP and PEXT. Those that set
 // flags set them only where something reads them, as the interpreter
 // does: the sign and zero of the result, a carry of their own, no
 // overflow, and PF and AF clear.
@@ -1682,7 +1682,7 @@ func (t *translator) bmi(i *x.Inst) bool {
 	// The operand in ModRM.rm, which may be memory.
 	rm := a[2]
 	switch i.Op {
-	case opBLSI, opBLSMSK, opBLSR, opRORX, opSARX, opSHLX, opSHRX, opBZHI:
+	case opBEXTR, opBLSI, opBLSMSK, opBLSR, opRORX, opSARX, opSHLX, opSHRX, opBZHI:
 		rm = a[1]
 	}
 	src, ok := t.value(rm, n, hT0)
@@ -1714,21 +1714,31 @@ func (t *translator) bmi(i *x.Inst) bool {
 		t.rrr(opSUBS, wide, zr, src, zr)
 		t.cset(hT1, cEQ)
 		ownCarry = true
-	case opBZHI:
-		// All of it from a count of the width on, else the bits below
-		// the count.
+	case opBEXTR, opBZHI:
 		v, _, _, ok := gpr(a[2].(x.Reg))
 		if !ok {
 			return false
 		}
-		t.ubfx(true, hT1, v, 0, 8)
+		t.ubfx(false, hT1, v, 0, 8)
+		if i.Op == opBEXTR {
+			// Shift out the start bits. A start at or past the width
+			// yields zero even though the host's shift count wraps.
+			t.shiftv(1, wide, hT0, src, hT1)
+			t.addsImm(false, true, zr, hT1, w)
+			t.csel(wide, hT0, hT0, zr, cLO)
+			src = hT0
+			t.ubfx(false, hT1, v, 8, 8) // length
+		}
+		// Keep the low count bits, or all of them for count >= width.
 		t.movImm(hA, ^uint64(0))
 		t.shiftv(0, wide, hA, hA, hT1)
 		t.rrr(opBIC, wide, hT2, src, hA)
 		t.addsImm(true, true, zr, hT1, w)
 		t.csel(wide, hT2, src, hT2, cHS)
-		t.cset(hT1, cHS)
-		ownCarry = true
+		if i.Op == opBZHI {
+			t.cset(hT1, cHS)
+			ownCarry = true
+		}
 	case opSARX, opSHLX, opSHRX:
 		v, _, _, ok := gpr(a[2].(x.Reg))
 		if !ok {

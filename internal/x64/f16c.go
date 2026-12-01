@@ -1,6 +1,8 @@
 package x64
 
 import (
+	"math"
+
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -44,24 +46,30 @@ func (c *CPU) vexHalf() bool {
 	return c.vwrite(a[0], out)
 }
 
+// The IEEE exponent biases differ by 112, at bit 23 in a single.
+const halfBiasOffset = (127 - 15) << 23
+
 // fromHalf is a half as a single, and the exceptions that it raises: a
 // NaN that signals is an invalid operation and becomes quiet.
 func (c *CPU) fromHalf(h uint64) (uint64, uint32) {
 	f := halfFormat
 	sign := h & f.sign() << 16
+	mag := h &^ f.sign()
 	switch {
-	case f.nan(h):
+	case mag < 0x400:
+		// Every half subnormal is an exact multiple of 2^-24.
+		return sign | uint64(math.Float32bits(float32(mag)*0x1p-24)), 0
+	case mag < f.exponent():
+		return sign | (mag<<13 + halfBiasOffset), 0
+	case mag == f.exponent():
+		return sign | singleFormat.exponent(), 0
+	default:
 		status := uint32(0)
 		if h&f.quiet() == 0 {
 			status = invalidFlag
 		}
 		return sign | singleFormat.exponent() | singleFormat.quiet() | (h&(f.quiet()<<1-1))<<13, status
-	case f.inf(h):
-		return sign | singleFormat.exponent(), 0
-	case f.zero(h):
-		return sign, 0
 	}
-	return singleFormat.encode(f.value(h)), 0
 }
 
 // toHalf is a single as a half rounded as mode says, and the exceptions
@@ -70,6 +78,22 @@ func (c *CPU) fromHalf(h uint64) (uint64, uint32) {
 func (c *CPU) toHalf(v uint64, mode uint32) (uint64, uint32) {
 	f, h := singleFormat, halfFormat
 	sign := v & f.sign() >> 16
+	mag := v &^ f.sign()
+	if mag >= 0x38800000 && mag <= 0x477fe000 { // 2^-14 through 65504, both normal in half precision
+		result := (mag - halfBiasOffset) >> 13
+		tail := mag & 0x1fff
+		if tail == 0 {
+			return sign | result, 0
+		}
+		increment := mode == 1 && sign != 0 || mode == 2 && sign == 0
+		if mode == 0 { // nearest, ties to even
+			increment = tail > 0x1000 || tail == 0x1000 && result&1 != 0
+		}
+		if increment {
+			result++
+		}
+		return sign | result, precisionFlag
+	}
 	mx := c.r.mxcsr
 	switch {
 	case f.nan(v):

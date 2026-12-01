@@ -19,8 +19,14 @@ func (c *CPU) fxstate(op x.Op, m x.Mem) {
 	var image [512]byte
 	wide := op == x.FXSAVE64 || op == x.FXRSTOR64
 	if op == x.FXSAVE || op == x.FXSAVE64 {
+		first, second, ok := c.xarea(va, len(image), 1)
+		if !ok {
+			return
+		}
 		c.fxSave(image[:], wide, true, true, true)
-		c.transfer(va, image[:], true)
+		state := image[:464] // bytes 464 through 511 belong to software
+		n := copy(first, state)
+		copy(second, state[n:])
 		return
 	}
 	if !c.transfer(va, image[:], false) {

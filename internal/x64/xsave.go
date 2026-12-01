@@ -243,23 +243,28 @@ func (c *CPU) xstate() bool {
 	if rfbm&4 != 0 {
 		n = xsaveSize
 	}
-	var image [xsaveSize]byte
-	area := image[:n]
-	switch i.Op {
-	case x.XRSTOR, x.XRSTOR64:
-		first, second, ok := c.xarea(va, n, 0)
-		if !ok {
-			return true
-		}
-		copy(area[copy(area, first):], second)
-		c.xrstor(area, rfbm, xcr0, wide)
-		return true
+	restore := i.Op == x.XRSTOR || i.Op == x.XRSTOR64
+	access := uint32(1)
+	if restore {
+		access = 0
 	}
-	first, second, ok := c.xarea(va, n, 1)
+	first, second, ok := c.xarea(va, n, access)
 	if !ok {
 		return true
 	}
-	copy(area[copy(area, first):], second)
+	area := first
+	if second != nil {
+		// The state helpers need one contiguous image. Keep the original
+		// bytes for the components and header fields a save skips.
+		var image [xsaveSize]byte
+		area = image[:n]
+		copy(area, first)
+		copy(area[len(first):], second)
+	}
+	if restore {
+		c.xrstor(area, rfbm, xcr0, wide)
+		return true
+	}
 	used := c.xinuse()
 	header := area[xsaveHeader:]
 	switch i.Op {
@@ -287,7 +292,10 @@ func (c *CPU) xstate() bool {
 		}
 		le.PutUint64(header, le.Uint64(header)&^rfbm|used&rfbm)
 	}
-	copy(second, area[copy(first, area):])
+	if second != nil {
+		copy(first, area)
+		copy(second, area[len(first):])
+	}
 	return true
 }
 
