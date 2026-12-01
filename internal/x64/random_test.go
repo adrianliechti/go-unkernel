@@ -531,7 +531,13 @@ func (p *randomProgram) integer() (undefined uint64) {
 				p.b = append(p.b, 0x40|rex)
 			}
 			p.b = append(p.b, 0x0f, 0xc8|byte(r.reg)&7)
-		} else if p.chance(50) {
+			return
+		}
+		if p.chance(25) { // MOVBE of 16 bits, which BSWAP has not
+			w = 2
+			prefix, wide, _ = sized(w)
+		}
+		if p.chance(50) {
 			p.put(prefix, wide, []byte{0x0f, 0x38, 0xf0}, p.register(w, true, false), p.memory(w, 1, false), nil)
 		} else {
 			p.put(prefix, wide, []byte{0x0f, 0x38, 0xf1}, p.register(w, false, false), p.memory(w, 1, false), nil)

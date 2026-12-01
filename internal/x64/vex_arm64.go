@@ -61,10 +61,14 @@ func (t *translator) upper(load bool, v, n uint32) {
 	}
 }
 
-// clearUpper makes the upper half of YMM register n zeros.
+// clearUpper makes the upper half of YMM register n zeros, the last that
+// an instruction does, which leaves vY7 free. It is one store of 16 bytes:
+// the next instruction of 256 bits may load them, and the processor
+// forwards the bytes of one store to a load but has to wait until two
+// stores reach the cache.
 func (t *translator) clearUpper(n uint32) {
-	t.store(8, zr, hT2, upperAt(n))
-	t.store(8, zr, hT2, upperAt(n)+8)
+	t.emit(0x6f00e400 | vY7) // MOVI: zeros
+	t.upper(false, vY7, n)
 }
 
 // pairq loads or stores two vectors at the host's address of the bytes

@@ -49,6 +49,22 @@ func TestVEXSnippetMixedWithSSE(t *testing.T) {
 		66 0f d4 f1  c4 e3 fd 00 fe 4e  c5 fc 77  c5 45 74 c6`, 0)
 }
 
+// VZEROUPPER in other blocks than the instructions of 256 bits before it,
+// which an ARM64 host keeps track of (slotUpper): the first starts with the
+// upper half that the last block of the round before left in YMM10, a loop
+// writes one again and again, and a block of VEX instructions writes none.
+// Each VZEROUPPER is followed by a store of a register it cleared, which
+// nothing writes again before.
+func TestVEXSnippetUpperAcrossBlocks(t *testing.T) {
+	withV3(t)
+	snippet(t, 0, `
+		c5 f8 77  c5 7e 7f 92 00 01 00 00  c4 e2 7d 78 d9  b9 03 00 00 00
+		c5 e5 fc fb  c5 d9 ef e4  ff c9  75 f4
+		c5 f8 77  c5 fe 7f 9a 20 01 00 00  c5 fe 7f ba 40 01 00 00  c4 e2 7d 78 e1  c5 d9 ef e4  b9 02 00 00 00
+		c5 c9 ef f6  c5 f8 77  c5 fe 7f a2 60 01 00 00  ff c9  75 ed
+		48 8d 05 02 00 00 00  ff e0  c4 62 7d 78 d1`, false, false, 0)
+}
+
 // The moves that want their operand aligned, and one that is not.
 func TestVEXSnippetAligned(t *testing.T) {
 	vexSnippet(t, `c5 fc 28 42 20  c5 fd 7f 42 40  c5 fd e7 4a 60  c5 f9 6f 52 10`, 0)

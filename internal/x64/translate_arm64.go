@@ -886,6 +886,64 @@ func (t *translator) move(i *x.Inst) bool {
 	return true
 }
 
+// movbe translates MOVBE: a load or a store of 2, 4 or 8 bytes in the
+// other order. glibc's memcmp for AVX2 takes it for every short compare.
+func (t *translator) movbe(i *x.Inst) bool {
+	dst, src := i.Args[0], i.Args[1]
+	n := widthOf(i, dst)
+	if n != 2 && n != 4 && n != 8 {
+		return false
+	}
+	// REV16, REV of 32 bits and REV of 64 bits.
+	rev := func(d, s uint32) {
+		switch n {
+		case 2:
+			t.emit(0x5ac00400 | s<<5 | d)
+		case 4:
+			t.emit(0x5ac00800 | s<<5 | d)
+		default:
+			t.emit(0xdac00c00 | s<<5 | d)
+		}
+	}
+	if m, ok := dst.(x.Mem); ok {
+		v, ok := t.value(src, n, hT0)
+		if !ok {
+			return false
+		}
+		rev(hT0, v)
+		va, ok := t.ea(m)
+		if !ok {
+			return false
+		}
+		t.lookup(va, n, true, false)
+		t.storex(n, hT0, t.page, hOff)
+		return true
+	}
+	m, isMem := src.(x.Mem)
+	r, isReg := dst.(x.Reg)
+	if !isMem || !isReg {
+		return false
+	}
+	g, w, high, ok := gpr(r)
+	if !ok || w != n || high {
+		return false
+	}
+	va, ok := t.ea(m)
+	if !ok {
+		return false
+	}
+	t.lookup(va, n, false, false)
+	if n == 2 {
+		t.loadx(2, hT0, t.page, hOff)
+		rev(hT0, hT0)
+		t.bfi(g, hT0, 0, 16)
+		return true
+	}
+	t.loadx(n, g, t.page, hOff)
+	rev(g, g)
+	return true
+}
+
 // extend translates MOVZX, MOVSX and MOVSXD.
 func (t *translator) extend(i *x.Inst) bool {
 	dst, src := i.Args[0], i.Args[1]
@@ -2027,6 +2085,8 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		return true, false
 	case x.MOV:
 		return t.move(i), false
+	case x.MOVBE:
+		return t.movbe(i), false
 	case x.MOVZX, x.MOVSX, x.MOVSXD:
 		return t.extend(i), false
 	case x.LEA:
