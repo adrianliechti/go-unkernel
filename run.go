@@ -43,13 +43,6 @@ type wasi struct {
 	next    uint32
 }
 
-const (
-	wasiBadFile = 8
-	wasiFault   = 21
-	wasiInvalid = 28
-	wasiNoEntry = 44
-)
-
 // call runs one function with its arguments in s and returns the errno.
 func (w *wasi) call(name string, s []uint64) uint32 {
 	arg := func(i int) uint32 { return uint32(s[i]) }
@@ -87,11 +80,11 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 			return wasiNoEntry
 		}
 		fd := w.next
-		w.next++
-		w.open[fd] = 0
 		if !w.mem.WriteUint32Le(arg(8), fd) {
 			return wasiFault
 		}
+		w.next++
+		w.open[fd] = 0
 	case "fd_close":
 		delete(w.open, arg(0))
 	case "fd_filestat_get":
@@ -99,6 +92,8 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 		if _, ok := w.open[arg(0)]; ok {
 			stat[16] = 4 // a regular file
 			binary.LittleEndian.PutUint64(stat[32:], uint64(len(w.initrd)))
+		} else if arg(0) == 3 {
+			stat[16] = 3 // a directory
 		} else if arg(0) > 3 {
 			return wasiBadFile
 		} else {
@@ -108,34 +103,49 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 			return wasiFault
 		}
 	case "fd_read", "fd_write":
-		total := uint32(0)
-		for i := range arg(2) {
-			at, ok1 := w.mem.ReadUint32Le(arg(1) + 8*i)
-			n, ok2 := w.mem.ReadUint32Le(arg(1) + 8*i + 4)
-			buf, ok3 := w.mem.Read(at, n)
-			if !ok1 || !ok2 || !ok3 {
-				return wasiFault
-			}
-			pos, file := w.open[arg(0)]
-			switch {
-			case name == "fd_write" && (arg(0) == 1 || arg(0) == 2):
-				if w.console != nil {
-					w.console.Write(buf)
-				}
-				total += n
-			case name == "fd_read" && file:
-				done := copy(buf, w.initrd[min(pos, len(w.initrd)):])
-				w.open[arg(0)] = pos + done
-				total += uint32(done)
-			case name == "fd_read" && arg(0) == 0:
-				// Nothing to read.
-			default:
-				return wasiBadFile
-			}
+		fd := arg(0)
+		pos, file := w.open[fd]
+		write := name == "fd_write"
+		if write && fd != 1 && fd != 2 || !write && fd != 0 && !file {
+			return wasiBadFile
 		}
-		if !w.mem.WriteUint32Le(arg(3), total) {
+		vec, ok := w.mem.records(arg(1), arg(2), 8)
+		result, valid := w.mem.Read(arg(3), 4)
+		if !ok || !valid {
 			return wasiFault
 		}
+		var total uint32
+		for len(vec) > 0 {
+			buf, ok := w.mem.Read(binary.LittleEndian.Uint32(vec), binary.LittleEndian.Uint32(vec[4:]))
+			vec = vec[8:]
+			if !ok {
+				if total == 0 {
+					return wasiFault
+				}
+				break
+			}
+			var done int
+			var err error
+			switch {
+			case write:
+				done = len(buf)
+				if w.console != nil {
+					done, err = w.console.Write(buf)
+				}
+				if done == 0 && total == 0 && (err != nil || len(buf) != 0) {
+					return wasiIO
+				}
+			case file:
+				done = copy(buf, w.initrd[pos:])
+				pos += done
+				w.open[fd] = pos
+			}
+			total += uint32(done)
+			if done < len(buf) || err != nil {
+				break
+			}
+		}
+		binary.LittleEndian.PutUint32(result, total)
 	case "random_get":
 		buf, ok := w.mem.Read(arg(0), arg(1))
 		if !ok {
@@ -171,6 +181,10 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	disks, err := prepareDisks(c.Disks)
+	if err != nil {
+		return err
+	}
 	reserved, err := jitmem.Reserve(guestReserve)
 	if err != nil {
 		return fmt.Errorf("guest memory: %w", err)
@@ -180,7 +194,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:guestBytes])
-	m := &machine{mem: mem, net: c.Network, disks: c.Disks, unsynced: make([]bool, len(c.Disks)), boot: time.Now(), finished: make(chan error, 1)}
+	m := &machine{mem: mem, net: c.Network, disks: disks, unsynced: make([]bool, len(disks)), boot: time.Now(), finished: make(chan error, 1)}
 	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", "console=hvc0 rdinit=/init quiet"},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
@@ -290,11 +304,7 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest CPU: %w", err)
 	}
 	defer tier.close()
-	var imports func(module, name string, ft wasm.FuncType) wasm.HostFunc
-	resolve := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
-		return timed(name, imports(module, name, ft))
-	}
-	imports = func(module, name string, ft wasm.FuncType) wasm.HostFunc {
+	imports := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
 		if module != "unkernel" && module != "wasi_snapshot_preview1" {
 			return nil
 		}
@@ -394,6 +404,9 @@ func Run(parent context.Context, c Config) error {
 		}}
 	}
 
+	resolve := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
+		return timed(name, imports(module, name, ft))
+	}
 	inst, err = wasm.Instantiate(mod, wasm.Options{Memory: mem, Import: resolve, Hooks: hooks})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)

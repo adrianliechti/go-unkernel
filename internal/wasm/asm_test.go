@@ -35,7 +35,14 @@ func section(id byte, content []byte) []byte {
 func name(s string) []byte { return cat(leb(uint64(len(s))), []byte(s)) }
 
 func sig(params, results []ValType) []byte {
-	return cat([]byte{0x60}, leb(uint64(len(params))), valBytes(params), leb(uint64(len(results))), valBytes(results))
+	b := []byte{0x60}
+	for _, types := range [][]ValType{params, results} {
+		b = binary.AppendUvarint(b, uint64(len(types)))
+		for _, t := range types {
+			b = append(b, byte(t))
+		}
+	}
+	return b
 }
 
 // A tfunc is a function of a test module.

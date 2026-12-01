@@ -121,7 +121,7 @@ func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 		f.Close()
 		return roomette.Disk{}, err
 	}
-	return roomette.Disk{File: f, Size: (info.Size() + 511) &^ 511, ReadOnly: readOnly}, nil
+	return roomette.Disk{File: f, Size: info.Size(), ReadOnly: readOnly}, nil
 }
 
 // This example pins its optional root disk independently of the kernel.

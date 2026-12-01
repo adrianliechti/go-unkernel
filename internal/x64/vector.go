@@ -8,6 +8,13 @@ import (
 
 type vector [16]byte
 
+func vectorSize(dst x.Arg) int {
+	if r, ok := dst.(x.Reg); ok && r >= x.M0 && r <= x.M7 {
+		return 8
+	}
+	return 16
+}
+
 func (c *CPU) getVector(a x.Arg, n int) (v vector, ok bool) {
 	switch t := a.(type) {
 	case x.Reg:
@@ -24,7 +31,8 @@ func (c *CPU) getVector(a x.Arg, n int) (v vector, ok bool) {
 			return v, true
 		}
 	case x.Mem:
-		return v, c.transfer(c.address(t, true), v[:n], false)
+		ok = c.transfer(c.address(t, true), v[:n], false)
+		return v, ok
 	}
 	return v, false
 }
@@ -32,9 +40,15 @@ func (c *CPU) getVector(a x.Arg, n int) (v vector, ok bool) {
 // Legacy packed arithmetic with a 128-bit memory operand requires natural
 // alignment. Scalar, MMX and explicitly unaligned instructions differ.
 func (c *CPU) alignedVector(a x.Arg, n int) (vector, bool) {
-	if m, ok := a.(x.Mem); ok && n == 16 && c.address(m, true)&15 != 0 {
-		c.event, c.addr = gpf, c.r.rip
-		return vector{}, false
+	if m, ok := a.(x.Mem); ok {
+		// Some packed instructions read only part of a register from memory.
+		if c.inst.MemBytes > 0 {
+			n = min(n, c.inst.MemBytes)
+		}
+		if n == 16 && c.address(m, true)&15 != 0 {
+			c.event, c.addr = gpf, c.r.rip
+			return vector{}, false
+		}
 	}
 	return c.getVector(a, n)
 }
@@ -96,7 +110,10 @@ func (c *CPU) vector() bool {
 	switch op {
 	case x.PMULUDQ, x.PMULHW, x.PMULHUW, x.PMADDWD, x.PSADBW, x.PAVGB, x.PAVGW,
 		x.PACKUSWB, x.PACKSSWB, x.PACKSSDW, x.PADDSB, x.PADDSW, x.PADDUSB, x.PADDUSW,
-		x.PSUBSB, x.PSUBSW, x.PSUBUSB, x.PSUBUSW, x.RCPPS, x.RCPSS, x.RSQRTPS, x.RSQRTSS:
+		x.PSUBSB, x.PSUBSW, x.PSUBUSB, x.PSUBUSW, x.RCPPS, x.RCPSS, x.RSQRTPS, x.RSQRTSS,
+		x.PXOR, x.XORPD, x.XORPS, x.PAND, x.ANDPD, x.ANDPS, x.POR, x.ORPD, x.ORPS, x.PANDN, x.ANDNPD, x.ANDNPS,
+		x.PUNPCKLBW, x.PUNPCKHBW, x.PUNPCKLWD, x.PUNPCKHWD, x.PUNPCKLDQ, x.PUNPCKHDQ, x.PUNPCKLQDQ, x.PUNPCKHQDQ, x.UNPCKLPD, x.UNPCKHPD, x.UNPCKLPS, x.UNPCKHPS,
+		x.PADDB, x.PADDW, x.PADDD, x.PADDQ, x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ, x.PCMPEQB, x.PCMPEQW, x.PCMPEQD, x.PCMPGTB, x.PCMPGTW, x.PCMPGTD, x.PMINUB, x.PMAXUB, x.PMINSW, x.PMAXSW, x.PMULLW:
 		return c.packed()
 	case x.FXSAVE, x.FXSAVE64, x.FXRSTOR, x.FXRSTOR64:
 		c.fxstate(op, a.(x.Mem))
@@ -119,7 +136,7 @@ func (c *CPU) vector() bool {
 	case x.STMXCSR:
 		c.write(a, 4, uint64(c.r.mxcsr))
 		return true
-	case x.MOVAPS, x.MOVAPD, x.MOVDQA:
+	case x.MOVAPS, x.MOVAPD, x.MOVDQA, x.MOVNTDQ, x.MOVNTPS, x.MOVNTPD:
 		for _, arg := range []x.Arg{a, b} {
 			if m, ok := arg.(x.Mem); ok && c.address(m, true)&15 != 0 {
 				c.event, c.addr = gpf, c.r.rip
@@ -127,9 +144,9 @@ func (c *CPU) vector() bool {
 			}
 		}
 		fallthrough
-	case x.MOVUPS, x.MOVUPD, x.MOVDQU, x.MOVNTDQ, x.MOVNTPS, x.MOVNTPD:
+	case x.MOVUPS, x.MOVUPD, x.MOVDQU:
 		v, ok := c.getVector(b, 16)
-		return (ok && c.putVector(a, v, 16)) || c.event != running
+		return ok && c.putVector(a, v, 16)
 	case x.MOVD, x.MOVQ, x.MOVSS, x.MOVSD_XMM:
 		n := 8
 		if op == x.MOVD || op == x.MOVSS {
@@ -137,7 +154,7 @@ func (c *CPU) vector() bool {
 		}
 		v, ok := c.getVector(b, n)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		if r, ok := a.(x.Reg); ok && r >= x.X0 && r <= x.X15 {
 			_, mem := b.(x.Mem)
@@ -169,7 +186,7 @@ func (c *CPU) vector() bool {
 		}
 		v, ok := c.getVector(b, size)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		copy(d[o:o+8], v[s:s+8])
 		return c.putVector(a, d, 16)
@@ -178,9 +195,9 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		v, ok := c.getVector(b, 16)
+		v, ok := c.alignedVector(b, 16)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		n := 8
 		switch op {
@@ -223,9 +240,9 @@ func (c *CPU) vector() bool {
 		case x.CVTPD2DQ, x.CVTTPD2DQ, x.CVTPD2PS:
 			n, count = 8, 2
 		}
-		v, ok := c.getVector(b, n*count)
+		v, ok := c.alignedVector(b, n*count)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		var out vector
 		for j := range count {
@@ -258,10 +275,7 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		index := int(c.read(c.inst.Args[2], 1)) & 7
-		if r, ok := a.(x.Reg); ok && r >= x.M0 && r <= x.M7 {
-			index &= 3
-		}
+		index := int(c.read(c.inst.Args[2], 1)) & (vectorSize(a)/2 - 1)
 		le.PutUint16(d[2*index:], uint16(c.read(b, 2)))
 		return c.putVector(a, d, 16)
 	case x.PEXTRW:
@@ -270,18 +284,15 @@ func (c *CPU) vector() bool {
 		}
 		v, ok := c.getVector(b, 16)
 		if !ok {
-			return c.event != running
+			return false
 		}
-		index := int(c.read(c.inst.Args[2], 1)) & 7
-		if r, ok := b.(x.Reg); ok && r >= x.M0 && r <= x.M7 {
-			index &= 3
-		}
+		index := int(c.read(c.inst.Args[2], 1)) & (vectorSize(b)/2 - 1)
 		c.write(a, c.width(a), uint64(le.Uint16(v[2*index:])))
 		return true
 	case x.PMOVMSKB, x.MOVMSKPD, x.MOVMSKPS:
 		v, ok := c.getVector(b, 16)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		n := 1
 		if op == x.MOVMSKPD {
@@ -299,9 +310,9 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		v, ok := c.getVector(b, 16)
+		v, ok := c.alignedVector(b, 16)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		var out vector
 		imm := int(c.read(c.inst.Args[2], 1))
@@ -318,10 +329,11 @@ func (c *CPU) vector() bool {
 			}
 		}
 		return c.putVector(a, out, 16)
-	case x.PSHUFD, x.PSHUFLW, x.PSHUFHW:
-		v, ok := c.getVector(b, 16)
+	case x.PSHUFD, x.PSHUFLW, x.PSHUFHW, x.PSHUFW:
+		size := vectorSize(a)
+		v, ok := c.alignedVector(b, size)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		result := v
 		n, off := 4, 0
@@ -336,9 +348,10 @@ func (c *CPU) vector() bool {
 			src := off + n*int((imm>>(2*j))&3)
 			copy(result[off+j*n:off+(j+1)*n], v[src:src+n])
 		}
-		return c.putVector(a, result, 16)
+		return c.putVector(a, result, size)
 	case x.PSLLW, x.PSLLD, x.PSLLQ, x.PSRLW, x.PSRLD, x.PSRLQ, x.PSRAW, x.PSRAD:
-		d, ok := c.getVector(a, 16)
+		size := vectorSize(a)
+		d, ok := c.getVector(a, size)
 		if !ok {
 			return false
 		}
@@ -346,9 +359,9 @@ func (c *CPU) vector() bool {
 		if imm, ok := b.(x.Imm); ok {
 			count = uint64(imm)
 		} else {
-			v, ok := c.getVector(b, 16)
+			v, ok := c.alignedVector(b, size)
 			if !ok {
-				return c.event != running
+				return false
 			}
 			count = le.Uint64(v[:])
 		}
@@ -359,7 +372,7 @@ func (c *CPU) vector() bool {
 		case x.PSLLQ, x.PSRLQ:
 			n = 8
 		}
-		for j := 0; j < 16; j += n {
+		for j := 0; j < size; j += n {
 			v := lane(d[j:], n)
 			switch op {
 			case x.PSLLW, x.PSLLD, x.PSLLQ:
@@ -371,7 +384,7 @@ func (c *CPU) vector() bool {
 			}
 			setLane(d[j:], n, v)
 		}
-		return c.putVector(a, d, 16)
+		return c.putVector(a, d, size)
 	case x.PSLLDQ, x.PSRLDQ:
 		d, ok := c.getVector(a, 16)
 		if !ok {
@@ -385,100 +398,6 @@ func (c *CPU) vector() bool {
 			copy(v[:16-k], d[k:])
 		}
 		return c.putVector(a, v, 16)
-	case x.PXOR, x.XORPD, x.XORPS, x.PAND, x.ANDPD, x.ANDPS, x.POR, x.ORPD, x.ORPS, x.PANDN, x.ANDNPD, x.ANDNPS:
-		d, ok := c.getVector(a, 16)
-		if !ok {
-			return false
-		}
-		v, ok := c.getVector(b, 16)
-		if !ok {
-			return c.event != running
-		}
-		for j := range d {
-			switch op {
-			case x.PXOR, x.XORPD, x.XORPS:
-				d[j] ^= v[j]
-			case x.PAND, x.ANDPD, x.ANDPS:
-				d[j] &= v[j]
-			case x.POR, x.ORPD, x.ORPS:
-				d[j] |= v[j]
-			default:
-				d[j] = ^d[j] & v[j]
-			}
-		}
-		return c.putVector(a, d, 16)
-	case x.PUNPCKLBW, x.PUNPCKHBW, x.PUNPCKLWD, x.PUNPCKHWD, x.PUNPCKLDQ, x.PUNPCKHDQ, x.PUNPCKLQDQ, x.PUNPCKHQDQ, x.UNPCKLPD, x.UNPCKHPD, x.UNPCKLPS, x.UNPCKHPS:
-		d, ok := c.getVector(a, 16)
-		if !ok {
-			return false
-		}
-		v, ok := c.getVector(b, 16)
-		if !ok {
-			return c.event != running
-		}
-		n, off := 1, 0
-		switch op {
-		case x.PUNPCKLWD, x.PUNPCKHWD:
-			n = 2
-		case x.PUNPCKLDQ, x.PUNPCKHDQ, x.UNPCKLPS, x.UNPCKHPS:
-			n = 4
-		case x.PUNPCKLQDQ, x.PUNPCKHQDQ, x.UNPCKLPD, x.UNPCKHPD:
-			n = 8
-		}
-		switch op {
-		case x.PUNPCKHBW, x.PUNPCKHWD, x.PUNPCKHDQ, x.PUNPCKHQDQ, x.UNPCKHPD, x.UNPCKHPS:
-			off = 8
-		}
-		var out vector
-		for j := 0; j < 8; j += n {
-			copy(out[2*j:2*j+n], d[off+j:])
-			copy(out[2*j+n:2*j+2*n], v[off+j:])
-		}
-		return c.putVector(a, out, 16)
-	case x.PADDB, x.PADDW, x.PADDD, x.PADDQ, x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ, x.PCMPEQB, x.PCMPEQW, x.PCMPEQD, x.PCMPGTB, x.PCMPGTW, x.PCMPGTD, x.PMINUB, x.PMAXUB, x.PMINSW, x.PMAXSW, x.PMULLW:
-		d, ok := c.getVector(a, 16)
-		if !ok {
-			return false
-		}
-		v, ok := c.getVector(b, 16)
-		if !ok {
-			return c.event != running
-		}
-		n := 1
-		switch op {
-		case x.PADDW, x.PSUBW, x.PCMPEQW, x.PCMPGTW, x.PMINSW, x.PMAXSW, x.PMULLW:
-			n = 2
-		case x.PADDD, x.PSUBD, x.PCMPEQD, x.PCMPGTD:
-			n = 4
-		case x.PADDQ, x.PSUBQ:
-			n = 8
-		}
-		for j := 0; j < 16; j += n {
-			l, r := lane(d[j:], n), lane(v[j:], n)
-			var z uint64
-			switch op {
-			case x.PADDB, x.PADDW, x.PADDD, x.PADDQ:
-				z = l + r
-			case x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ:
-				z = l - r
-			case x.PCMPEQB, x.PCMPEQW, x.PCMPEQD:
-				z = flag(l == r, mask(n))
-			case x.PCMPGTB, x.PCMPGTW, x.PCMPGTD:
-				z = flag(signed(l, n) > signed(r, n), mask(n))
-			case x.PMINUB:
-				z = min(l, r)
-			case x.PMAXUB:
-				z = max(l, r)
-			case x.PMINSW:
-				z = uint64(min(signed(l, n), signed(r, n)))
-			case x.PMAXSW:
-				z = uint64(max(signed(l, n), signed(r, n)))
-			case x.PMULLW:
-				z = l * r
-			}
-			setLane(d[j:], n, z)
-		}
-		return c.putVector(a, d, 16)
 	case x.CMPSS, x.CMPSD_XMM, x.CMPPS, x.CMPPD:
 		n, total := 4, 16
 		if op == x.CMPPD || op == x.CMPSD_XMM {
@@ -491,9 +410,9 @@ func (c *CPU) vector() bool {
 		if !ok {
 			return false
 		}
-		v, ok := c.getVector(b, total)
+		v, ok := c.alignedVector(b, total)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		predicate := c.read(c.inst.Args[2], 1) & 7
 		for i := 0; i < total; i += n {
@@ -531,7 +450,7 @@ func (c *CPU) vector() bool {
 		}
 		v, ok := c.getVector(b, n)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		l, r := floating(d[:], n), floating(v[:], n)
 		f := flag(l < r, cf) | flag(l == r, zf)

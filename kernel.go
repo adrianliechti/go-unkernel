@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -23,30 +24,29 @@ type Config struct {
 	Network   *Network
 }
 
+const (
+	wasiBadFile = 8
+	wasiFault   = 21
+	wasiInvalid = 28
+	wasiIO      = 29
+	wasiNoEntry = 44
+)
+
 // ram is the guest's memory. A read or write outside it reports false.
 type ram []byte
 
 func (r ram) in(offset, n uint32) bool { return uint64(offset)+uint64(n) <= uint64(len(r)) }
 
 func (r ram) Read(offset, n uint32) ([]byte, bool) {
-	if !r.in(offset, n) {
+	return r.records(offset, n, 1)
+}
+
+func (r ram) records(offset, count, stride uint32) ([]byte, bool) {
+	end := uint64(offset) + uint64(count)*uint64(stride)
+	if end > uint64(len(r)) {
 		return nil, false
 	}
-	return r[offset : offset+n : offset+n], true
-}
-
-func (r ram) ReadUint8(offset uint32) (byte, bool) {
-	if !r.in(offset, 1) {
-		return 0, false
-	}
-	return r[offset], true
-}
-
-func (r ram) ReadUint16Le(offset uint32) (uint16, bool) {
-	if !r.in(offset, 2) {
-		return 0, false
-	}
-	return binary.LittleEndian.Uint16(r[offset:]), true
+	return r[offset:end:end], true
 }
 
 func (r ram) ReadUint32Le(offset uint32) (uint32, bool) {
@@ -54,13 +54,6 @@ func (r ram) ReadUint32Le(offset uint32) (uint32, bool) {
 		return 0, false
 	}
 	return binary.LittleEndian.Uint32(r[offset:]), true
-}
-
-func (r ram) ReadUint64Le(offset uint32) (uint64, bool) {
-	if !r.in(offset, 8) {
-		return 0, false
-	}
-	return binary.LittleEndian.Uint64(r[offset:]), true
 }
 
 func (r ram) Write(offset uint32, v []byte) bool {
@@ -143,31 +136,35 @@ func (m *machine) device(name string, s []uint64) {
 // poll_oneoff is the kernel idle loop. A device interrupt wakes it even
 // when the requested clock timeout has not expired.
 func (m *machine) poll(ctx context.Context, subs, events, n, count uint32) uint32 {
-	var clock uint32
-	var shortest time.Duration = 1<<63 - 1
-	for i := range n {
-		p := subs + i*48
-		tag, _ := m.mem.ReadUint8(p + 8)
-		if tag != 0 {
+	if n == 0 {
+		return wasiInvalid
+	}
+	subscriptions, ok := m.mem.records(subs, n, 48)
+	event, valid := m.mem.Read(events, 32)
+	if !ok || !valid || !m.mem.WriteUint32Le(count, 0) {
+		return wasiFault
+	}
+	var clock []byte
+	shortest := time.Duration(math.MaxInt64)
+	for len(subscriptions) > 0 {
+		sub := subscriptions[:48]
+		subscriptions = subscriptions[48:]
+		if sub[8] != 0 {
 			continue
 		}
-		t, _ := m.mem.ReadUint64Le(p + 24)
-		flags, _ := m.mem.ReadUint16Le(p + 40)
-		delay := time.Duration(t)
-		if flags&1 != 0 {
-			id, _ := m.mem.ReadUint32Le(p + 16)
-			if id == 0 {
-				delay -= time.Duration(time.Now().UnixNano())
-			} else {
-				delay -= time.Since(m.boot)
+		ns := binary.LittleEndian.Uint64(sub[24:])
+		if binary.LittleEndian.Uint16(sub[40:])&1 != 0 {
+			now := uint64(time.Since(m.boot))
+			if binary.LittleEndian.Uint32(sub[16:]) == 0 {
+				now = uint64(time.Now().UnixNano())
 			}
+			ns -= min(ns, now)
 		}
+		delay := time.Duration(min(ns, math.MaxInt64))
 		if delay <= shortest {
-			shortest = delay
-			clock = p
+			shortest, clock = delay, sub
 		}
 	}
-	m.mem.WriteUint32Le(count, 0)
 	var notify <-chan struct{}
 	if m.net != nil {
 		if len(m.net.peek()) > 0 {
@@ -188,10 +185,9 @@ func (m *machine) poll(ctx context.Context, subs, events, n, count uint32) uint3
 		case <-t.C:
 		}
 	}
-	if clock != 0 {
-		data, _ := m.mem.ReadUint64Le(clock)
-		m.mem.Write(events, make([]byte, 32))
-		m.mem.WriteUint64Le(events, data)
+	if clock != nil {
+		copy(event, clock[:8]) // userdata
+		clear(event[8:])
 		m.mem.WriteUint32Le(count, 1)
 	}
 	return 0

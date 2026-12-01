@@ -67,6 +67,24 @@ type engine struct {
 	stats     Stats
 	stubSize  int
 	codePages map[*byte]bool
+
+	// The address space that the page table and the links describe, and
+	// the guest pages, by a hash of their number, that a block was linked
+	// for in this epoch.
+	base, pgd uint64
+	ran       [1 << 10]uint64
+	pageUsed  [1 << armTLBBits]bool
+}
+
+func armRanBit(vpn uint64) (word, bit uint64) {
+	h := (vpn ^ vpn>>16) & (1<<16 - 1)
+	return h >> 6, 1 << (h & 63)
+}
+
+// newEpoch revokes every link: each block is checked again before it runs.
+func (e *engine) newEpoch() {
+	e.state.epoch++
+	clear(e.ran[:])
 }
 
 //go:noescape
@@ -127,34 +145,63 @@ func (e *engine) stored(page []byte) bool {
 func (e *engine) clearPages() {
 	for _, index := range e.usedPages {
 		e.state.pages[index] = [2]armPage{}
+		e.pageUsed[index] = false
 	}
 	e.usedPages = e.usedPages[:0]
 }
 
-func (e *engine) space(_, _ uint64) {
+// space says which address space the task that runs next has. The tables
+// describe one at a time, and stay as they are while it is the same one:
+// the kernel flushes what it changes.
+func (e *engine) space(base, pgd uint64) {
 	if !e.ready() {
 		return
 	}
+	same := e.base == base && e.pgd == pgd && e.state.epoch != 0
 	if e.c.isa != e.isa {
 		clear(e.blocks)
 		clear(e.codePages)
 		e.used = e.stubSize
 		e.isa = e.c.isa
 		e.stats.Resets++
+		same = false
 	}
+	if same {
+		return
+	}
+	e.base, e.pgd = base, pgd
 	e.clearPages()
-	e.state.epoch++
+	e.newEpoch()
 }
 
+// flush drops what is known of the mappings in [start, end), or of all if
+// end is 0. A few pages lose their own entries; links are revoked only if
+// code ran from one of them.
 func (e *engine) flush(start, end uint64) {
 	if e.code == nil {
 		return
 	}
-	e.clearPages()
-	e.state.epoch++
 	e.stats.Flushes++
-	if end == 0 {
+	first, last := start>>12, (end-1)>>12
+	if end == 0 || end <= start || last-first >= 16 {
 		e.stats.FullFlushes++
+		e.clearPages()
+		e.newEpoch()
+		return
+	}
+	code := false
+	for vpn := first; vpn <= last; vpn++ {
+		slot := &e.state.pages[vpn&(1<<armTLBBits-1)]
+		for i := range slot {
+			if slot[i].host != nil && slot[i].base == vpn<<12 {
+				slot[i] = armPage{}
+			}
+		}
+		word, bit := armRanBit(vpn)
+		code = code || e.ran[word]&bit != 0
+	}
+	if code {
+		e.newEpoch()
 	}
 }
 
@@ -170,6 +217,8 @@ func (e *engine) link(pc uint64, page []byte, b *armBlock) {
 			}
 		}
 	}
+	word, bit := armRanBit(pc >> 12)
+	e.ran[word] |= bit
 	e.state.jumps[(pc^(pc>>16))&((1<<armJumpBits)-1)] = armJump{pc: pc, epoch: e.state.epoch, entry: b.entry}
 	e.stats.Links++
 }
@@ -219,7 +268,9 @@ func (e *engine) run(left *uint64, irq *uint32) uint64 {
 	var steps uint64
 	for {
 		e.stats.Enters++
+		t0 := time.Now()
 		miss := enterARM(entry, c.r, e.state)
+		e.stats.Pure += time.Since(t0)
 		if miss == 0 {
 			break
 		}
@@ -244,7 +295,8 @@ func (e *engine) run(left *uint64, irq *uint32) uint64 {
 			if p != nil && (!a.write || b.phys != &p[0]) {
 				index := va >> 12 & ((1 << armTLBBits) - 1)
 				slot := &e.state.pages[index]
-				if slot[0].host == nil && slot[1].host == nil {
+				if !e.pageUsed[index] {
+					e.pageUsed[index] = true
 					e.usedPages = append(e.usedPages, uint16(index))
 				}
 				slot[access] = armPage{va &^ 4095, &p[0]}

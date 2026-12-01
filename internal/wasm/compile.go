@@ -1118,12 +1118,15 @@ func (c *compiler) instruction(op byte) {
 		c.push(val{k: vConst, t: I32, bits: uint64(uint32(c.s64()))})
 	case op == 0x42: // i64.const
 		c.push(val{k: vConst, t: I64, bits: uint64(c.s64())})
-	case op == 0x43: // f32.const
-		c.push(val{k: vConst, t: F32, bits: uint64(binary.LittleEndian.Uint32(c.body[c.pc:]))})
-		c.pc += 4
-	case op == 0x44: // f64.const
-		c.push(val{k: vConst, t: F64, bits: binary.LittleEndian.Uint64(c.body[c.pc:])})
-		c.pc += 8
+	case op == 0x43 || op == 0x44: // f32.const, f64.const
+		r := reader{b: c.body, p: c.pc}
+		t, v := r.floatConst(op)
+		if r.err != nil {
+			c.fail("truncated floating-point constant")
+			return
+		}
+		c.pc = r.p
+		c.push(val{k: vConst, t: t, bits: v})
 	case op == 0x45, op == 0x50: // eqz
 		x, ox := c.popReg()
 		cc := c.cmpZero(x, op == 0x50)

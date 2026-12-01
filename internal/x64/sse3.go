@@ -101,7 +101,7 @@ func (c *CPU) sse3() bool {
 	a, b := i.Args[0], i.Args[1]
 	if i.Op == x.LDDQU {
 		s, ok := c.getVector(b, 16)
-		return ok && c.putVector(a, s, 16) || c.event != running
+		return ok && c.putVector(a, s, 16)
 	}
 	size := 16
 	if i.Op == x.MOVDDUP {
@@ -109,7 +109,7 @@ func (c *CPU) sse3() bool {
 	}
 	s, ok := c.alignedVector(b, size)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	var out vector
 	switch i.Op {
@@ -156,13 +156,10 @@ func (c *CPU) sse3() bool {
 func (c *CPU) ssse3() bool {
 	i := c.inst
 	a, b := i.Args[0], i.Args[1]
-	size := 16
-	if r := a.(x.Reg); r >= x.M0 && r <= x.M7 {
-		size = 8
-	}
+	size := vectorSize(a)
 	s, ok := c.alignedVector(b, size)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	d, _ := c.getVector(a, size)
 	var out vector

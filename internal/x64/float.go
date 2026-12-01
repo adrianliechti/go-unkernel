@@ -105,7 +105,7 @@ func (c *CPU) scalarFloat(op x.Op) bool {
 	case x.CVTSS2SD, x.CVTSD2SS:
 		src, ok := c.getVector(b, n)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		var out vector
 		setFloat(out[:], 12-n, floating(src[:], n))
@@ -113,7 +113,7 @@ func (c *CPU) scalarFloat(op x.Op) bool {
 	case x.CVTSD2SI, x.CVTTSD2SI, x.CVTSS2SI, x.CVTTSS2SI:
 		src, ok := c.getVector(b, n)
 		if !ok {
-			return c.event != running
+			return false
 		}
 		v := floating(src[:], n)
 		if op == x.CVTTSD2SI || op == x.CVTTSS2SI {
@@ -134,7 +134,7 @@ func (c *CPU) scalarFloat(op x.Op) bool {
 	}
 	src, ok := c.getVector(b, n)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	dst, ok := c.getVector(a, n)
 	if !ok {

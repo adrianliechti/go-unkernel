@@ -71,7 +71,7 @@ func TestCensus(t *testing.T) {
 				r.u32()
 			case op >= 0x28 && op <= 0x3e:
 				r.u32()
-				r.u64()
+				r.u32()
 			case op == 0x3f || op == 0x40:
 				r.byte()
 			case op == 0x41 || op == 0x42:

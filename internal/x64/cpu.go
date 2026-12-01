@@ -166,7 +166,7 @@ func (c *CPU) Run(cpu, frame uint32) uint64 {
 		}
 		c.inst = &d.inst
 		c.next = c.r.rip + uint64(d.inst.Len)
-		if c.r.compat != 0 || !c.step() {
+		if (c.r.compat != 0 || !c.step()) && c.event == running {
 			c.event, c.addr = illegal, c.r.rip
 			for i, b := range d.raw[:min(8, d.inst.Len)] {
 				c.detail |= uint64(b) << (8 * i)
@@ -436,7 +436,14 @@ func (c *CPU) write(a x.Arg, n int, v uint64) bool {
 	case x.Reg:
 		i, w, shift := regInfo(t)
 		if i < 0 {
-			return false
+			if t < x.ES || t > x.GS || t == x.CS {
+				return false
+			}
+			if detail := loadSegment(c.r, uint32(t-x.ES), uint16(v)); detail != 0 {
+				c.event, c.detail, c.addr = gpf, detail, c.r.rip
+				return false
+			}
+			return true
 		}
 		v &= mask(w)
 		if w >= 4 {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // A ValType is the type of a value.
@@ -29,15 +30,7 @@ type FuncType struct {
 }
 
 func (t FuncType) equal(o FuncType) bool {
-	return string(valBytes(t.Params)) == string(valBytes(o.Params)) && string(valBytes(t.Results)) == string(valBytes(o.Results))
-}
-
-func valBytes(v []ValType) []byte {
-	b := make([]byte, len(v))
-	for i, t := range v {
-		b[i] = byte(t)
-	}
-	return b
+	return slices.Equal(t.Params, o.Params) && slices.Equal(t.Results, o.Results)
 }
 
 // The kinds of things that modules import and export.
@@ -148,21 +141,12 @@ func (r *reader) byte() byte {
 
 func (r *reader) u32() uint32 {
 	v, n := binary.Uvarint(r.b[min(r.p, len(r.b)):])
-	if n <= 0 || v > math.MaxUint32 {
+	if n <= 0 || n > 5 || v > math.MaxUint32 {
 		r.fail("bad unsigned number")
 		return 0
 	}
 	r.p += n
 	return uint32(v)
-}
-
-func (r *reader) u64() uint64 {
-	v, n := binary.Uvarint(r.b[min(r.p, len(r.b)):])
-	if n <= 0 {
-		r.fail("bad unsigned number")
-	}
-	r.p += n
-	return v
 }
 
 func (r *reader) s64() int64 {
@@ -202,9 +186,12 @@ func (r *reader) limits() (l Limits) {
 	if flags&^1 != 0 {
 		r.fail("shared or 64-bit limits")
 	}
-	l.Min = r.u64()
+	l.Min = uint64(r.u32())
 	if flags&1 != 0 {
-		l.HasMax, l.Max = true, r.u64()
+		l.HasMax, l.Max = true, uint64(r.u32())
+		if l.Max < l.Min {
+			r.fail("maximum smaller than minimum")
+		}
 	}
 	return
 }
@@ -219,6 +206,17 @@ func (r *reader) valType() ValType {
 	return t
 }
 
+func (r *reader) floatConst(op byte) (ValType, uint64) {
+	if op == 0x43 {
+		if b := r.bytes(4); b != nil {
+			return F32, uint64(binary.LittleEndian.Uint32(b))
+		}
+	} else if b := r.bytes(8); b != nil {
+		return F64, binary.LittleEndian.Uint64(b)
+	}
+	return 0, 0
+}
+
 func (r *reader) constExpr() (c Const) {
 	c.Op = r.byte()
 	switch c.Op {
@@ -226,10 +224,8 @@ func (r *reader) constExpr() (c Const) {
 		c.Value = uint64(uint32(r.s64()))
 	case 0x42:
 		c.Value = uint64(r.s64())
-	case 0x43:
-		c.Value = uint64(binary.LittleEndian.Uint32(append(r.bytes(4), 0, 0, 0, 0)))
-	case 0x44:
-		c.Value = binary.LittleEndian.Uint64(append(r.bytes(8), 0, 0, 0, 0, 0, 0, 0, 0))
+	case 0x43, 0x44:
+		_, c.Value = r.floatConst(c.Op)
 	case 0x23, 0xd2:
 		c.Value = uint64(r.u32())
 	case 0xd0:
@@ -402,15 +398,28 @@ func Decode(b []byte) (*Module, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	for _, t := range defined {
-		m.Funcs = append(m.Funcs, t)
-	}
+	m.Funcs = append(m.Funcs, defined...)
 	if len(defined) != len(m.Codes) {
 		return nil, errors.New("wasm: functions without a body")
 	}
 	for _, t := range m.Funcs {
 		if int(t) >= len(m.Types) {
 			return nil, errors.New("wasm: function of an unknown type")
+		}
+	}
+	counts := [...]int{KindFunc: len(m.Funcs), KindTable: len(m.Tables), KindMemory: len(m.Mems), KindGlobal: len(m.Globals)}
+	for name, e := range m.Exports {
+		if int(e.Kind) >= len(counts) || uint64(e.Index) >= uint64(counts[e.Kind]) {
+			return nil, fmt.Errorf("wasm: invalid export %q", name)
+		}
+	}
+	if m.Start >= 0 {
+		if m.Start >= len(m.Funcs) {
+			return nil, errors.New("wasm: unknown start function")
+		}
+		t := m.Types[m.Funcs[m.Start]]
+		if len(t.Params) != 0 || len(t.Results) != 0 {
+			return nil, errors.New("wasm: start function must have no parameters or results")
 		}
 	}
 	return m, nil

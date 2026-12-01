@@ -118,14 +118,12 @@ func (a *armAsm) instruction(i *x.Inst) bool {
 		a.emit(0x93400000 | lo<<16 | bit<<10 | lhs<<5 | result)
 		return a.writeReg(destination, result)
 	case x.LEAVE:
-		if i.DataSize == 16 {
-			return false
-		}
+		w := stackWidth(i)
 		a.load(8, vaReg, 0, 5*8)
-		a.lookup(8, false)
-		a.load(8, result, hostReg, 0)
-		a.store(8, result, 0, 5*8)
-		a.addConst(vaReg, vaReg, 8)
+		a.lookup(w, false)
+		a.load(w, result, hostReg, 0)
+		a.store(w, result, 0, 5*8)
+		a.addConst(vaReg, vaReg, int64(w))
 		a.store(8, vaReg, 0, 4*8)
 		return true
 	case x.POPCNT:
@@ -228,14 +226,11 @@ func (a *armAsm) alu(i *x.Inst, n int) bool {
 		return false
 	}
 	dst, src := i.Args[0], i.Args[1]
-	mem, memDst := dst.(x.Mem)
 	writes := i.Op != x.CMP && i.Op != x.TEST
-	if memDst && writes {
-		if !a.address(mem, i.AddrSize, true) {
+	if writes {
+		if !a.updateOperand(i, n) {
 			return false
 		}
-		a.lookup(n, true)
-		a.load(n, lhs, hostReg, 0)
 	} else if !a.operand(i, dst, n, lhs) {
 		return false
 	}
@@ -295,12 +290,8 @@ func (a *armAsm) alu(i *x.Inst, n int) bool {
 	if shift != 0 {
 		a.bits(result, result, shift, uint32(n*8))
 	}
-	if writes {
-		if memDst {
-			a.store(n, result, hostReg, 0)
-		} else if r, ok := dst.(x.Reg); !ok || !a.writeReg(r, result) {
-			return false
-		}
+	if writes && !a.writeBack(dst, n) {
+		return false
 	}
 	a.loadFlags()
 	if !incDec {

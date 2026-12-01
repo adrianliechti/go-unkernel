@@ -3,6 +3,7 @@ package x64
 import (
 	"bytes"
 	"fmt"
+	"math/bits"
 	"os"
 	"slices"
 	"strconv"
@@ -29,7 +30,7 @@ import (
 const (
 	tlbBits = 18 // 1 GiB of the guest's pages at once
 	tlbSize = 1 << tlbBits
-	jcBits  = 18
+	jcBits  = 20
 	jcSize  = 1 << jcBits
 	xSize   = 1 << 12
 
@@ -97,10 +98,15 @@ func emptyTag(i uint64) uint64 {
 // negated, so that code finds a match by adding and reads no flag for it.
 type jcEntry struct{ neg, host uint64 }
 
+// jcIndex is the place in the jump cache of the block at pc: its low bits
+// and the ones above them, added, so that code which is far apart, as a
+// program's is from what it compiled while it ran, shares few places.
+func jcIndex(pc uint64) uint64 { return (pc + bits.RotateLeft64(pc, 64-jcBits)) & (jcSize - 1) }
+
 // emptyNeg is the neg of an empty entry: no pc with this index adds to zero.
 func emptyNeg(i uint64) uint64 {
 	if i == 0 {
-		return ^uint64(0)
+		return 1 // minus the last address, whose place is not this one
 	}
 	return 0
 }
@@ -743,18 +749,18 @@ func (e *engine) unmap(vpn uint64) {
 		*x = xEntry{vpn: noPage}
 	}
 	// Each of the page's places for an instruction has one entry of the
-	// jump cache, and they are in a row.
-	first := vpn << 12 & (jcSize - 1)
+	// jump cache.
 	for off := range uint64(1 << 12) {
-		if j := &e.st.jc[first+off]; j.host != 0 && -j.neg == vpn<<12|off {
-			*j = jcEntry{neg: emptyNeg(first + off)}
+		i := jcIndex(vpn<<12 | off)
+		if j := &e.st.jc[i]; j.host != 0 && -j.neg == vpn<<12|off {
+			*j = jcEntry{neg: emptyNeg(i)}
 		}
 	}
 }
 
 // jump records that the block at pc starts at entry.
 func (e *engine) jump(pc uint64, entry uintptr) {
-	i := pc & (jcSize - 1)
+	i := jcIndex(pc)
 	j := &e.st.jc[i]
 	if j.host == 0 {
 		e.jcUsed = append(e.jcUsed, uint32(i))
@@ -791,7 +797,7 @@ func (e *engine) find(pc uint64) *block {
 		// and take no place that another block has.
 		for _, b := range pg.blocks {
 			at := pc&^0xfff | uint64(b.off)
-			if j := &e.st.jc[at&(jcSize-1)]; b.entry != 0 && j.host == 0 {
+			if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 {
 				e.jump(at, b.entry)
 			}
 		}
@@ -940,7 +946,7 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 run:
 	for {
 		var entry uintptr
-		if j := &st.jc[pc&(jcSize-1)]; j.host != 0 && -j.neg == pc {
+		if j := &st.jc[jcIndex(pc)]; j.host != 0 && -j.neg == pc {
 			entry = uintptr(j.host)
 		} else {
 			b := e.find(pc)

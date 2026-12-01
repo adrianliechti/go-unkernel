@@ -33,16 +33,13 @@ func reciprocal(v uint32, sqrt bool) uint32 {
 func (c *CPU) packed() bool {
 	i := c.inst
 	a, b := i.Args[0], i.Args[1]
-	size := 16
-	if r, ok := a.(x.Reg); ok && r >= x.M0 && r <= x.M7 {
-		size = 8
-	}
+	size := vectorSize(a)
 	if i.Op == x.RCPSS || i.Op == x.RSQRTSS {
 		size = 4
 	}
 	s, ok := c.alignedVector(b, size)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	d, _ := c.getVector(a, size)
 	var out vector
@@ -93,6 +90,72 @@ func (c *CPU) packed() bool {
 			pos := 2 * (j % (size / 2))
 			v := signed(lane(src[pos:], 2*n), 2*n)
 			setLane(out[j:], n, uint64(max(lower, min(upper, v))))
+		}
+	case x.PXOR, x.XORPD, x.XORPS, x.PAND, x.ANDPD, x.ANDPS, x.POR, x.ORPD, x.ORPS, x.PANDN, x.ANDNPD, x.ANDNPS:
+		for j := range size {
+			switch i.Op {
+			case x.PXOR, x.XORPD, x.XORPS:
+				out[j] = d[j] ^ s[j]
+			case x.PAND, x.ANDPD, x.ANDPS:
+				out[j] = d[j] & s[j]
+			case x.POR, x.ORPD, x.ORPS:
+				out[j] = d[j] | s[j]
+			default:
+				out[j] = ^d[j] & s[j]
+			}
+		}
+	case x.PUNPCKLBW, x.PUNPCKHBW, x.PUNPCKLWD, x.PUNPCKHWD, x.PUNPCKLDQ, x.PUNPCKHDQ, x.PUNPCKLQDQ, x.PUNPCKHQDQ, x.UNPCKLPD, x.UNPCKHPD, x.UNPCKLPS, x.UNPCKHPS:
+		n, off := 1, 0
+		switch i.Op {
+		case x.PUNPCKLWD, x.PUNPCKHWD:
+			n = 2
+		case x.PUNPCKLDQ, x.PUNPCKHDQ, x.UNPCKLPS, x.UNPCKHPS:
+			n = 4
+		case x.PUNPCKLQDQ, x.PUNPCKHQDQ, x.UNPCKLPD, x.UNPCKHPD:
+			n = 8
+		}
+		switch i.Op {
+		case x.PUNPCKHBW, x.PUNPCKHWD, x.PUNPCKHDQ, x.PUNPCKHQDQ, x.UNPCKHPD, x.UNPCKHPS:
+			off = size / 2
+		}
+		for j := 0; j < size/2; j += n {
+			copy(out[2*j:2*j+n], d[off+j:])
+			copy(out[2*j+n:2*j+2*n], s[off+j:])
+		}
+	case x.PADDB, x.PADDW, x.PADDD, x.PADDQ, x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ, x.PCMPEQB, x.PCMPEQW, x.PCMPEQD, x.PCMPGTB, x.PCMPGTW, x.PCMPGTD, x.PMINUB, x.PMAXUB, x.PMINSW, x.PMAXSW, x.PMULLW:
+		n := 1
+		switch i.Op {
+		case x.PADDW, x.PSUBW, x.PCMPEQW, x.PCMPGTW, x.PMINSW, x.PMAXSW, x.PMULLW:
+			n = 2
+		case x.PADDD, x.PSUBD, x.PCMPEQD, x.PCMPGTD:
+			n = 4
+		case x.PADDQ, x.PSUBQ:
+			n = 8
+		}
+		for j := 0; j < size; j += n {
+			l, r := lane(d[j:], n), lane(s[j:], n)
+			var z uint64
+			switch i.Op {
+			case x.PADDB, x.PADDW, x.PADDD, x.PADDQ:
+				z = l + r
+			case x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ:
+				z = l - r
+			case x.PCMPEQB, x.PCMPEQW, x.PCMPEQD:
+				z = flag(l == r, mask(n))
+			case x.PCMPGTB, x.PCMPGTW, x.PCMPGTD:
+				z = flag(signed(l, n) > signed(r, n), mask(n))
+			case x.PMINUB:
+				z = min(l, r)
+			case x.PMAXUB:
+				z = max(l, r)
+			case x.PMINSW:
+				z = uint64(min(signed(l, n), signed(r, n)))
+			case x.PMAXSW:
+				z = uint64(max(signed(l, n), signed(r, n)))
+			case x.PMULLW:
+				z = l * r
+			}
+			setLane(out[j:], n, z)
 		}
 	default: // unsigned average and signed/unsigned saturating add/subtract
 		n := 1

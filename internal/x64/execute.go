@@ -25,19 +25,7 @@ func (c *CPU) step() bool {
 			}
 		}
 		v := c.read(b, n)
-		if c.event != running {
-			return true
-		}
-		if r, ok := a.(x.Reg); ok && r >= x.ES && r <= x.GS {
-			if r == x.CS {
-				return false
-			}
-			if d := loadSegment(c.r, uint32(r-x.ES), uint16(v)); d != 0 {
-				c.event, c.detail, c.addr = gpf, d, c.r.rip
-			}
-		} else if !c.write(a, n, v) && c.event == running {
-			return false
-		}
+		return c.write(a, n, v)
 	case x.MOVZX, x.MOVSX, x.MOVSXD:
 		w := c.width(b)
 		v := c.read(b, w)
@@ -177,20 +165,14 @@ func (c *CPU) step() bool {
 			c.r.gpr[4] = sp + 8 + c.read(a, 2)
 		}
 	case x.PUSH, x.PUSHF, x.PUSHFQ:
-		w := 8
-		if i.DataSize == 16 {
-			w = 2
-		}
+		w := stackWidth(i)
 		v := c.r.flags &^ uint64(1<<16|1<<17)
 		if op == x.PUSH {
 			v = c.read(a, w)
 		}
 		c.push(v, w)
 	case x.POP, x.POPF, x.POPFQ:
-		w := 8
-		if i.DataSize == 16 {
-			w = 2
-		}
+		w := stackWidth(i)
 		sp := c.r.gpr[4]
 		v := c.stack(sp, w)
 		if c.event != running {
@@ -200,17 +182,19 @@ func (c *CPU) step() bool {
 		if op == x.POP {
 			if !c.write(a, w, v) {
 				c.r.gpr[4] = sp
-				return c.event != running
+				return false
 			}
 		} else {
-			const user = arithmeticFlags | df | 1<<8 | 1<<18 | 1<<21
+			user := (arithmeticFlags | df | 1<<8 | 1<<18 | 1<<21) & mask(w)
 			c.r.flags = c.r.flags&^user | v&user | 2
 		}
 	case x.LEAVE:
 		bp := c.r.gpr[5]
-		v := c.stack(bp, 8)
+		w := stackWidth(i)
+		v := c.stack(bp, w)
 		if c.event == running {
-			c.r.gpr[4], c.r.gpr[5] = bp+8, v
+			c.r.gpr[4] = bp + uint64(w)
+			c.r.gpr[5] = bp&^mask(w) | v
 		}
 	case x.JCXZ, x.JECXZ, x.JRCXZ, x.LOOP, x.LOOPE, x.LOOPNE:
 		r := x.RCX
@@ -290,6 +274,13 @@ func (c *CPU) step() bool {
 		}
 	}
 	return true
+}
+
+func stackWidth(i *x.Inst) int {
+	if i.DataSize == 16 {
+		return 2
+	}
+	return 8
 }
 
 func (c *CPU) cpuid() {

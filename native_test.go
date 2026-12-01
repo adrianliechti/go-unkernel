@@ -34,7 +34,8 @@ exec $B poweroff -f
 `
 	boot := func(native string) string {
 		t.Setenv("ROOMETTE_NATIVE", native)
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		// The interpreted checksum workload takes over three minutes under -race.
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 		defer cancel()
 		var console bytes.Buffer
 		err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})

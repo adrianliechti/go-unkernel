@@ -3,13 +3,87 @@
 package wasm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"testing"
+
+	"github.com/adrianliechti/roomette/internal/jitmem"
 )
+
+func TestFloatGlobalsWithZeroPages(t *testing.T) {
+	const f32, f64 = 0x7fc01234, 0x8000000000000000
+	raw := cat([]byte("\x00asm\x01\x00\x00\x00"), section(5, vec([]byte{0, 0})),
+		section(6, vec(
+			cat([]byte{byte(F32), 0, 0x43}, binary.LittleEndian.AppendUint32(nil, f32), end),
+			cat([]byte{byte(F64), 0, 0x44}, binary.LittleEndian.AppendUint64(nil, f64), end))),
+		section(7, vec(cat(name("single"), []byte{KindGlobal, 0}), cat(name("double"), []byte{KindGlobal, 1}))))
+	before := bytes.Clone(raw)
+	mod, err := Decode(raw)
+	if !bytes.Equal(raw, before) {
+		t.Fatal("Decode modified the module")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := jitmem.Reserve(8 << 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jitmem.Release(reserved)
+	inst, err := Instantiate(mod, Options{Memory: reserved[:0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	for name, want := range map[string]uint64{"single": f32, "double": f64} {
+		if got, ok := inst.Global(name); !ok || got != want {
+			t.Errorf("%s = %#x, want %#x", name, got, want)
+		}
+	}
+}
+
+func TestTruncatedFloatConstants(t *testing.T) {
+	for _, op := range []byte{0x43, 0x44} {
+		mod, err := Decode(tmod{funcs: []tfunc{{body: []byte{op, 1}}}}.bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inst, err := Instantiate(mod, Options{Memory: make([]byte, pageSize)}); err == nil {
+			inst.Close()
+			t.Errorf("accepted truncated opcode %#x", op)
+		}
+	}
+}
+
+func TestInstantiationBounds(t *testing.T) {
+	mod, err := Decode(tmod{funcs: []tfunc{{name: "empty"}}, data: []byte{0xaa}}.bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := make([]byte, pageSize)
+	mod.Datas = append(mod.Datas, Data{Offset: Const{Op: 0x41, Value: pageSize}, Bytes: []byte{1}})
+	if inst, err := Instantiate(mod, Options{Memory: mem}); err == nil {
+		inst.Close()
+		t.Fatal("accepted data past the last page")
+	}
+	if mem[16] != 0 {
+		t.Fatal("failed instantiation left an earlier segment in memory")
+	}
+	mod.Datas = nil
+	inst, err := Instantiate(mod, Options{Memory: mem, StackSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	var trap *Trap
+	if _, err := inst.NewTask().Call(0); !errors.As(err, &trap) || trap.Code != trapStack {
+		t.Fatalf("short stack: %v", err)
+	}
+}
 
 func instance(t *testing.T, m tmod, host map[string]HostFunc, hooks map[string]HookFunc) *Instance {
 	t.Helper()

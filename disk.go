@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -49,10 +50,26 @@ const (
 
 func (d Disk) readOnly() bool { return d.ReadOnly || d.Image != nil }
 
+func prepareDisks(configured []Disk) ([]Disk, error) {
+	disks := slices.Clone(configured)
+	for i, d := range disks {
+		if d.Size < 0 || d.Size > math.MaxInt64-511 {
+			return nil, fmt.Errorf("disk %d: invalid capacity %d", i, d.Size)
+		}
+		disks[i].Size = (d.Size + 511) &^ 511
+	}
+	return disks, nil
+}
+
 func (m *machine) blockInfo(s []uint64) {
 	i, p := s[0], uint32(s[1])
 	if i >= uint64(len(m.disks)) {
 		s[0] = ^uint64(18)
+		return
+	}
+	info, ok := m.mem.Read(p, 16)
+	if !ok {
+		s[0] = ^uint64(13) // EFAULT
 		return
 	}
 	d := m.disks[i]
@@ -60,24 +77,26 @@ func (m *machine) blockInfo(s []uint64) {
 	if d.readOnly() {
 		flags = 1
 	}
-	m.mem.WriteUint64Le(p, uint64(d.Size))
-	m.mem.WriteUint32Le(p+8, flags)
-	m.mem.WriteUint32Le(p+12, 512)
+	binary.LittleEndian.PutUint64(info, uint64(d.Size))
+	binary.LittleEndian.PutUint32(info[8:], flags)
+	binary.LittleEndian.PutUint32(info[12:], 512)
 	s[0] = 0
 }
 func (m *machine) submit(s []uint64) {
 	p := uint32(s[0])
-	i, _ := m.mem.ReadUint32Le(p)
-	op, _ := m.mem.ReadUint32Le(p + 4)
-	sector, _ := m.mem.ReadUint64Le(p + 8)
-	length, _ := m.mem.ReadUint64Le(p + 16)
-	n, _ := m.mem.ReadUint32Le(p + 24)
+	s[0] = ^uint64(4) // EIO
+	req, ok := m.mem.Read(p, 32)
+	if !ok {
+		return
+	}
+	i, op := binary.LittleEndian.Uint32(req), binary.LittleEndian.Uint32(req[4:])
+	sector, length := binary.LittleEndian.Uint64(req[8:]), binary.LittleEndian.Uint64(req[16:])
+	n := binary.LittleEndian.Uint32(req[24:])
 	if m.diskTime != nil && op < 3 && uint64(i) < uint64(len(m.disks)) {
 		t := &m.diskTime[i][op]
 		t.calls, t.bytes = t.calls+1, t.bytes+length
 		defer func(start time.Time) { t.d += time.Since(start) }(time.Now())
 	}
-	s[0] = ^uint64(4) // EIO
 	if uint64(i) >= uint64(len(m.disks)) {
 		return
 	}
@@ -97,7 +116,6 @@ func (m *machine) submit(s []uint64) {
 			s[0] = ^uint64(29)
 			return
 		}
-		m.unsynced[i] = true
 	case 0:
 	default:
 		s[0] = ^uint64(94)
@@ -110,14 +128,17 @@ func (m *machine) submit(s []uint64) {
 	if length > uint64(d.Size-off) {
 		return
 	}
+	segs, ok := m.mem.records(p+32, n, 16)
+	if !ok {
+		return
+	}
 	reader := d.Image
 	if reader == nil {
 		reader = d.File
 	}
-	for j := range n {
-		at := p + 32 + 16*j
-		a, _ := m.mem.ReadUint64Le(at)
-		l, _ := m.mem.ReadUint64Le(at + 8)
+	for len(segs) > 0 {
+		a, l := binary.LittleEndian.Uint64(segs), binary.LittleEndian.Uint64(segs[8:])
+		segs = segs[16:]
 		if a > 0xffffffff || l > 0xffffffff || l > length {
 			return
 		}
@@ -132,7 +153,11 @@ func (m *machine) submit(s []uint64) {
 			}
 			clear(b[n:])
 		} else {
-			if _, err := d.File.WriteAt(b, off); err != nil {
+			written, err := d.File.WriteAt(b, off)
+			if written > 0 {
+				m.unsynced[i] = true
+			}
+			if err != nil {
 				return
 			}
 		}

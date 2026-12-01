@@ -46,7 +46,7 @@ const HostIP = "192.168.127.254"
 
 // Listen opens a TCP service reachable only from this VM's private network.
 func (n *Network) Listen(port uint16) (net.Listener, error) {
-	return n.stack.Listen("tcp", net.JoinHostPort(GatewayIP, strconv.Itoa(int(port))))
+	return n.ListenAt(GatewayIP, port)
 }
 
 // ListenAt opens a TCP service at an address outside the guest's subnet, which

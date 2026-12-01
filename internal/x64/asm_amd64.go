@@ -21,9 +21,12 @@ const (
 // guest's without one.
 const homed = 0xff
 
+// Which five is a matter of what code names least. Of R8 to R15, what a C
+// compiler makes names R12 and R13 most, and a Java virtual machine R10:
+// those three have host registers.
 var home = [16]uint8{
 	hRAX, hRCX, hRDX, hRBX, hSP, hRBP, hRSI, hRDI,
-	8, 9, homed, homed, 10, homed, homed, homed,
+	homed, homed, 10, homed, 8, 9, homed, homed,
 }
 
 // An opnd is a register, or memory at base + index<<scale + disp.
@@ -169,6 +172,18 @@ func (a *asm) jmpAbs(base, target uintptr) {
 // It is the one branch that reads no flag.
 func (a *asm) jrcxz() int   { a.b = append(a.b, 0xe3, 0); return len(a.b) - 1 }
 func (a *asm) bind8(at int) { a.b[at] = byte(len(a.b) - at - 1) }
+
+// rorx rotates src right by n into dst, and changes no flag.
+func (a *asm) rorx(dst, src, n uint8) {
+	b1 := byte(0xe3) // the 0f 3a map, and no index
+	if dst >= 8 {
+		b1 &^= 0x80
+	}
+	if src >= 8 {
+		b1 &^= 0x20
+	}
+	a.raw(0xc4, b1, 0xfb, 0xf0, 0xc0|dst&7<<3|src&7, n)
+}
 
 // shiftx is SHLX (pp 1) or SHRX (pp 3) of 64 bits: dst = src shifted by the
 // count in a register. Neither reads or changes a flag.

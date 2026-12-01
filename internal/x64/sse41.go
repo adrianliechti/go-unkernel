@@ -49,7 +49,7 @@ func (c *CPU) sse41() bool {
 	}
 	s, ok := c.alignedVector(b, size)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	d, _ := c.getVector(a, 16)
 	switch i.Op {
@@ -247,7 +247,7 @@ func (c *CPU) widen() bool {
 	}
 	v, ok := c.getVector(i.Args[1], 16/dst*src)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	var out vector
 	for j := 0; j < 16/dst; j++ {

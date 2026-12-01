@@ -167,3 +167,18 @@ func TestARMChainedInterrupt(t *testing.T) {
 		t.Fatalf("event %d rip %x native %d budget %d", got, r.rip, c.NativeInstructions, le.Uint64(c.ram[24:]))
 	}
 }
+
+func TestARMWordLeaveAtPageEnd(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	copy(m.page[0][:], []byte{0x66, 0xc9, 0xf4})
+	m.access[3] = 0
+	le.PutUint16(m.page[2][4094:], 0x1234)
+	r.gpr[5] = 3*4096 - 2
+	if ev := run(c, 128); ev != gpf || r.rip != 2 || r.gpr[4] != 3*4096 || r.gpr[5] != 0x1234 || c.NativeInstructions != 1 {
+		t.Fatalf("event %d, rip %#x, rsp %#x, rbp %#x, translated %d", ev, r.rip, r.gpr[4], r.gpr[5], c.NativeInstructions)
+	}
+}

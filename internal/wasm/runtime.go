@@ -79,15 +79,27 @@ type Task struct {
 	parked bool       // it waits in an import for a switch back to it
 }
 
-const pageSize = 1 << 16
+const (
+	pageSize     = 1 << 16
+	stackReserve = 16 << 10 // room for entry and exit stubs below the compiled stack
+)
 
 // Instantiate compiles m and gives it its state.
-func Instantiate(m *Module, o Options) (*Instance, error) {
+func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if len(m.Mems) != 1 || len(m.Tables) > 1 || m.ImportedGlobals != 0 {
 		return nil, errors.New("wasm: a module with other than one memory, at most one table and its own globals")
 	}
 	if len(o.Memory)%pageSize != 0 || uint64(len(o.Memory)/pageSize) < m.Mems[0].Min {
 		return nil, errors.New("wasm: memory smaller than the module needs")
+	}
+	if cap(o.Memory) == 0 {
+		return nil, errors.New("wasm: zero-page memory needs a reserved address range")
+	}
+	// Check all active segments before writing to the caller's memory.
+	for _, d := range m.Datas {
+		if _, ok := d.Offset.offset(len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
+			return nil, errors.New("wasm: data outside the memory")
+		}
 	}
 	if p := hostProblem(); p != "" {
 		return nil, errors.New("wasm: " + p)
@@ -95,6 +107,8 @@ func Instantiate(m *Module, o Options) (*Instance, error) {
 	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
+	} else if inst.stack < 0 {
+		return nil, errors.New("wasm: negative task stack size")
 	}
 	c := &compiler{m: m, hooks: map[int]Hook{}}
 	// Types with the same signature share a number, which is what an
@@ -161,6 +175,11 @@ func Instantiate(m *Module, o Options) (*Instance, error) {
 	copy(mapped, code)
 	jitmem.EndWrite(unsafe.Pointer(&mapped[0]), len(code))
 	inst.code = mapped
+	defer func() {
+		if result == nil {
+			inst.Close()
+		}
+	}()
 	base := uintptr(unsafe.Pointer(&mapped[0]))
 	for _, s := range c.starts {
 		inst.starts = append(inst.starts, base+uintptr(s*unit))
@@ -168,7 +187,7 @@ func Instantiate(m *Module, o Options) (*Instance, error) {
 	inst.resume, inst.task = base+uintptr(st.resume*unit), base+uintptr(st.task*unit)
 
 	inst.ctx = make([]uint64, ctxGlobals+len(m.Globals))
-	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(&o.Memory[0])))
+	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(o.Memory))))
 	inst.ctx[ctxMemBytes] = uint64(len(o.Memory))
 	inst.ctx[ctxMemPages] = uint64(len(o.Memory) / pageSize)
 	for i, g := range m.Globals {
@@ -190,26 +209,21 @@ func Instantiate(m *Module, o Options) (*Instance, error) {
 		if e.Passive {
 			continue
 		}
-		at, err := inst.constant(e.Offset)
-		if err != nil || at+uint64(len(e.Funcs)) > uint64(len(inst.table)) {
+		at, ok := e.Offset.offset(len(e.Funcs), len(inst.table))
+		if !ok {
 			return nil, errors.New("wasm: elements outside the table")
 		}
 		for i, fn := range e.Funcs {
 			if int(fn) >= len(m.Funcs) {
 				return nil, errors.New("wasm: element that is no function")
 			}
-			inst.table[at+uint64(i)] = tableEntry{uint64(inst.starts[fn]), uint64(c.typeIDs[m.Funcs[fn]])}
+			inst.table[at+i] = tableEntry{uint64(inst.starts[fn]), uint64(c.typeIDs[m.Funcs[fn]])}
 		}
 	}
 	for _, d := range m.Datas {
-		if d.Passive {
-			continue
+		if !d.Passive {
+			copy(o.Memory[d.Offset.Value:], d.Bytes)
 		}
-		at, err := inst.constant(d.Offset)
-		if err != nil || at+uint64(len(d.Bytes)) > uint64(len(o.Memory)) {
-			return nil, errors.New("wasm: data outside the memory")
-		}
-		copy(o.Memory[at:], d.Bytes)
 	}
 	if m.Start >= 0 {
 		if _, err := inst.NewTask().Call(m.Start); err != nil {
@@ -217,6 +231,11 @@ func Instantiate(m *Module, o Options) (*Instance, error) {
 		}
 	}
 	return inst, nil
+}
+
+// With no imported globals, an active segment's offset must be an i32.const.
+func (c Const) offset(size, limit int) (int, bool) {
+	return int(c.Value), c.Op == 0x41 && size <= limit && c.Value <= uint64(limit-size)
 }
 
 func (inst *Instance) constant(c Const) (uint64, error) {
@@ -295,6 +314,9 @@ func (t *Task) begin(sp uintptr, fn int, args []uint64) (uintptr, error) {
 	if fn < 0 || fn >= len(t.inst.starts) || len(args) > 8 {
 		return 0, errors.New("wasm: no such function, or too many arguments")
 	}
+	if sp < uintptr(unsafe.Pointer(&t.stack[0]))+stackReserve+savedFrame {
+		return 0, &Trap{trapStack}
+	}
 	sp -= savedFrame
 	frame := t.words(sp)[:savedFrame/8]
 	clear(frame)
@@ -362,7 +384,7 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 		copy(ctx[ctxArgs:ctxArgs+16], a[:])
 		ctx[ctxTarget] = target
 		ctx[ctxSP] = uint64(t.sp)
-		ctx[ctxLimit] = uint64(uintptr(unsafe.Pointer(&t.stack[0]))) + 16<<10
+		ctx[ctxLimit] = uint64(uintptr(unsafe.Pointer(&t.stack[0]))) + stackReserve
 		swap(inst.resume, unsafe.Pointer(&ctx[0]))
 		t.sp = uintptr(ctx[ctxSP])
 		kind, which := ctx[ctxExit], ctx[ctxExitArg]

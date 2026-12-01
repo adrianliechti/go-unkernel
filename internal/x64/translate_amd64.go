@@ -169,23 +169,24 @@ func (t *translator) check(ti *tinst, size int, write, align bool) {
 
 // probe continues at the guest pc in hA if the jump cache has its block. It
 // reads and changes no flag: the guest's may be on their way to the block.
-// So the index is cut out of the pc by two shifts that leave the flags
-// alone, a match is a sum of zero, and the branch on it is JRCXZ.
+// So the entry's place comes from the pc by a rotation, a sum and shifts
+// that leave the flags alone (jcIndex), a match is a sum of zero, and the
+// branch on it is JRCXZ.
 func (t *translator) probe() {
 	t.mov(true, hC, xr(hRCX))
+	t.rorx(hB, hA, jcBits)
+	t.lea(true, hB, xmi(hB, hA, 0, 0))
 	t.movImm32(hRCX, 64-jcBits)
-	t.shiftx(1, hB, hA, hRCX)
-	t.movImm32(hRCX, 64-jcBits-4)
-	t.shiftx(3, hB, hB, hRCX) // the entry's place in the cache
+	t.shiftx(1, hB, hB, hRCX)
+	t.rorx(hB, hB, 64-jcBits-4) // the entry's place in the cache
 	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff))
 	t.lea(true, hRCX, xmi(hRCX, hA, 0, 0))
 	hit := t.jrcxz()
 	t.mov(true, hRCX, xr(hC))
 	t.exit(exitDesc{kind: xJump, k: t.n})
 	t.bind8(hit)
-	t.mov(true, hRCX, xmi(hSt, hB, 0, jcOff+8))
-	t.xchg(hRCX, hC)
-	t.jmpReg(hC)
+	t.mov(true, hRCX, xr(hC))
+	t.jmpMem(xmi(hSt, hB, 0, jcOff+8))
 }
 
 // jump continues at a guest pc that is known now: target is from the start

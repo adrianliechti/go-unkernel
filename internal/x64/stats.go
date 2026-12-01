@@ -16,4 +16,5 @@ type Stats struct {
 	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access
 	Steps                map[string]uint64 // instructions left to the interpreter, by name
 	Code, Translating    time.Duration
+	Pure                 time.Duration
 }

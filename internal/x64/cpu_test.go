@@ -263,6 +263,10 @@ func TestLegacySIMDAlignment(t *testing.T) {
 		code  []byte
 		event uint64
 	}{
+		{"PADDB", []byte{0x66, 0x0f, 0xfc, 0x07}, gpf},
+		{"MOVNTDQ", []byte{0x66, 0x0f, 0xe7, 0x07}, gpf},
+		{"PSHUFD", []byte{0x66, 0x0f, 0x70, 0x07, 0x1b}, gpf},
+		{"MOVDQU", []byte{0xf3, 0x0f, 0x6f, 0x07}, budget},
 		{"HADDPS", []byte{0xf2, 0x0f, 0x7c, 0x07}, gpf},
 		{"PSHUFB", []byte{0x66, 0x0f, 0x38, 0x00, 0x07}, gpf},
 		{"PTEST", []byte{0x66, 0x0f, 0x38, 0x17, 0x07}, gpf},
@@ -275,6 +279,68 @@ func TestLegacySIMDAlignment(t *testing.T) {
 		if got := run(c, 1); got != tc.event {
 			t.Errorf("%s event=%d, want %d", tc.name, got, tc.event)
 		}
+	}
+}
+
+func TestMMXAtPageEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		width int
+		want  [8]byte
+	}{
+		{"punpcklbw", []byte{0x0f, 0x60, 0x07}, 4, [8]byte{0, 16, 1, 17, 2, 18, 3, 19}},
+		{"punpckhbw", []byte{0x0f, 0x68, 0x07}, 8, [8]byte{4, 20, 5, 21, 6, 22, 7, 23}},
+		{"paddb", []byte{0x0f, 0xfc, 0x07}, 8, [8]byte{16, 18, 20, 22, 24, 26, 28, 30}},
+		{"pshufw", []byte{0x0f, 0x70, 0x07, 0x1b}, 8, [8]byte{22, 23, 20, 21, 18, 19, 16, 17}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, r := testCPU(t)
+			copy(m.page[0][:], tc.code)
+			m.access[3] = 0
+			r.gpr[7] = 3*4096 - uint64(tc.width)
+			for i := range 8 {
+				r.st[0][i] = byte(i)
+			}
+			for i := range tc.width {
+				m.page[2][4096-tc.width+i] = byte(16 + i)
+			}
+			if ev := run(c, 1); ev != budget || [8]byte(r.st[0][:8]) != tc.want {
+				t.Fatalf("event %d, mm0 %x, want %x", ev, r.st[0][:8], tc.want)
+			}
+			r.rip, r.gpr[7] = 0, r.gpr[7]+1
+			before := *r
+			if ev := run(c, 1); ev != fault || c.addr != 3*4096 || *r != before {
+				t.Fatalf("faulting read: event %d, address %#x, mm0 %x", ev, c.addr, r.st[0][:8])
+			}
+		})
+	}
+}
+
+func TestWordStackOperations(t *testing.T) {
+	c, m, r := testCPU(t)
+	copy(m.page[0][:], []byte{0x66, 0xc9, 0x66, 0x9d, 0x0f, 0xa1}) // leavew; popfw; pop fs
+	m.access[3] = 0
+	r.gpr[5] = 3*4096 - 2
+	le.PutUint16(m.page[2][4094:], 0x1234)
+	if ev := run(c, 1); ev != budget || r.gpr[4] != 3*4096 || r.gpr[5] != 0x1234 {
+		t.Fatalf("leavew: event %d, rsp %#x, rbp %#x", ev, r.gpr[4], r.gpr[5])
+	}
+	const preserved = 1<<21 | 1<<18 | 1<<9
+	r.flags = preserved | df | 2
+	r.gpr[4] = 2 * 4096
+	le.PutUint16(m.page[2][:], uint16(cf))
+	if ev := run(c, 1); ev != budget || r.gpr[4] != 2*4096+2 || r.flags != preserved|cf|2 {
+		t.Fatalf("popfw: event %d, rsp %#x, flags %#x", ev, r.gpr[4], r.flags)
+	}
+	le.PutUint64(m.page[2][2:], 7) // selector outside the GDT
+	sp := r.gpr[4]
+	if ev := run(c, 1); ev != gpf || r.rip != 4 || r.gpr[4] != sp || r.fs != 0 {
+		t.Fatalf("faulting pop fs: event %d, rip %#x, rsp %#x", ev, r.rip, r.gpr[4])
+	}
+	le.PutUint64(m.page[2][2:], 0x2b)
+	if ev := run(c, 1); ev != budget || r.gpr[4] != sp+8 || r.fs != 0x2b {
+		t.Fatalf("pop fs: event %d, rsp %#x, fs %#x", ev, r.gpr[4], r.fs)
 	}
 }
 

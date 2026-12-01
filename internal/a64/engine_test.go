@@ -121,6 +121,31 @@ func (m *machine) want(what string, got, want uint64) {
 
 const svc = 0xd4000001
 
+func TestBranchThroughLinkRegister(t *testing.T) {
+	// BLR X30 has to read its target before it writes the return address.
+	code := []uint32{0xd63f03c0, svc, 0xaa1e03e0, 0xd65f03c0} // blr x30; svc; mov x0,x30; ret
+	for _, tier := range []string{"interpreter", "translator"} {
+		t.Run(tier, func(t *testing.T) {
+			m := newMachine(t)
+			m.e.SetPGD(testPGD)
+			m.setReg(30, codeVA+8)
+			if tier == "translator" {
+				m.want("retired before svc", m.run(code...), 3)
+			} else {
+				m.code(codeVA, code...)
+				le.PutUint64(m.ram[testRegs+regPC:], codeVA)
+				le.PutUint64(m.ram[testCPU+cpuBudget:], 4)
+				ref := NewInterpreter(m.ram, m.e)
+				if ev := ref.Run(testCPU, testRegs, 4); ev != evSyscall {
+					t.Fatalf("event %d at %#x", ev, m.pc())
+				}
+			}
+			m.want("link observed by callee", m.reg(0), codeVA+4)
+			m.want("pc after svc", m.pc(), codeVA+8)
+		})
+	}
+}
+
 func TestLoop(t *testing.T) {
 	m := newMachine(t)
 	n := m.run(

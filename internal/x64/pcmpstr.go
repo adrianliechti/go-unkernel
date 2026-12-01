@@ -13,7 +13,7 @@ func (c *CPU) pcmpstr() bool {
 	a, _ := c.getVector(i.Args[0], 16)
 	b, ok := c.getVector(i.Args[1], 16)
 	if !ok {
-		return c.event != running
+		return false
 	}
 	control := int(c.read(i.Args[2], 1))
 	n := 1 + control&1
