@@ -1,0 +1,94 @@
+package x64
+
+import (
+	x "golang.org/x/arch/x86/x86asm"
+)
+
+// The conversions of F16C between single and half precision. A half is
+// exact as a single; a single becomes a half rounded as the constant says,
+// or as MXCSR does where its bit 2 is set.
+
+// vexHalf runs VCVTPH2PS (V Wx) and VCVTPS2PH (Wx V I).
+func (c *CPU) vexHalf() bool {
+	i := c.inst
+	a := i.Args
+	src, ok := c.vread(a[1])
+	if !ok {
+		return false
+	}
+	var out ymm
+	var status uint32
+	if i.Op == x.VCVTPH2PS {
+		_, size, _ := vectorReg(a[0])
+		for j := 0; j < size/4; j++ {
+			bits, s := c.fromHalf(lane(src[2*j:], 2))
+			setLane(out[4*j:], 4, bits)
+			status |= s
+		}
+	} else {
+		_, size, _ := vectorReg(a[1])
+		imm := uint32(c.read(a[2], 1))
+		mode := imm & 3
+		if imm&4 != 0 {
+			mode = c.rounding()
+		}
+		for j := 0; j < size/4; j++ {
+			bits, s := c.toHalf(lane(src[4*j:], 4), mode)
+			setLane(out[2*j:], 2, bits)
+			status |= s
+		}
+	}
+	if c.raise(status) {
+		return true
+	}
+	return c.vwrite(a[0], out)
+}
+
+// fromHalf is a half as a single, and the exceptions that it raises: a
+// NaN that signals is an invalid operation and becomes quiet.
+func (c *CPU) fromHalf(h uint64) (uint64, uint32) {
+	f := halfFormat
+	sign := h & f.sign() << 16
+	switch {
+	case f.nan(h):
+		status := uint32(0)
+		if h&f.quiet() == 0 {
+			status = invalidFlag
+		}
+		return sign | singleFormat.exponent() | singleFormat.quiet() | (h&(f.quiet()<<1-1))<<13, status
+	case f.inf(h):
+		return sign | singleFormat.exponent(), 0
+	case f.zero(h):
+		return sign, 0
+	}
+	return singleFormat.encode(f.value(h)), 0
+}
+
+// toHalf is a single as a half rounded as mode says, and the exceptions
+// that it raises. A NaN keeps its sign and the high bits of its payload,
+// made quiet.
+func (c *CPU) toHalf(v uint64, mode uint32) (uint64, uint32) {
+	f, h := singleFormat, halfFormat
+	sign := v & f.sign() >> 16
+	mx := c.r.mxcsr
+	switch {
+	case f.nan(v):
+		status := uint32(0)
+		if v&f.quiet() == 0 {
+			status = invalidFlag
+		}
+		return sign | h.exponent() | h.quiet() | v>>13&(h.quiet()-1), status
+	case f.inf(v):
+		return sign | h.exponent(), 0
+	case f.zero(v):
+		return sign, 0
+	case f.denormal(v) && mx&mxcsrDAZ != 0:
+		return sign, 0
+	}
+	var status uint32
+	if f.denormal(v) {
+		status = denormalFlag
+	}
+	bits, s := roundExact(f.value(v), h, mode, mx>>7&0x3f, false)
+	return bits, status | s
+}

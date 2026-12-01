@@ -31,7 +31,7 @@ func TestInterpreterEvents(t *testing.T) {
 		{"undefined", 0, codeVA, 1, false, evIllegal, 0, codeVA, 0},
 		{"misaligned pc", 0, codeVA + 1, 1, false, evMisaligned, 0, codeVA + 1, 0},
 		{"unmapped pc", 0, dataVA + 4096, 1, false, evFault, 2, dataVA + 4096, 0},
-		{"unaligned exclusive", 0xc85f7c20, codeVA, 1, false, evMisaligned, 0, dataVA + 1, 0},
+		{"unaligned exclusive", 0xc87f0820, codeVA, 1, false, evMisaligned, 0, dataVA + 1, 0}, // ldxp x0, x2: 16 bytes
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m.code(codeVA, tc.word)

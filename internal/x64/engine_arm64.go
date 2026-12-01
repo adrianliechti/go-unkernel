@@ -313,7 +313,11 @@ func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 // hostUsable reports whether translated code can run with the task's
 // control of floating point: not with denormals taken for zero or results
 // flushed to it, which AArch64 does otherwise than x86-64.
-func hostUsable(r *registers) bool { return r.mxcsr&(1<<15|1<<6) == 0 }
+func hostUsable(r *registers) bool {
+	// A guest that is offered AVX runs VEX instructions here: they need
+	// the kernel to have enabled them in XCR0, as it does.
+	return r.mxcsr&(1<<15|1<<6) == 0 && (SupportedISA&isaAVX == 0 || r.xcr0&6 == 6)
+}
 
 // load gives the state what translated code has there of the task's
 // registers, and save gives the task what it left there. last is the exit

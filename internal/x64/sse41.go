@@ -6,6 +6,69 @@ import (
 	x "golang.org/x/arch/x86/x86asm"
 )
 
+// dot is DPPS (n 4) or DPPD (n 8) in each lane of 16 bytes of d and s,
+// into d, and reports whether no exception stopped it. Each product and
+// each sum is an operation of its own, which rounds as MXCSR says and has
+// exceptions of its own, also for a product that is a denormal operand of
+// a sum. The products that imm leaves out are +0. The lanes go step by
+// step together: the products, the sums of two, their sum. An exception
+// that is not masked stops the instruction after the step that has it.
+// What a step flags then differs on AMD's processors: SSE's DPPS and DPPD
+// flag only exceptions found before the operations computed, if there is
+// one such, as other instructions do; VEX's flag every exception.
+func (c *CPU) dot(n int, d, s []byte, imm byte, vex bool) bool {
+	mul, add := x.MULPS, x.ADDPS
+	if n == 8 {
+		mul, add = x.MULPD, x.ADDPD
+	}
+	flag := c.raise
+	if vex {
+		flag = c.flag
+	}
+	var t ymm
+	lanes := len(d) / 16
+	var status uint32
+	for l := 0; l < 16*lanes; l += 16 {
+		for j := 0; j < 16; j += n {
+			if imm&(0x10<<(j/n)) != 0 {
+				copy(t[l+j:l+j+n], d[l+j:])
+				status |= c.arithmetic(mul, t[l+j:], s[l+j:], n)
+			}
+		}
+	}
+	if flag(status) {
+		return false
+	}
+	status = 0
+	for l := 0; l < 16*lanes; l += 16 {
+		status |= c.arithmetic(add, t[l:], t[l+n:], n)
+		if n == 4 {
+			status |= c.arithmetic(add, t[l+8:], t[l+12:], n)
+		}
+	}
+	if flag(status) {
+		return false
+	}
+	if n == 4 {
+		status = 0
+		for l := 0; l < 16*lanes; l += 16 {
+			status |= c.arithmetic(add, t[l:], t[l+8:], n)
+		}
+		if flag(status) {
+			return false
+		}
+	}
+	clear(d)
+	for l := 0; l < 16*lanes; l += 16 {
+		for j := 0; j < 16/n; j++ {
+			if imm&(1<<j) != 0 {
+				copy(d[l+j*n:], t[l:l+n])
+			}
+		}
+	}
+	return true
+}
+
 func (c *CPU) sse41() bool {
 	i := c.inst
 	a, b := i.Args[0], i.Args[1]
@@ -130,43 +193,12 @@ func (c *CPU) sse41() bool {
 			le.PutUint64(d[j:], uint64(v))
 		}
 	case x.DPPD, x.DPPS:
-		// Each product and each sum is an operation of its own, which
-		// rounds as MXCSR says and has exceptions of its own, also for
-		// a product that is a denormal operand of a sum. The products
-		// that imm leaves out are +0. An exception that is not masked
-		// stops the instruction at the step that has it: the products,
-		// the sums of two, or their sum.
-		var t vector
-		n, mul, add := 4, x.MULPS, x.ADDPS
+		n := 4
 		if i.Op == x.DPPD {
-			n, mul, add = 8, x.MULPD, x.ADDPD
+			n = 8
 		}
-		var status uint32
-		for j := 0; j < 16; j += n {
-			if imm&(0x10<<(j/n)) != 0 {
-				copy(t[j:j+n], d[j:j+n])
-				status |= c.arithmetic(mul, t[j:], s[j:], n)
-			}
-		}
-		if c.raise(status) {
+		if !c.dot(n, d[:], s[:], byte(imm), false) {
 			return true
-		}
-		status = c.arithmetic(add, t[:], t[n:], n)
-		if n == 4 {
-			status |= c.arithmetic(add, t[8:], t[12:], n)
-			if c.raise(status) {
-				return true
-			}
-			status = c.arithmetic(add, t[:], t[8:], n)
-		}
-		if c.raise(status) {
-			return true
-		}
-		d = vector{}
-		for j := 0; j < 16/n; j++ {
-			if imm&(1<<j) != 0 {
-				copy(d[j*n:], t[:n])
-			}
 		}
 	case x.ROUNDPD, x.ROUNDPS, x.ROUNDSD, x.ROUNDSS:
 		n := 4

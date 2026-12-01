@@ -66,6 +66,13 @@ type CPU struct {
 	next, addr, detail, count, isa uint64
 	event                          int
 	access                         uint32
+	// The registers and the instruction on which a VEX instruction runs
+	// the SSE instruction of each of its lanes (avx.go), and the
+	// exceptions of floating point that they found.
+	lane      registers
+	laneInst  x.Inst
+	collect   bool
+	collected uint32
 }
 
 func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
@@ -118,7 +125,7 @@ func (c *CPU) Translated() *Stats {
 }
 
 func (c *CPU) SetISA(mask uint64) uint64 {
-	c.isa = mask & SupportedISA
+	c.isa = isaClosure(mask & SupportedISA)
 	return c.isa
 }
 
@@ -359,18 +366,41 @@ func decode(b []byte) (x.Inst, error) {
 	var inst x.Inst
 	var err error
 	matched := false
-	// Segment and address-size overrides may precede the three-byte VEX.
+	// Segment and address-size overrides may precede a VEX prefix (vex.go),
+	// and so may a REX prefix that another prefix follows, which counts
+	// for nothing. No other prefix may.
 	for p, prefix := range b[:min(12, len(b))] {
 		switch prefix {
 		case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67:
 			continue
-		case 0xc4:
-			inst, matched, err = decodeBMI(b, p)
+		case 0xc4, 0xc5:
+			inst, err = decodeVEX(b, p)
+			matched = true
+		case 0x66, 0xf0, 0xf2, 0xf3:
+			if vexAfterPrefix(b[p:]) {
+				inst, err, matched = x.Inst{}, x.ErrUnrecognized, true
+			}
+		default:
+			if prefix&0xf0 != 0x40 || p+1 >= len(b) {
+				break
+			}
+			switch b[p+1] {
+			case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67:
+				continue
+			}
+			if vexAfterPrefix(b[p:]) {
+				inst, err, matched = x.Inst{}, x.ErrUnrecognized, true
+			}
 		}
 		break
 	}
 	if !matched {
 		inst, err = decodeChecked(b)
+		if err == nil && inst.Op >= x.KADDB && inst.Op < opANDN {
+			// What x86asm decodes of EVEX: AVX-512, which this processor
+			// does not have.
+			inst, err = x.Inst{}, x.ErrUnrecognized
+		}
 	}
 	// x86asm represents ModRM disp32 as an unsigned word. Long mode
 	// sign-extends it. The A0..A3 moffs encodings have a full address.

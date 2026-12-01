@@ -18,6 +18,9 @@ func mxcsrRun(t *testing.T, code string, setup func(r *registers)) (ri, rn regis
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A NOP first, which runs translated also where the translation of
+	// the instruction leaves a number to the interpreter.
+	b = append([]byte{0x90}, b...)
 	ci, _, rip := snippetCPU(t, false, 0, b, false, 1)
 	cn, _, rnp := snippetCPU(t, true, 0, b, false, 1)
 	defer ci.Close()

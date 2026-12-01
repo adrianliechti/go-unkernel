@@ -192,6 +192,11 @@ func snippetRegisters(r *registers, at, seed uint64) {
 	r.mxcsr = 0x1f80
 	r.flags = 0x202 | seed&1
 	r.rip = at
+	// What the kernel enables: x87 and SSE, and AVX where it is offered.
+	r.xcr0 = 3
+	if SupportedISA&isaAVX != 0 {
+		r.xcr0 = 7
+	}
 }
 
 func TestTranslatorMatchesInterpreter(t *testing.T) {
@@ -233,7 +238,7 @@ func TestTranslatorMatchesInterpreter(t *testing.T) {
 						}
 						for x := range ri.ymm {
 							if ri.ymm[x] != rn.ymm[x] {
-								t.Errorf("xmm%d: %x, the interpreter's is %x", x, rn.ymm[x][:16], ri.ymm[x][:16])
+								t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.ymm[x], ri.ymm[x])
 							}
 						}
 						t.Fatalf("seed %d round %d: rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x",

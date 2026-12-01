@@ -105,7 +105,7 @@ func (t *translator) grouped(ti *tinst, g *group) opnd {
 func groupAccess(ti *tinst) access {
 	p, info := &ti.p, ti.info
 	switch info.kind {
-	case kInt, kSSE, kXG, kXGw, kGX:
+	case kInt, kSSE, kXG, kXGw, kGX, kAVX:
 	default:
 		return access{}
 	}
@@ -117,7 +117,7 @@ func groupAccess(ti *tinst) access {
 		size = ti.inst.MemBytes
 	}
 	_, first := ti.inst.Args[0].(x.Mem)
-	return access{ok: size > 0 && size <= 16, size: size, write: info.store && first}
+	return access{ok: size > 0 && size <= 32, size: size, write: info.store && first}
 }
 
 // exit emits the way out to the engine through exit d.
@@ -213,7 +213,8 @@ func (t *translator) check(ti *tinst, size int, write, align bool) {
 	t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
 	var miss int
 	if align {
-		t.testImm(hA, ^0xff0)
+		// Aligned to size, 16 or 32, and in the page.
+		t.testImm(hA, ^int32(1<<12-size))
 		miss = t.jcc(ccNE)
 	} else {
 		t.aluImm(aluCmp, true, xr(hA), int32(1<<12-size+1))
@@ -844,6 +845,8 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		return t.generic(ti), false
 	case kVex:
 		return t.vex(ti), false
+	case kAVX:
+		return t.avx(ti), false
 	case kDiv:
 		return t.div(ti), false
 	case kLea:

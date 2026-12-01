@@ -9,6 +9,10 @@ import (
 	"testing"
 )
 
+// snippetsMayInterpret says that a snippet may run on the interpreter
+// alone, as one of VEX instructions only does on an ARM64 host.
+var snippetsMayInterpret bool
+
 // snippet runs code on the interpreter and on the translator like
 // TestTranslatorMatchesInterpreter does, and reports the first difference.
 // undefined says that the flags at the end are not compared.
@@ -48,7 +52,7 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 				}
 				for x := range ri.ymm {
 					if ri.ymm[x] != rn.ymm[x] {
-						t.Errorf("xmm%d: %x, the interpreter's is %x", x, rn.ymm[x][:16], ri.ymm[x][:16])
+						t.Errorf("ymm%d: %x, the interpreter's is %x", x, rn.ymm[x], ri.ymm[x])
 					}
 				}
 				t.Fatalf("seed %d round %d: rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x",
@@ -67,7 +71,7 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 				t.Fatalf("seed %d round %d: budget, count and event %x, the interpreter's are %x", seed, round, cn.ram[24:64], ci.ram[24:64])
 			}
 		}
-		if cn.NativeInstructions == 0 {
+		if cn.NativeInstructions == 0 && !snippetsMayInterpret {
 			t.Fatal("nothing ran translated")
 		}
 		ci.Close()

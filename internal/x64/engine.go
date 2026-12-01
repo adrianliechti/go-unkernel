@@ -925,7 +925,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 		e.turn.resume, e.turn.index, e.turn.n = d.resume, i, 0
 	}
 	e.turn.vpn = vpn
-	if va>>47 != 0 || vpn&(tlbSize-1) != i || vpn != (va+uint64(d.size)-1)>>12 || d.align && va&15 != 0 {
+	if va>>47 != 0 || vpn&(tlbSize-1) != i || vpn != (va+uint64(d.size)-1)>>12 || d.align && va&(uint64(d.size)-1) != 0 {
 		return 0
 	}
 	var access uint32

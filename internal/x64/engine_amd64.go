@@ -72,6 +72,13 @@ func hostOK() bool {
 		cpu.X86.HasBMI1 && cpu.X86.HasBMI2 && cpu.X86.HasCX16 && hostExtended()
 }
 
+// hostYMM reports whether the guest's YMM registers are the host's while
+// translated code runs: whether the guest may have AVX and the host has
+// it. A host without AVX leaves the guest's VEX instructions to the
+// interpreter, and one without AVX2, FMA or F16C those of the extension
+// (classifyAVX).
+func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
+
 // patch makes the jump at site go to target.
 func (e *engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
@@ -88,12 +95,34 @@ func (e *engine) emitStubs() {
 	a.mov(true, hSt, xr(hRDI))
 	a.mxcsr(3, slot(slotHostMX))
 	a.mxcsr(2, slot(slotMX))
+	a.mov(true, hA, slot(slotRegs))
+	ymm := hostYMM()
+	var dirty, done int
+	if ymm {
+		// The upper halves of the guest's YMM registers are loaded only
+		// if one of them is not zero: on Intel's processors an SSE
+		// instruction is slower while they are in use.
+		a.mov(true, hB, xm(hA, frameXMM+16))
+		for i := range int32(32) {
+			if i > 0 {
+				a.alu(aluOr, true, hB, xm(hA, frameXMM+32*(i/2)+16+8*(i%2)))
+			}
+		}
+		dirty = a.jcc(ccNE)
+	}
 	if cpu.X86.HasAVX {
 		a.raw(0xc5, 0xf8, 0x77) // vzeroupper: the guest's code is SSE
 	}
-	a.mov(true, hA, slot(slotRegs))
 	for i := range uint8(16) {
 		a.movdq(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+	}
+	if ymm {
+		done = a.jmp()
+		a.bind(dirty)
+		for i := range uint8(16) {
+			a.movdqy(0x6f, i, xm(hA, frameXMM+32*int32(i)))
+		}
+		a.bind(done)
 	}
 	a.mov(false, hRAX, slot(slotFlags))
 	a.loadFlags()
@@ -118,7 +147,14 @@ func (e *engine) emitStubs() {
 	a.saveFlags()
 	a.movTo(false, slot(slotFlags), hRAX)
 	for i := range uint8(16) {
-		a.movdq(0x7f, i, xm(hA, frameXMM+32*int32(i)))
+		if ymm {
+			a.movdqy(0x7f, i, xm(hA, frameXMM+32*int32(i)))
+		} else {
+			a.movdq(0x7f, i, xm(hA, frameXMM+32*int32(i)))
+		}
+	}
+	if ymm {
+		a.raw(0xc5, 0xf8, 0x77) // vzeroupper, for Go's code
 	}
 	a.mxcsr(3, slot(slotMX))
 	a.mxcsr(2, slot(slotHostMX))
@@ -133,8 +169,10 @@ func (e *engine) emitStubs() {
 func (e *engine) unstack() {}
 
 // hostUsable reports whether translated code can run with the task's
-// control of floating point: it runs with the guest's own MXCSR.
-func hostUsable(*registers) bool { return true }
+// control of floating point: it runs with the guest's own MXCSR. A guest
+// that is offered AVX runs its VEX instructions on the host: they need the
+// kernel to have enabled them in XCR0, as it does.
+func hostUsable(r *registers) bool { return SupportedISA&isaAVX == 0 || r.xcr0&6 == 6 }
 
 // missAt says which access exit d left for: its place in the table and the
 // guest address. Translated code leaves the place in hB and, in hA, the

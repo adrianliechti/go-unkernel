@@ -286,7 +286,7 @@ def main():
             source=Path(tmp)/"probe.S"
             obj=Path(tmp)/"probe.o"
             source.write_text(assembly(arch,cases))
-            flags=["-march=armv8.2-a+crypto+crc+lse"] if arch=="arm64" else []
+            flags=["-march=armv8.6-a+crypto+sha3+crc+lse+fp16+fp16fml"] if arch=="arm64" else []
             subprocess.run([os.getenv("CLANG","clang"),"-target",triple,*flags,"-c",source,"-o",obj],check=True)
             copier=os.getenv("LLVM_OBJCOPY") or shutil.which("llvm-objcopy") or "objcopy"
             elf=out/(arch+".elf")

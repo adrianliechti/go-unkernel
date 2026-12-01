@@ -1,0 +1,11 @@
+hwcap efb3f7fb hwcap2 00004181
+cpu        a2e6a62020b9ac43
+fp16       125a2354752871d4
+dot-rdm    8bacda68c90644b9
+bf16       11dff548eafdc938
+fcma       42cfcfb5fa948fe9
+jscvt-frnt 2e01e26360d14d54
+flagm      dca5e1a1f7f52532
+rcpc       d22ac0d167804eb5
+pauth      9365aee42d68bc30
+strings    c52ade3caef0531f

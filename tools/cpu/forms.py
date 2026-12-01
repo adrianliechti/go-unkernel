@@ -103,7 +103,150 @@ def arm64():
     }.items():
         group = "float" if name.startswith(("f","scvt","ucvt")) else "integer"
         add(group,name,code)
+    arm64_v86(add)
+    arm64_v86fp(add)
     return forms
+
+
+def arm64_v86fp(add):
+    """The floating-point extensions of ARMv8.2 to ARMv8.7 that Roomette
+    advertises: half precision (FP16), its widening multiplications (FHM),
+    complex numbers (FCMA), BFloat16, FJCVTZS (JSCVT), FRINT32Z and its kin
+    (FRINTTS), and FPCR's FIZ, AH and NEP (AFP).
+
+    Some forms take the packed singles and doubles of the inputs, which are
+    finite as halves and BFloat16 numbers too; others take the bits of x0 and
+    x1, which are NaNs, zeros, infinities and denormal numbers in some rows.
+    Those of AFP set FPCR, record FPSR in x0 and clear FPCR again. FRECPE
+    and FRSQRTE of singles are not among them: under AH a processor with
+    FEAT_RPRES, as the reference is, gives a finer estimate than the one
+    without it that Roomette is.
+    """
+    bits = "mov v0.d[0],x0\n mov v0.d[1],x1\n mov v1.d[0],x1\n mov v1.d[1],x0\n "
+    for op in "fadd fsub fmul fdiv fmax fmin fmaxnm fminnm fnmul fabd fmulx frecps frsqrts".split():
+        add("fp16", f"{op} h", f"{op} h0,h0,h1")
+    for op in "fsqrt fneg fabs frintn frintm frintp frintz frinta frintx frinti frecpe frsqrte frecpx".split():
+        add("fp16", f"{op} h", f"{op} h0,h1")
+    for op in "fadd fmla fmls fmulx fdiv frecps fmaxnmp faddp fminp facgt fcmge".split():
+        add("fp16", f"{op} 8h", f"{op} v0.8h,v0.8h,v1.8h")
+        add("fp16", f"{op} 8h bits", f"{bits}{op} v0.8h,v0.8h,v1.8h")
+    for op in "fsqrt frecpe frsqrte frintx fcvtzs fcvtnu scvtf ucvtf".split():
+        add("fp16", f"{op} 8h", f"{op} v0.8h,v1.8h")
+    for op in "fmaxnmv fminnmv fmaxv fminv".split():
+        add("fp16", f"{op} 8h", f"{op} h0,v1.8h")
+    for code in ("fmadd h0,h0,h1,h1", "fnmsub h0,h1,h0,h1", "fcmp h0,h1", "fcmpe h0,#0.0",
+                 "fccmp h0,h1,#4,ne", "fcsel h0,h0,h1,gt", "fcvtzs w0,h1", "fcvtau x0,h1",
+                 "fcvtzs x0,h1,#7", "scvtf h0,w0", "ucvtf h0,x0,#40", "fmov w0,h1", "fmov h0,x0",
+                 "fmov h0,#-1.5", "fmov v0.8h,#0.125", "faddp h0,v1.2h", "fmla v0.8h,v0.8h,v1.h[5]",
+                 "fmulx h0,h0,v1.h[2]", "fcmeq v0.8h,v1.8h,#0.0", "scvtf v0.8h,v1.8h,#3",
+                 "fmlal v0.4s,v0.4h,v1.4h", "fmlal2 v0.4s,v0.4h,v1.4h", "fmlsl v0.2s,v0.2h,v1.2h",
+                 "fmlsl2 v0.4s,v0.4h,v1.h[7]", "fmlal v0.4s,v0.4h,v1.h[3]",
+                 "fcmla v0.4s,v0.4s,v1.4s,#90", "fcmla v0.8h,v1.8h,v0.8h,#180", "fcmla v0.2d,v0.2d,v1.2d,#270",
+                 "fcmla v0.4s,v1.4s,v0.s[1],#0", "fcmla v0.4h,v0.4h,v1.h[1],#90",
+                 "fcadd v0.4s,v0.4s,v1.4s,#90", "fcadd v0.2d,v1.2d,v0.2d,#270", "fcadd v0.8h,v0.8h,v1.8h,#90",
+                 "bfcvt h0,s1", "bfcvtn v0.4h,v1.4s", "bfcvtn2 v0.8h,v1.4s", "bfdot v0.4s,v0.8h,v1.8h",
+                 "bfdot v0.2s,v1.4h,v0.2h[1]", "bfmmla v0.4s,v0.8h,v1.8h", "bfmlalb v0.4s,v0.8h,v1.8h",
+                 "bfmlalt v0.4s,v1.8h,v0.8h", "bfmlalb v0.4s,v1.8h,v0.h[6]",
+                 "fjcvtzs w0,d1", "frint32z s0,s1", "frint32x d0,d1", "frint64z v0.4s,v1.4s",
+                 "frint64x v0.2d,v1.2d"):
+        name = code.replace(",", " ").replace("  ", " ")
+        add("fp16", name, code)
+        if not code.startswith(("fmov", "fcmp", "fccmp", "fcsel")):
+            add("fp16", name + " fpsr", f"{bits}msr fpsr,xzr\n {code}\n mrs x5,fpsr\n eor x0,x5,x0,lsl #8")
+    afp = ("fadd s0,s0,s1", "fmul d0,d0,d1", "fdiv v0.4s,v0.4s,v1.4s", "fsqrt d0,d1", "fmadd s0,s0,s1,s0",
+           "fmls v0.2d,v0.2d,v1.2d", "fmax v0.4s,v0.4s,v1.4s", "fminnm s0,s0,s1", "fmaxp v0.4s,v0.4s,v1.4s",
+           "fminv s0,v1.4s", "fabs v0.2d,v1.2d", "fneg s0,s1", "fnmul d0,d0,d1", "fabd s0,s0,s1",
+           "fcmge v0.4s,v0.4s,v1.4s", "fcvt s0,d1", "fcvtn v0.4h,v1.4s", "fcvtzs x0,d1", "frintx s0,s1",
+           "frecpe d0,d1", "frsqrte h0,h1", "frecps s0,s0,s1", "frecpx s0,s1", "scvtf s0,x0,#60",
+           "fadd h0,h0,h1", "fmlal v0.4s,v0.4h,v1.4h", "bfcvt h0,s1", "bfdot v0.4s,v0.8h,v1.8h",
+           "bfmlalt v0.4s,v0.8h,v1.8h", "fcmla v0.4s,v0.4s,v1.4s,#0", "fjcvtzs w0,d1", "frint32x s0,s1")
+    for fpcr in (1, 2, 3, 4, 0x1000002, 0x1000007):
+        set_fpcr = f"movz x4,#{fpcr & 0xffff}\n movk x4,#{fpcr >> 16},lsl #16\n msr fpcr,x4\n msr fpsr,xzr\n "
+        for code in afp:
+            name = code.split()[0] + " " + code.split()[1].split(",")[0] + f" fpcr {fpcr:x}"
+            add("afp", name, f"{bits}{set_fpcr}{code}\n mrs x5,fpsr\n msr fpcr,xzr\n eor x0,x5,x0,lsl #8")
+
+
+def arm64_v86(add):
+    """The integer extensions of ARMv8.1 to ARMv8.6 that Roomette advertises.
+
+    Pointer authentication runs with the keys of the processor, so its forms
+    are those whose results do not depend on them: the strip, a pointer
+    signed and then authenticated or stripped, and branches and loads through
+    a pointer signed just before. Unaligned ordered, exclusive and atomic
+    accesses stay within 16 bytes, which LSE2 allows.
+    """
+    vectors = "mov v0.d[0],x0\n mov v0.d[1],x1\n mov v1.d[0],x1\n mov v1.d[1],x0\n "
+    for op in ("sqrdmlah", "sqrdmlsh"):
+        for lane in ("4h", "8h", "2s", "4s"):
+            add("rdm", f"{op} {lane}", f"{vectors}{op} v0.{lane},v0.{lane},v1.{lane}")
+        add("rdm", f"{op} h", f"{vectors}{op} h0,h0,h1")
+        add("rdm", f"{op} s", f"{vectors}{op} s0,s0,s1")
+        add("rdm", f"{op} 8h elem", f"{vectors}{op} v0.8h,v0.8h,v1.h[5]")
+        add("rdm", f"{op} 2s elem", f"{vectors}{op} v0.2s,v0.2s,v1.s[3]")
+        add("rdm", f"{op} s elem", f"{vectors}{op} s0,s0,v1.s[1]")
+        add("rdm", f"{op} qc", f"movi v1.8h,#0x80,lsl #8\n msr fpsr,xzr\n {op} v0.8h,v1.8h,v1.8h\n mrs x0,fpsr")
+    for op in ("sdot", "udot"):
+        add("dotprod", f"{op} 4s", f"{vectors}{op} v0.4s,v0.16b,v1.16b")
+        add("dotprod", f"{op} 2s", f"{vectors}{op} v0.2s,v0.8b,v1.8b")
+        add("dotprod", f"{op} 4s elem", f"{vectors}{op} v0.4s,v0.16b,v1.4b[3]")
+        add("dotprod", f"{op} 2s elem", f"{vectors}{op} v0.2s,v0.8b,v1.4b[1]")
+    for name, code in {
+        "ldapr": "ldapr x0,[x3]", "ldapr w": "ldapr w0,[x3]", "ldaprb": "ldaprb w0,[x3]", "ldaprh": "ldaprh w0,[x3]",
+        "ldapur x": "ldapur x0,[x3,#3]", "ldapur w": "add x4,x3,#8\n ldapur w0,[x4,#-5]",
+        "ldapurb": "ldapurb w0,[x3,#9]", "ldapurh": "ldapurh w0,[x3,#5]",
+        "ldapursb x": "ldapursb x0,[x3,#7]", "ldapursb w": "ldapursb w0,[x3,#15]",
+        "ldapursh x": "ldapursh x0,[x3,#1]", "ldapursh w": "add x4,x3,#8\n ldapursh w0,[x4,#-1]",
+        "ldapursw": "ldapursw x0,[x3,#2]",
+        "stlur x": "stlur x1,[x3,#1]", "stlur w": "stlur w1,[x3,#4]", "stlurb": "stlurb w1,[x3,#7]",
+        "stlurh": "add x4,x3,#8\n stlurh w1,[x4,#-3]",
+        "ldar unaligned": "add x4,x3,#1\n ldar x0,[x4]", "stlr unaligned": "add x4,x3,#2\n stlr w1,[x4]",
+        "ldaxr unaligned": "add x4,x3,#4\n ldaxr x0,[x4]\n clrex",
+        "stxr unaligned": "add x4,x3,#3\n1: ldxr x5,[x4]\n stxr w0,x1,[x4]\n cbnz w0,1b",
+        "ldadd unaligned": "add x4,x3,#5\n ldadd w1,w0,[x4]", "cas unaligned": "add x4,x3,#6\n cas x0,x1,[x4]",
+        "swp unaligned": "add x4,x3,#2\n swph w1,w0,[x4]",
+        "casp unaligned": "add x4,x3,#4\n mov x6,x0\n mov x7,x1\n casp w0,w1,w6,w7,[x4]",
+    }.items():
+        add("rcpc" if name.startswith(("ldap", "stlur")) else "atomic", name, code)
+    for name, code in {
+        "cfinv": "cfinv", "rmif": "rmif x0,#13,#11", "rmif all": "rmif x1,#0,#15",
+        "setf8": "setf8 w0", "setf16": "setf16 w0", "axflag": "axflag", "xaflag": "xaflag",
+    }.items():
+        add("flagm", name, code)
+    lr = "mov x5,x30\n and x30,x0,#0xffffffffffff\n {}\n mov x0,x30\n mov x30,x5"
+    r1716 = "and x17,x0,#0xffffffffffff\n mov x16,x1\n {}\n mov x0,x17"
+    for key in ("a", "b"):
+        for kind in ("i", "d"):
+            pac, aut, xpac = f"pac{kind}{key}", f"aut{kind}{key}", f"xpac{kind}"
+            # A pointer of the lower half keeps its tag, and its address
+            # whatever its extension. Only one with a good extension
+            # authenticates: FPAC would trap on the others.
+            add("pauth", pac, f"and x0,x0,#0xff7fffffffffffff\n {pac} x0,x1\n {xpac} x0")
+            add("pauth", aut, f"and x0,x0,#0xff00ffffffffffff\n {pac} x0,x1\n {aut} x0,x1")
+            add("pauth", f"{pac[:4]}z{pac[4:]}", f"and x0,x0,#0xffffffffffff\n {pac[:4]}z{pac[4:]} x0\n {xpac} x0")
+            add("pauth", f"{aut[:4]}z{aut[4:]}", f"and x0,x0,#0xffffffffffff\n {pac[:4]}z{pac[4:]} x0\n {aut[:4]}z{aut[4:]} x0")
+        for mod in ("sp", "z"):
+            add("pauth", f"paci{key}{mod}", lr.format(f"paci{key}{mod}\n xpaclri"))
+            add("pauth", f"auti{key}{mod}", lr.format(f"paci{key}{mod}\n auti{key}{mod}"))
+        add("pauth", f"paci{key}1716", r1716.format(f"paci{key}1716\n xpaci x17"))
+        add("pauth", f"auti{key}1716", r1716.format(f"paci{key}1716\n auti{key}1716"))
+        add("pauth", f"bra{key}", f"adr x4,1f\n paci{key} x4,x1\n bra{key} x4,x1\n mov x0,#7\n1:")
+        add("pauth", f"bra{key}z", f"adr x4,1f\n paciz{key} x4\n bra{key}z x4\n mov x0,#7\n1:")
+        add("pauth", f"blra{key}", f"mov x5,x30\n adr x4,1f\n paci{key} x4,x0\n blra{key} x4,x0\n mov x0,#7\n1: mov x30,x5")
+        add("pauth", f"blra{key}z", f"mov x5,x30\n adr x4,1f\n paciz{key} x4\n blra{key}z x4\n mov x0,#7\n1: mov x30,x5")
+        add("pauth", f"reta{key}", f"mov x5,x30\n adr x30,1f\n paci{key}sp\n reta{key}\n mov x0,#7\n1: mov x30,x5")
+        add("pauth", f"ldra{key}", f"pacdz{key} x3\n ldra{key} x0,[x3,#8]")
+    for name, code in {
+        "xpaci": "xpaci x0", "xpacd": "xpacd x0", "xpaclri": lr.replace("and x30,x0,#0xffffffffffff", "mov x30,x0").format("xpaclri"),
+        "pacga": "pacga x0,x0,x1\n and x0,x0,#0xffffffff",
+        "ldraa writeback": "mov x4,x3\n pacdza x4\n ldraa x0,[x4,#8]!\n sub x4,x4,x3\n add x0,x0,x4",
+    }.items():
+        add("pauth", name, code)
+    for name, code in {
+        "sb": "sb", "dit": "msr dit,#1\n mrs x0,dit\n msr dit,#0\n mrs x1,dit\n orr x0,x0,x1",
+        "dc cvap": "dc cvap,x3", "dc cvadp": "dc cvadp,x3",
+    }.items():
+        add("system", name, code)
 
 
 def amd64():

@@ -28,9 +28,13 @@ x86 tasks get x86-64's rt signal frame with the xsave area and
 rt_sigreturn (x86_signal.c), its ptrace regsets and core dump notes
 (x86_ptrace.c), a vDSO (syscall stubs and the sigreturn trampoline, for
 AT_SYSINFO_EHDR and handlers without SA_RESTORER), emulation of the
-vsyscall page, AT_PLATFORM x86_64, AT_HWCAP and /proc/cpuinfo in x86's
-format, AUDIT_ARCH_X86_64 and x86-64's strict seccomp numbers.
-kw.x86isa= takes the x86 features to offer, as kw.isa= the arm64 ones.
+vsyscall page, AT_PLATFORM x86_64, AT_HWCAP, AT_HWCAP2 (FSGSBASE) and
+/proc/cpuinfo in x86's format, AUDIT_ARCH_X86_64 and x86-64's strict
+seccomp numbers. kw.x86isa= takes the x86 features to offer, as kw.isa=
+the arm64 ones; as in Linux's cpuid-deps.c, AVX, XSAVEOPT and XSAVEC
+need XSAVE, and FMA, F16C and AVX2 need AVX. With AVX a task starts with
+XCR0 = x87 | SSE | AVX, and its signal frames and NT_X86_XSTATE carry
+the upper YMM halves.
 
 Based on the x86-64 user ABI of JeremySu0818's native x86 front end
 (https://github.com/JeremySu0818/unkernel, branch x64-main), which
@@ -41,7 +45,7 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/Kconfig                            |  10 +
  arch/wasm/Makefile                           |   4 +
  arch/wasm/include/asm/Kbuild                 |   3 +
- arch/wasm/include/asm/elf.h                  |  54 ++-
+ arch/wasm/include/asm/elf.h                  |  55 ++-
  arch/wasm/include/asm/hwcap.h                |   7 +
  arch/wasm/include/asm/kw_emu.h               | 123 +++++-
  arch/wasm/include/asm/mmu.h                  |   3 +
@@ -52,9 +56,9 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/include/asm/syscall.h              |  42 +-
  arch/wasm/include/asm/thread_info.h          |  10 +-
  arch/wasm/include/asm/unistd.h               |  12 +
- arch/wasm/include/asm/x86.h                  | 264 +++++++++++++
+ arch/wasm/include/asm/x86.h                  | 265 +++++++++++++
  arch/wasm/kernel/Makefile                    |   1 +
- arch/wasm/kernel/cpu.c                       |   5 +
+ arch/wasm/kernel/cpu.c                       |  11 +-
  arch/wasm/kernel/kwemu_stub.c                |  26 ++
  arch/wasm/kernel/process.c                   |  24 ++
  arch/wasm/kernel/prof.c                      |   8 +-
@@ -63,16 +67,16 @@ Co-developed-by: JeremySu0818 <xinghong.su0818@gmail.com>
  arch/wasm/kernel/syscalls/Makefile           |  30 ++
  arch/wasm/kernel/syscalls/syscall_x86_64.tbl | 396 +++++++++++++++++++
  arch/wasm/kernel/traps.c                     | 286 +++++++++++++-
- arch/wasm/kernel/x86_cpu.c                   | 169 ++++++++
+ arch/wasm/kernel/x86_cpu.c                   | 213 ++++++++++
  arch/wasm/kernel/x86_fpu.c                   |  68 ++++
- arch/wasm/kernel/x86_ptrace.c                | 211 ++++++++++
+ arch/wasm/kernel/x86_ptrace.c                | 233 +++++++++++
  arch/wasm/kernel/x86_signal.c                | 319 +++++++++++++++
  arch/wasm/kernel/x86_sys.c                   | 337 ++++++++++++++++
  arch/wasm/kernel/x86_syscall_table.c         |  28 ++
  arch/wasm/mm/fault.c                         |  14 +
  arch/wasm/mm/sigpage.c                       | 126 ++++++
  arch/wasm/mm/tlb.c                           |   6 +
- 34 files changed, 2667 insertions(+), 19 deletions(-)
+ 34 files changed, 2740 insertions(+), 20 deletions(-)
  create mode 100644 arch/wasm/include/asm/x86.h
  create mode 100644 arch/wasm/kernel/syscalls/Makefile
  create mode 100644 arch/wasm/kernel/syscalls/syscall_x86_64.tbl
@@ -106,7 +110,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
 --- a/arch/wasm/Makefile
 +++ b/arch/wasm/Makefile
-@@ -59,6 +59,10 @@ ifneq ($(KWEMU),)
+@@ -41,6 +41,10 @@ ifneq ($(KWEMU),)
  libs-y += $(KWEMU)
  endif
  
@@ -132,7 +136,7 @@ diff --git a/arch/wasm/include/asm/Kbuild b/arch/wasm/include/asm/Kbuild
 diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 --- a/arch/wasm/include/asm/elf.h
 +++ b/arch/wasm/include/asm/elf.h
-@@ -24,26 +24,61 @@ typedef struct user_fpsimd_state elf_fpregset_t;
+@@ -24,26 +24,62 @@ typedef struct user_fpsimd_state elf_fpregset_t;
  #define ELF_CLASS	ELFCLASS64
  #define ELF_DATA	ELFDATA2LSB
  
@@ -157,18 +161,18 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  #define ELF_PLATFORM		("aarch64")
 +#endif
  
--/* cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP2/3. */
+-/* cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP3. */
 +/*
-+ * cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP2/3.
-+ * An x86 task gets CPUID.1:EDX (x86_cpu.c).
++ * cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP3.
++ * An x86 task gets CPUID.1:EDX and x86's HWCAP2 (x86_cpu.c).
 + */
 +#ifdef CONFIG_WASM_X86
 +#define ELF_HWCAP		(test_thread_flag(TIF_X86) ? kw_x86_elf_hwcap : kw_elf_hwcap)
-+#define ELF_HWCAP2		(0UL)
++#define ELF_HWCAP2		(test_thread_flag(TIF_X86) ? kw_x86_elf_hwcap2 : kw_elf_hwcap2)
 +#define ELF_HWCAP3		(0UL)
 +#else
  #define ELF_HWCAP		(kw_elf_hwcap)
- #define ELF_HWCAP2		(0UL)
+ #define ELF_HWCAP2		(kw_elf_hwcap2)
  #define ELF_HWCAP3		(0UL)
 +#endif
  
@@ -186,6 +190,7 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 +		    x86_signal_minsigstksz : signal_minsigstksz); \
 +} while (0)
 +extern unsigned long kw_x86_elf_hwcap;
++extern unsigned long kw_x86_elf_hwcap2;
 +extern unsigned long x86_signal_minsigstksz;
 +#else
  #define ARCH_DLINFO						\
@@ -196,8 +201,8 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
  
  extern unsigned long signal_minsigstksz;
  
-@@ -65,7 +100,22 @@ do {									\
- 	__d->pstate = (regs)->user.nzcv;				\
+@@ -65,7 +101,22 @@ do {									\
+ 	__d->pstate = (regs)->user.nzcv | (regs)->user.pstate;		\
  } while (0);
  
 +#ifdef CONFIG_WASM_X86
@@ -222,10 +227,10 @@ diff --git a/arch/wasm/include/asm/elf.h b/arch/wasm/include/asm/elf.h
 diff --git a/arch/wasm/include/asm/hwcap.h b/arch/wasm/include/asm/hwcap.h
 --- a/arch/wasm/include/asm/hwcap.h
 +++ b/arch/wasm/include/asm/hwcap.h
-@@ -20,6 +20,13 @@ void kw_isa_init(struct kw_cpu *cpu);
- u64 kw_isa_enabled(void);
- /* AT_HWCAP. */
- extern unsigned long kw_elf_hwcap;
+@@ -28,6 +28,13 @@ extern unsigned long kw_elf_hwcap2;
+ extern u32 kw_pstate_bits;
+ /* The FPCR bits user mode has: KW_FPCR_MASK, and KW_FPCR_AFP with AFP. */
+ extern u32 kw_fpcr_bits;
 +#ifdef CONFIG_WASM_X86
 +/* The same for x86 (x86_cpu.c): kw_x64_set_isa() at boot, per CPU. */
 +void kw_x86_isa_init(struct kw_cpu *cpu);
@@ -251,10 +256,10 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 + * per task, and blocks of the two ISAs never share a cache entry.
 + *
 + * AArch64: A64 instruction set, ARMv8.0-A user mode (EL0),
-  * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
-  * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-  * extensions, LSE atomics, SHA-512 and SHA-3 are optional features
-@@ -80,7 +86,7 @@
+  * little-endian, with FP and AdvSIMD. The crypto extensions, LSE atomics,
+  * SHA-512, SHA-3 and the later user features up to ARMv8.6-A's BF16 and
+  * ARMv8.7-A's AFP (KW_ISA_*, below) are optional, enabled only when this
+@@ -82,7 +88,7 @@
  extern "C" {
  #endif
  
@@ -263,7 +268,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  
  /*
   * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
-@@ -117,6 +123,11 @@ enum kw_event_kind {
+@@ -121,6 +127,11 @@ enum kw_event_kind {
  				  not naturally aligned (ev.addr = the
  				  address); pc at the instruction */
  	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
@@ -275,7 +280,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
  };
  
  enum kw_access {
-@@ -228,6 +239,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
+@@ -271,6 +282,114 @@ uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
   */
  void kw_host_reset(struct kw_cpu *cpu);
  
@@ -476,8 +481,8 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 +#define KSTK_EIP(tsk)	instruction_pointer(task_pt_regs(tsk))
 +#define KSTK_ESP(tsk)	user_stack_pointer(task_pt_regs(tsk))
  
- #endif /* __ASSEMBLER__ */
- 
+ /*
+  * PR_PAC_RESET_KEYS and PR_PAC_{SET,GET}_ENABLED_KEYS (cpu.c): kwemu's
 diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
 --- a/arch/wasm/include/asm/ptrace.h
 +++ b/arch/wasm/include/asm/ptrace.h
@@ -509,7 +514,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
  #define PT_CAUSE_NONE		(-1UL)
  #define PT_CAUSE_SYSCALL	0x15UL	/* like arm64 ESR_ELx_EC_SVC64 */
  
-@@ -35,24 +54,48 @@ struct pt_regs {
+@@ -40,24 +59,48 @@ struct pt_regs {
  #define KW_FPSR_MASK	((1U << 27) | (1U << 7) | 0x1fU)
  
  #define user_mode(regs)			(!(regs)->kernel)
@@ -721,7 +726,7 @@ diff --git a/arch/wasm/include/asm/x86.h b/arch/wasm/include/asm/x86.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/x86.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,265 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * x86-64 user space beside arm64 (CONFIG_WASM_X86): the x86 user ABI's
@@ -942,8 +947,9 @@ new file mode 100644
 +/* The x86 syscall table (x86_sys.c, from syscalls/syscall_x86_64.tbl). */
 +extern void * const x86_sys_call_table[];
 +
-+/* AT_HWCAP of an x86 task (CPUID.1:EDX), AT_MINSIGSTKSZ. */
++/* AT_HWCAP of an x86 task (CPUID.1:EDX), AT_HWCAP2, AT_MINSIGSTKSZ. */
 +extern unsigned long kw_x86_elf_hwcap;
++extern unsigned long kw_x86_elf_hwcap2;
 +extern unsigned long x86_signal_minsigstksz;
 +/* XCR0 an x86 task starts with (x87, SSE, and AVX when enabled). */
 +extern u64 kw_xcr0_default;
@@ -1000,7 +1006,23 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 --- a/arch/wasm/kernel/cpu.c
 +++ b/arch/wasm/kernel/cpu.c
-@@ -171,6 +171,11 @@ static int c_show(struct seq_file *m, void *v)
+@@ -232,10 +232,14 @@ void __init kw_isa_init(struct kw_cpu *cpu)
+  * and changes nothing, PR_PAC_GET_ENABLED_KEYS reports the four address
+  * keys, and PR_PAC_SET_ENABLED_KEYS accepts what leaves them all enabled.
+  * Without KW_ISA_PAUTH all three fail with -EINVAL, as on an arm64 CPU
+- * without pointer authentication.
++ * without pointer authentication, and so they do for an x86 task.
+  */
+ static bool kw_pac_task(struct task_struct *tsk)
+ {
++#ifdef CONFIG_WASM_X86
++	if (test_tsk_thread_flag(tsk, TIF_X86))
++		return false;
++#endif
+ 	return kw_isa_got & KW_ISA_PAUTH;
+ }
+ 
+@@ -294,6 +298,11 @@ static int c_show(struct seq_file *m, void *v)
  {
  	unsigned long cpu_id = (unsigned long)v - 1;
  
@@ -1142,15 +1164,15 @@ diff --git a/arch/wasm/kernel/prof.c b/arch/wasm/kernel/prof.c
 diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
 --- a/arch/wasm/kernel/ptrace.c
 +++ b/arch/wasm/kernel/ptrace.c
-@@ -16,6 +16,7 @@
- #include <linux/ptrace.h>
+@@ -21,6 +21,7 @@
  #include <linux/regset.h>
  #include <linux/sched/task_stack.h>
+ #include <asm/hwcap.h>
 +#include <asm/x86.h>
  #include <asm/syscall.h>
  
  #define PSR_NZCV	(PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT)
-@@ -235,6 +236,10 @@ static const struct user_regset_view user_aarch64_view = {
+@@ -314,6 +315,10 @@ static const struct user_regset_view user_aarch64_view = {
  
  const struct user_regset_view *task_user_regset_view(struct task_struct *task)
  {
@@ -1164,15 +1186,15 @@ diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
 diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 --- a/arch/wasm/kernel/signal.c
 +++ b/arch/wasm/kernel/signal.c
-@@ -28,6 +28,7 @@
- #include <asm/syscall.h>
+@@ -30,6 +30,7 @@
+ #include <asm/hwcap.h>
  #include <asm/kw_emu.h>
  #include <asm/kwcpu.h>
 +#include <asm/x86.h>
  
  struct rt_sigframe {
  	struct siginfo info;
-@@ -271,6 +272,13 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
+@@ -274,6 +275,13 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
  {
  	unsigned long continue_addr = 0, restart_addr = 0;
  	int retval = 0;
@@ -1940,11 +1962,12 @@ diff --git a/arch/wasm/kernel/x86_cpu.c b/arch/wasm/kernel/x86_cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_cpu.c
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,213 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): which x86 features kwemu runs, and what an
-+ * x86 task is told (AT_HWCAP, the XCR0 it starts with). kw.x86isa= on
++ * x86 task is told (AT_HWCAP, AT_HWCAP2, the XCR0 it starts with,
++ * /proc/cpuinfo's flags in Linux's X86_FEATURE_* order). kw.x86isa= on
 + * the command line takes the same list as /proc/cpuinfo's flag names,
 + * each with + or - (or x86_64 alone: the baseline), as kw.isa= does for
 + * arm64 (cpu.c).
@@ -1965,9 +1988,14 @@ new file mode 100644
 +
 +struct kw_x86_ext {
 +	const char *name;
-+	u64 kw;
++	u64 kw;		/* KW_X64_ISA_* bit; 0 for one that is always there */
 +};
 +
++/*
++ * In Linux's order after the baseline (kw_x86_isa_init()): CPUID 1 ECX,
++ * 0x80000001 ECX, 7.0 EBX, 0xd.1 EAX. There is no "osxsave", which Linux
++ * does not list either.
++ */
 +static const struct kw_x86_ext kw_x86_exts[] = {
 +	{ "pni",	KW_X64_ISA_SSE3 },
 +	{ "pclmulqdq",	KW_X64_ISA_PCLMULQDQ },
@@ -1983,21 +2011,44 @@ new file mode 100644
 +	{ "avx",	KW_X64_ISA_AVX },
 +	{ "f16c",	KW_X64_ISA_F16C },
 +	{ "rdrand",	KW_X64_ISA_RDRAND },
++	{ "lahf_lm",	KW_X64_ISA_LAHF_LM },
++	{ "abm",	KW_X64_ISA_LZCNT },
 +	{ "fsgsbase",	KW_X64_ISA_FSGSBASE },
 +	{ "bmi1",	KW_X64_ISA_BMI1 },
 +	{ "avx2",	KW_X64_ISA_AVX2 },
 +	{ "bmi2",	KW_X64_ISA_BMI2 },
++	{ "erms",	0 },
 +	{ "rdseed",	KW_X64_ISA_RDSEED },
 +	{ "sha_ni",	KW_X64_ISA_SHA },
 +	{ "xsaveopt",	KW_X64_ISA_XSAVEOPT },
 +	{ "xsavec",	KW_X64_ISA_XSAVEC },
-+	{ "lahf_lm",	KW_X64_ISA_LAHF_LM },
-+	{ "abm",	KW_X64_ISA_LZCNT },
 +};
++
++/*
++ * A feature that builds on another is off without it, as Linux's
++ * cpuid-deps.c turns it off: AVX needs the XSAVE state the kernel enables
++ * in XCR0, XSAVEOPT and XSAVEC need XSAVE, and FMA, AVX2 and F16C need
++ * AVX (F16C's VEX encodings raise #UD unless XCR0 has the AVX state).
++ */
++static const struct {
++	u64 kw, needs;
++} kw_x86_deps[] = {
++	{ KW_X64_ISA_AVX,	KW_X64_ISA_XSAVE },
++	{ KW_X64_ISA_XSAVEOPT,	KW_X64_ISA_XSAVE },
++	{ KW_X64_ISA_XSAVEC,	KW_X64_ISA_XSAVE },
++	{ KW_X64_ISA_FMA,	KW_X64_ISA_AVX },
++	{ KW_X64_ISA_F16C,	KW_X64_ISA_AVX },
++	{ KW_X64_ISA_AVX2,	KW_X64_ISA_AVX },
++};
++
++/* x86's AT_HWCAP2 bit for FSGSBASE (arch/x86/include/uapi/asm/hwcap2.h). */
++#define X86_HWCAP2_FSGSBASE	BIT(1)
 +
 +static u64 kw_x86_want __initdata = ~(u64)0;
 +/* CPUID.1:EDX of the baseline (fpu ... sse2), as x86's AT_HWCAP. */
 +unsigned long kw_x86_elf_hwcap __ro_after_init = 0x178bfbffUL;
++/* x86's AT_HWCAP2: FSGSBASE when user mode may use it. */
++unsigned long kw_x86_elf_hwcap2 __ro_after_init;
 +u64 kw_xcr0_default __ro_after_init = 0x3;
 +static u64 kw_x86_got __ro_after_init;
 +/* /proc/cpuinfo's flags for an x86 task (x86_cpuinfo_show). */
@@ -2035,7 +2086,7 @@ new file mode 100644
 +		for (i = 0; i < ARRAY_SIZE(kw_x86_exts); i++)
 +			if (!strcmp(tok, kw_x86_exts[i].name))
 +				break;
-+		if (i == ARRAY_SIZE(kw_x86_exts)) {
++		if (i == ARRAY_SIZE(kw_x86_exts) || !kw_x86_exts[i].kw) {
 +			pr_warn("kw.x86isa: ignoring '%s'\n", tok);
 +			continue;
 +		}
@@ -2048,6 +2099,21 @@ new file mode 100644
 +}
 +early_param("kw.x86isa", kw_x86_isa_param);
 +
++/* isa without the features whose prerequisites it lacks. */
++static u64 __init kw_x86_deps_met(u64 isa)
++{
++	u64 was;
++	int i;
++
++	do {
++		was = isa;
++		for (i = 0; i < ARRAY_SIZE(kw_x86_deps); i++)
++			if ((isa & kw_x86_deps[i].needs) != kw_x86_deps[i].needs)
++				isa &= ~kw_x86_deps[i].kw;
++	} while (isa != was);
++	return isa;
++}
++
 +/* CPU 0 at boot (tlb.c), after kw_cpu_init; the others take kw_x86_isa_enabled(). */
 +void __init kw_x86_isa_init(struct kw_cpu *cpu)
 +{
@@ -2056,23 +2122,23 @@ new file mode 100644
 +	int i;
 +
 +	/* No i386 tasks yet (no CONFIG_COMPAT): leave its mode out. */
-+	got = kw_x64_set_isa(cpu, kw_x86_want & ~KW_X64_ISA_IA32);
++	got = kw_x64_set_isa(cpu, kw_x86_deps_met(kw_x86_want & ~KW_X64_ISA_IA32));
++	/* kwemu may implement a feature without the one it builds on. */
++	if (kw_x86_deps_met(got) != got)
++		got = kw_x64_set_isa(cpu, kw_x86_deps_met(got));
 +	kw_x86_got = got;
-+	if ((got & (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX)) == (KW_X64_ISA_XSAVE | KW_X64_ISA_AVX))
-+		kw_xcr0_default = 0x7;
-+	else
-+		kw_xcr0_default = 0x3;
++	/* x87 and SSE, and the upper YMM halves with AVX (which has XSAVE). */
++	kw_xcr0_default = got & KW_X64_ISA_AVX ? 0x7 : 0x3;
++	kw_x86_elf_hwcap2 = got & KW_X64_ISA_FSGSBASE ? X86_HWCAP2_FSGSBASE : 0;
 +
 +	p += scnprintf(p, end - p,
 +		       "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca "
 +		       "cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx "
-+		       "rdtscp lm constant_tsc rep_good nopl cpuid tsc_known_freq erms");
++		       "rdtscp lm constant_tsc rep_good nopl cpuid tsc_known_freq");
 +	for (i = 0; i < ARRAY_SIZE(kw_x86_exts); i++) {
 +		if ((kw_x86_exts[i].kw & got) != kw_x86_exts[i].kw)
 +			continue;
 +		p += scnprintf(p, end - p, " %s", kw_x86_exts[i].name);
-+		if (kw_x86_exts[i].kw == KW_X64_ISA_XSAVE)
-+			p += scnprintf(p, end - p, " osxsave");
 +	}
 +	pr_info("kwemu: x86-64 tasks: %s (supported %#llx, enabled %#llx)\n",
 +		kw_x86_flags, kw_x64_isa_supported(), got);
@@ -2187,7 +2253,7 @@ diff --git a/arch/wasm/kernel/x86_ptrace.c b/arch/wasm/kernel/x86_ptrace.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/x86_ptrace.c
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,233 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * x86 tasks (CONFIG_WASM_X86): x86-64's ptrace regsets (NT_PRSTATUS with
@@ -2202,6 +2268,7 @@ new file mode 100644
 +#include <linux/ptrace.h>
 +#include <linux/regset.h>
 +#include <linux/sched/task_stack.h>
++#include <linux/string.h>
 +#include <asm/syscall.h>
 +#include <asm/x86.h>
 +
@@ -2322,6 +2389,15 @@ new file mode 100644
 +	return 0;
 +}
 +
++/*
++ * NT_X86_XSTATE: the standard-format XSAVE image of what XCR0 enables (x87,
++ * SSE and, with AVX, the upper YMM halves), XSTATE_BV = XCR0. As x86's
++ * xstateregs_get(), the first word of the software-reserved bytes holds
++ * XCR0 (USER_XSTATE_XCR0_WORD: gdb reads it there), and a task without
++ * XSAVE has no such regset (-ENODEV).
++ */
++#define X86_XSTATE_XCR0_OFFSET	464
++
 +static int xstateregs_get(struct task_struct *target,
 +			  const struct user_regset *regset, struct membuf to)
 +{
@@ -2331,7 +2407,10 @@ new file mode 100644
 +	u8 ymmh[256];
 +	int i;
 +
++	if (!(kw_x86_isa_enabled() & KW_X64_ISA_XSAVE))
++		return -ENODEV;
 +	kw_save_fxsave(r, &fx);
++	memcpy((u8 *)&fx + X86_XSTATE_XCR0_OFFSET, &r->xcr0, sizeof(r->xcr0));
 +	membuf_write(&to, &fx, sizeof(fx));
 +	membuf_write(&to, hdr, sizeof(hdr));
 +	for (i = 0; i < 16; i++)
@@ -2352,6 +2431,8 @@ new file mode 100644
 +	} buf;
 +	int ret, i;
 +
++	if (!(kw_x86_isa_enabled() & KW_X64_ISA_XSAVE))
++		return -ENODEV;
 +	kw_save_fxsave(r, &buf.fx);
 +	memset(buf.hdr, 0, sizeof(buf.hdr));
 +	buf.hdr[0] = r->xcr0;
@@ -2360,7 +2441,14 @@ new file mode 100644
 +	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &buf, 0, sizeof(buf));
 +	if (ret)
 +		return ret;
++	/* As x86's validate_user_xstate_header(): XCR0's features, standard format. */
++	if ((buf.hdr[0] & ~r->xcr0) ||
++	    memchr_inv(&buf.hdr[1], 0, sizeof(buf.hdr) - sizeof(buf.hdr[0])))
++		return -EINVAL;
 +	kw_restore_fxsave(r, &buf.fx);
++	/* A component missing from XSTATE_BV is in its initial state. */
++	if (!(buf.hdr[0] & 4))
++		memset(buf.ymmh, 0, sizeof(buf.ymmh));
 +	for (i = 0; i < 16; i++)
 +		memcpy(&r->ymm[i][2], buf.ymmh + i * 16, 16);
 +	return 0;

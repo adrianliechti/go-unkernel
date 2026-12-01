@@ -48,26 +48,38 @@ vDSO:
 - uapi: arm64's fcntl, signal (SA_RESTORER, MINSIGSTKSZ 5120), mman,
   param, posix_types, statfs, auxvec, ptrace, sigcontext, sve_context,
   ucontext and hwcap headers.
-- ELF: EM_AARCH64, AT_PLATFORM "aarch64", AT_HWCAP2/3 = 0,
+- ELF: EM_AARCH64, AT_PLATFORM "aarch64", AT_HWCAP3 = 0,
   AT_MINSIGSTKSZ, uname -m aarch64.
 - seccomp: filters see AUDIT_ARCH_AARCH64 and arm64's syscall numbers.
 - clone: child x0 = 0, CLONE_SETTLS sets TPIDR_EL0, CLONE_BACKWARDS;
   exec zeroes every register including TPIDR_EL0 and FPCR.
 - signals: arm64's rt_sigframe with an fpsimd_context record and a frame
-  record; handlers return to sa_restorer when SA_RESTORER is set, else
-  to the [sigpage] trampoline (mov x8, #139; svc #0).
+  record, pstate NZCV and DIT; handlers return to sa_restorer when
+  SA_RESTORER is set, else to the [sigpage] trampoline (mov x8, #139;
+  svc #0).
 - exclusives: every entry to user mode clears the exclusive monitor, as
   ERET does on arm64, so an STXR after a syscall, a fault, an interrupt
   or a task switch fails and an LDXR/STXR loop retries.
-- features: AT_HWCAP is FP | ASIMD | CPUID | the KW_ISA_* features kwemu
-  implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, SHA3, SHA512).
-  kwemu answers the MRS of the ID registers itself, so the kernel
-  emulates none. /proc/cpuinfo is in arm64's format for kwemu's MIDR_EL1,
-  with the Features line in HWCAP bit order. kw.isa= takes armv8, -feat
-  and +feat, with the Features names (and "lse" for atomics), for A/B
-  measurements and bisecting.
+- features: AT_HWCAP and AT_HWCAP2 are FP | ASIMD | EVTSTRM | CPUID and
+  the KW_ISA_* features kwemu implements whose prerequisites are on:
+  AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, SHA3, SHA512 and the later
+  user features of an Apple M-series core (FP16 as fphp and asimdhp,
+  RDM, DotProd, FHM, JSCVT, FCMA, LRCPC, LRCPC2, DPB, DPB2, FlagM,
+  FlagM2, FRINTTS, LSE2, DIT, SB, PAuth as paca and pacg, BF16, and AFP,
+  whose FPCR.FIZ, AH and NEP signal frames and ptrace then keep); no SVE,
+  MTE, BTI, SSBS or I8MM. kwemu answers the MRS of the ID registers
+  itself, so the kernel emulates none, and its WFE never waits, which
+  keeps EVTSTRM's promise. Pointer authentication has an
+  IMPLEMENTATION DEFINED algorithm whose PAC is 0 and no keys:
+  PR_PAC_RESET_KEYS changes nothing, every address key stays enabled.
+  /proc/cpuinfo is in arm64's format for kwemu's MIDR_EL1, with the
+  Features line in arm64's order (HWCAP, then HWCAP2 bits). kw.isa=
+  takes armv8, all, -feat and +feat, with the Features names (and
+  aliases such as "lse" for atomics), for A/B measurements and
+  bisecting.
 - ptrace: arm64's regsets (NT_PRSTATUS, NT_PRFPREG, NT_ARM_TLS,
-  NT_ARM_SYSTEM_CALL) on the task's struct kw_regs, with
+  NT_ARM_SYSTEM_CALL, and NT_ARM_PAC_MASK and NT_ARM_PAC_ENABLED_KEYS
+  with pointer authentication) on the task's struct kw_regs, with
   HAVE_ARCH_TRACEHOOK, so gdb and strace work; a tracer changes or skips
   a syscall through NT_ARM_SYSTEM_CALL, as on arm64. PTRACE_SINGLESTEP
   runs kw_run() with a budget of 1 and reports SIGTRAP/TRAP_TRACE, as
@@ -183,12 +195,12 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/entry-common.h     |   35 +
  arch/wasm/include/asm/entry.h            |   24 +
  arch/wasm/include/asm/futex.h            |   70 ++
- arch/wasm/include/asm/hwcap.h            |   25 +
+ arch/wasm/include/asm/hwcap.h            |   33 +
  arch/wasm/include/asm/io.h               |   23 +
  arch/wasm/include/asm/irq.h              |   56 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  246 +++++
+ arch/wasm/include/asm/kw_emu.h           |  289 ++++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -199,8 +211,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/park.h             |   77 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
  arch/wasm/include/asm/pgtable.h          |  535 ++++++++++
- arch/wasm/include/asm/processor.h        |   98 ++
- arch/wasm/include/asm/ptrace.h           |   72 ++
+ arch/wasm/include/asm/processor.h        |  113 +++
+ arch/wasm/include/asm/ptrace.h           |   77 ++
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
  arch/wasm/include/asm/smp.h              |   57 ++
@@ -237,7 +249,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/Makefile                |   31 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
- arch/wasm/kernel/cpu.c                   |  196 ++++
+ arch/wasm/kernel/cpu.c                   |  319 ++++++
  arch/wasm/kernel/entry.S                 |  174 ++++
  arch/wasm/kernel/head.S                  |   45 +
  arch/wasm/kernel/irq.c                   |  307 ++++++
@@ -246,11 +258,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
  arch/wasm/kernel/process.c               |  500 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
- arch/wasm/kernel/ptrace.c                |  263 +++++
+ arch/wasm/kernel/ptrace.c                |  342 +++++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
  arch/wasm/kernel/setup.c                 |   70 ++
- arch/wasm/kernel/signal.c                |  324 ++++++
+ arch/wasm/kernel/signal.c                |  327 ++++++
  arch/wasm/kernel/smp.c                   |  204 ++++
  arch/wasm/kernel/sync.c                  |   35 +
  arch/wasm/kernel/sys.c                   |   27 +
@@ -272,7 +284,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10403 insertions(+)
+ 106 files changed, 10679 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1030,9 +1042,9 @@ new file mode 100644
 +#define ELF_PLATFORM_SIZE	16
 +#define ELF_PLATFORM		("aarch64")
 +
-+/* cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP2/3. */
++/* cpu.c: FP, ASIMD and what kw_set_isa() enabled; nothing in HWCAP3. */
 +#define ELF_HWCAP		(kw_elf_hwcap)
-+#define ELF_HWCAP2		(0UL)
++#define ELF_HWCAP2		(kw_elf_hwcap2)
 +#define ELF_HWCAP3		(0UL)
 +
 +/* No vDSO, so no AT_SYSINFO_EHDR: musl and glibc fall back to syscalls. */
@@ -1051,14 +1063,14 @@ new file mode 100644
 +/* Core dump notes come from the ptrace regsets (ptrace.c), as on arm64. */
 +#define CORE_DUMP_USE_REGSET
 +
-+/* struct user_pt_regs: x0..x30, sp, pc, pstate (NZCV, EL0t). */
++/* struct user_pt_regs: x0..x30, sp, pc, pstate (NZCV, DIT, EL0t). */
 +#define ELF_CORE_COPY_REGS(dest, regs)					\
 +do {									\
 +	struct user_pt_regs *__d = (struct user_pt_regs *)&(dest);	\
 +	memcpy(__d->regs, (regs)->user.x, sizeof(__d->regs));		\
 +	__d->sp = (regs)->user.sp;					\
 +	__d->pc = (regs)->user.pc;					\
-+	__d->pstate = (regs)->user.nzcv;				\
++	__d->pstate = (regs)->user.nzcv | (regs)->user.pstate;		\
 +} while (0);
 +
 +#define SET_PERSONALITY(ex) \
@@ -1213,7 +1225,7 @@ diff --git a/arch/wasm/include/asm/hwcap.h b/arch/wasm/include/asm/hwcap.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/hwcap.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,33 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_HWCAP_H
@@ -1229,13 +1241,21 @@ new file mode 100644
 +/*
 + * The arm64 features user space sees (cpu.c): kw.isa= masks kwemu's
 + * optional ones, kw_isa_init() picks the effective set once at boot, and
-+ * AT_HWCAP and the /proc/cpuinfo "Features" line report it.
++ * AT_HWCAP, AT_HWCAP2 and the /proc/cpuinfo "Features" line report it.
 + */
 +void kw_isa_init(struct kw_cpu *cpu);
 +/* The KW_ISA_* set kw_isa_init() enabled (for the other CPUs' kwemu). */
 +u64 kw_isa_enabled(void);
-+/* AT_HWCAP. */
++/* AT_HWCAP and AT_HWCAP2. */
 +extern unsigned long kw_elf_hwcap;
++extern unsigned long kw_elf_hwcap2;
++/*
++ * The PSTATE bits besides NZCV that user mode has, as struct kw_regs
++ * pstate keeps them: PSR_DIT_BIT with KW_ISA_DIT.
++ */
++extern u32 kw_pstate_bits;
++/* The FPCR bits user mode has: KW_FPCR_MASK, and KW_FPCR_AFP with AFP. */
++extern u32 kw_fpcr_bits;
 +#endif
 +
 +#endif /* _ASM_WASM_HWCAP_H */
@@ -1455,7 +1475,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,289 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1466,10 +1486,12 @@ new file mode 100644
 + * task's pt_regs).
 + *
 + * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
-+ * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
-+ * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-+ * extensions, LSE atomics, SHA-512 and SHA-3 are optional features
-+ * (KW_ISA_*, below), enabled only when this build implements them.
++ * little-endian, with FP and AdvSIMD. The crypto extensions, LSE atomics,
++ * SHA-512, SHA-3 and the later user features up to ARMv8.6-A's BF16 and
++ * ARMv8.7-A's AFP (KW_ISA_*, below) are optional, enabled only when this
++ * build implements them. No SVE, SME, MTE, BTI or SSBS: the BTI encodings
++ * in the hint space run as NOPs, and so do the PAC ones while KW_ISA_PAUTH
++ * is off.
 + * .agents/a64.md lists which instructions are implemented; every other
 + * encoding raises KW_EV_ILLEGAL.
 + *
@@ -1542,11 +1564,11 @@ new file mode 100644
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
-+ * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, tpidr_el0 280, and
-+ * the 32 128-bit V registers at 288 (16-byte aligned; each is two
-+ * little-endian 64-bit halves, low half first, i.e. the memory image of a
-+ * little-endian __uint128_t). Register number 31 is SP or XZR depending on
-+ * the instruction, as in the architecture; there is no x[31].
++ * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, pstate 276,
++ * tpidr_el0 280, and the 32 128-bit V registers at 288 (16-byte aligned;
++ * each is two little-endian 64-bit halves, low half first, i.e. the memory
++ * image of a little-endian __uint128_t). Register number 31 is SP or XZR
++ * depending on the instruction, as in the architecture; there is no x[31].
 + */
 +struct kw_regs {
 +	uint64_t x[31];
@@ -1556,7 +1578,9 @@ new file mode 100644
 +			      reads them); the other bits are zero */
 +	uint32_t fpcr;     /* FPCR as MSR/MRS see it */
 +	uint32_t fpsr;     /* FPSR (cumulative exception flags, QC) */
-+	uint32_t _pad;
++	uint32_t pstate;   /* the other PSTATE bits EL0 changes, where
++			      SPSR_EL1 and MRS keep them: DIT in bit 24
++			      (KW_ISA_DIT); the other bits are zero */
 +	uint64_t tpidr_el0;
 +	uint64_t v[32][2] __attribute__((aligned(16)));
 +} __attribute__((aligned(16)));
@@ -1650,13 +1674,17 @@ new file mode 100644
 +
 +/*
 + * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
-+ * (they map to the AT_HWCAP bits the kernel reports). Bits 8..63 are
-+ * reserved. An instruction of a feature that is not implemented, or not
-+ * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
++ * (they map to the AT_HWCAP and AT_HWCAP2 bits the kernel reports). Bits
++ * 24, 25, 28, 29 and 31..63 are reserved. An instruction of a feature that
++ * is not implemented, or not enabled, raises KW_EV_ILLEGAL like any other
++ * unknown encoding, and the ID registers MRS reads describe the enabled
++ * set. A feature that needs another is only enabled together with it: the
++ * kernel never asks for it alone, and kw_set_isa may drop it.
 + * kw_isa_supported() says which ones this build implements.
 + */
 +#define KW_ISA_AES	(1ULL << 0)	/* AESE, AESD, AESMC, AESIMC (HWCAP_AES) */
-+#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL) */
++#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL);
++					   needs KW_ISA_AES */
 +#define KW_ISA_SHA1	(1ULL << 2)	/* SHA1C, SHA1P, SHA1M, SHA1H, SHA1SU0/1 (HWCAP_SHA1) */
 +#define KW_ISA_SHA2	(1ULL << 3)	/* SHA256H, SHA256H2, SHA256SU0/1 (HWCAP_SHA2) */
 +#define KW_ISA_CRC32	(1ULL << 4)	/* CRC32B/H/W/X, CRC32CB/H/W/X (HWCAP_CRC32) */
@@ -1665,6 +1693,41 @@ new file mode 100644
 +#define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
 +					   needs KW_ISA_SHA2: kw_set_isa drops it without */
 +#define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
++#define KW_ISA_RDM	(1ULL << 8)	/* SQRDMLAH, SQRDMLSH (HWCAP_ASIMDRDM) */
++#define KW_ISA_FP16	(1ULL << 9)	/* half-precision FP and AdvSIMD arithmetic,
++					   FPCR.FZ16 (HWCAP_FPHP, HWCAP_ASIMDHP) */
++#define KW_ISA_DOTPROD	(1ULL << 10)	/* SDOT, UDOT (HWCAP_ASIMDDP) */
++#define KW_ISA_FHM	(1ULL << 11)	/* FMLAL, FMLAL2, FMLSL, FMLSL2 (HWCAP_ASIMDFHM);
++					   needs KW_ISA_FP16 */
++#define KW_ISA_JSCVT	(1ULL << 12)	/* FJCVTZS (HWCAP_JSCVT) */
++#define KW_ISA_FCMA	(1ULL << 13)	/* FCMLA, FCADD (HWCAP_FCMA) */
++#define KW_ISA_LRCPC	(1ULL << 14)	/* LDAPR, LDAPRB, LDAPRH (HWCAP_LRCPC) */
++#define KW_ISA_LRCPC2	(1ULL << 15)	/* LDAPUR*, STLUR* (HWCAP_ILRCPC);
++					   needs KW_ISA_LRCPC */
++#define KW_ISA_DPB	(1ULL << 16)	/* DC CVAP (HWCAP_DCPOP) */
++#define KW_ISA_DPB2	(1ULL << 17)	/* DC CVADP (HWCAP2_DCPODP); needs KW_ISA_DPB */
++#define KW_ISA_FLAGM	(1ULL << 18)	/* CFINV, RMIF, SETF8, SETF16 (HWCAP_FLAGM) */
++#define KW_ISA_FLAGM2	(1ULL << 19)	/* AXFLAG, XAFLAG (HWCAP2_FLAGM2);
++					   needs KW_ISA_FLAGM */
++#define KW_ISA_FRINTTS	(1ULL << 20)	/* FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
++					   (HWCAP2_FRINT) */
++#define KW_ISA_LSE2	(1ULL << 21)	/* single-copy atomicity of aligned 16-byte
++					   LDP/STP and of unaligned accesses within
++					   16 bytes (HWCAP_USCAT) */
++#define KW_ISA_DIT	(1ULL << 22)	/* PSTATE.DIT: MSR/MRS DIT, kept in struct
++					   kw_regs pstate (HWCAP_DIT) */
++#define KW_ISA_SB	(1ULL << 23)	/* SB (HWCAP_SB) */
++/* Bit 24 (SSBS) and bit 25 (BTI) are reserved. */
++#define KW_ISA_PAUTH	(1ULL << 26)	/* PAC*, AUT*, XPAC*, PACGA, BRA*, BLRA*,
++					   RETA*, LDRA* and the hint-space forms, with
++					   an IMPLEMENTATION DEFINED algorithm whose
++					   PAC is 0, and no keys (HWCAP_PACA, HWCAP_PACG) */
++#define KW_ISA_BF16	(1ULL << 27)	/* BFCVT, BFCVTN/N2, BFDOT, BFMLALB/T, BFMMLA
++					   (HWCAP2_BF16) */
++/* Bit 28 (I8MM) and bit 29 (ECV) are reserved. */
++#define KW_ISA_AFP	(1ULL << 30)	/* FPCR.FIZ, AH and NEP: alternate FP behaviour
++					   (HWCAP2_AFP) */
++/* Bits 31..63 are reserved. */
 +
 +/* The KW_ISA_* features this kwemu build implements. */
 +uint64_t kw_isa_supported(void);
@@ -1674,7 +1737,7 @@ new file mode 100644
 + * kw_isa_supported()) and disable all others; returns the enabled set.
 + * kw_cpu_init enables every implemented feature. Call it once at boot,
 + * after kw_cpu_init and before the first kw_run. The kernel advertises
-+ * exactly the returned set to user space (AT_HWCAP).
++ * exactly the returned set to user space (AT_HWCAP, AT_HWCAP2).
 + */
 +uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
 +
@@ -2690,7 +2753,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/processor.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,113 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PROCESSOR_H
@@ -2786,6 +2849,21 @@ new file mode 100644
 +#define KSTK_EIP(tsk)	(task_pt_regs(tsk)->user.pc)
 +#define KSTK_ESP(tsk)	(task_pt_regs(tsk)->user.sp)
 +
++/*
++ * PR_PAC_RESET_KEYS and PR_PAC_{SET,GET}_ENABLED_KEYS (cpu.c): kwemu's
++ * pointer authentication has no keys, and the address keys stay enabled.
++ */
++#define KW_PAC_ENABLED_KEYS						\
++	(PR_PAC_APIAKEY | PR_PAC_APIBKEY | PR_PAC_APDAKEY | PR_PAC_APDBKEY)
++int kw_pac_reset_keys(struct task_struct *tsk, unsigned long keys);
++int kw_pac_set_enabled_keys(struct task_struct *tsk, unsigned long keys,
++			    unsigned long enabled);
++int kw_pac_get_enabled_keys(struct task_struct *tsk);
++#define PAC_RESET_KEYS(tsk, arg)	kw_pac_reset_keys(tsk, arg)
++#define PAC_SET_ENABLED_KEYS(tsk, keys, enabled)			\
++	kw_pac_set_enabled_keys(tsk, keys, enabled)
++#define PAC_GET_ENABLED_KEYS(tsk)	kw_pac_get_enabled_keys(tsk)
++
 +#endif /* __ASSEMBLER__ */
 +
 +#endif /* _ASM_WASM_PROCESSOR_H */
@@ -2793,7 +2871,7 @@ diff --git a/arch/wasm/include/asm/ptrace.h b/arch/wasm/include/asm/ptrace.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/ptrace.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,77 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PTRACE_H
@@ -2826,8 +2904,13 @@ new file mode 100644
 +/* syscall_get_nr() outside a syscall; also the syscall a tracer skips. */
 +#define NO_SYSCALL		(-1)
 +
-+/* The FPCR and FPSR bits kwemu keeps (src/a64/common.zig, FPCR_MASK, FPSR_MASK). */
++/*
++ * The FPCR and FPSR bits kwemu keeps (src/a64/common.zig, FPCR_MASK,
++ * FPSR_MASK), and the FPCR bits it keeps with KW_ISA_AFP: NEP, AH and FIZ
++ * (hwcap.h's kw_fpcr_bits is the set the task has).
++ */
 +#define KW_FPCR_MASK	((1U << 26) | (1U << 25) | (1U << 24) | (3U << 22) | (1U << 19))
++#define KW_FPCR_AFP	((1U << 2) | (1U << 1) | (1U << 0))
 +#define KW_FPSR_MASK	((1U << 27) | (1U << 7) | 0x1fU)
 +
 +#define user_mode(regs)			(!(regs)->kernel)
@@ -5153,7 +5236,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,319 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -5161,59 +5244,116 @@ new file mode 100644
 +#include <linux/delay.h>
 +#include <linux/init.h>
 +#include <linux/kernel.h>
++#include <linux/prctl.h>
 +#include <linux/printk.h>
 +#include <linux/seq_file.h>
 +#include <linux/string.h>
 +#include <asm/hwcap.h>
 +#include <asm/kw_emu.h>
++#include <asm/processor.h>
++#include <asm/ptrace.h>
 +
 +/*
-+ * The arm64 features user space can detect: AT_HWCAP and the "Features"
-+ * line of /proc/cpuinfo, in HWCAP bit order (arm64's hwcap_str[]). FP and
-+ * ASIMD are part of what every kwemu runs (ARMv8.0-A with FP and AdvSIMD).
-+ * The optional ones are kwemu's KW_ISA_* features: listed only if kwemu
-+ * implements them (kw_set_isa) and kw.isa= leaves them on. Never listed:
-+ * SVE, SM3/SM4, RNG, PAC, BTI and the rest of v8.1+ that kwemu does
-+ * not run (OpenSSL and gcc's outline atomics pick code paths from these
-+ * bits).
++ * The arm64 features user space can detect: AT_HWCAP, AT_HWCAP2 and the
++ * "Features" line of /proc/cpuinfo, in arm64's order (hwcap_str[]: the
++ * HWCAP bits, then the HWCAP2 bits). FP and ASIMD are part of what every
++ * kwemu runs (ARMv8.0-A with FP and AdvSIMD), and EVTSTRM and CPUID are
++ * the kernel's (below). The optional ones are kwemu's KW_ISA_* features:
++ * listed only if kwemu implements them (kw_set_isa), kw.isa= leaves them
++ * on and the features they build on are on too. One KW_ISA_* feature can
++ * be two of arm64's: FP16 is fphp and asimdhp, PAUTH paca and pacg. Never
++ * listed: SVE, SME, MTE, SM3/SM4, RNG, BTI, SSBS, I8MM, ECV and the rest
++ * that kwemu does not run (OpenSSL, glibc and gcc's outline atomics
++ * pick code paths from these bits).
 + *
 + * CPUID (HWCAP bit 11) says that EL0 may read the ID registers
 + * (MIDR_EL1, MPIDR_EL1, REVIDR_EL1 and the ID_AA64* space, which Linux
 + * emulates on hardware). kwemu answers those MRS itself, with Linux's EL0
-+ * view and ID_AA64ISAR0_EL1 built from the enabled KW_ISA_* bits
++ * view and the ID_AA64ISAR* fields built from the enabled KW_ISA_* bits
 + * (.agents/a64.md), so the kernel never emulates MRS: an MRS kwemu
 + * refuses is an illegal instruction, SIGILL. Set KW_HWCAP_CPUID to 0 for a
 + * kwemu that does not answer them.
++ *
++ * EVTSTRM (HWCAP bit 2) promises that a WFE wakes up at least as often as
++ * arm64's event stream (every 100 us), so that a WFE loop without a SEV
++ * still makes progress. kwemu's WFE never waits (it runs as a NOP, like the
++ * other hints), which keeps that promise. Set KW_HWCAP_EVTSTRM to 0 for a
++ * kwemu whose WFE can wait for longer.
 + */
-+#define KW_HWCAP_CPUID	1
++#define KW_HWCAP_CPUID		1
++#define KW_HWCAP_EVTSTRM	1
 +
 +struct kw_isa_ext {
 +	const char *name;
-+	unsigned long hwcap;
++	unsigned long hwcap;	/* its AT_HWCAP bit, or */
++	unsigned long hwcap2;	/* its AT_HWCAP2 bit */
 +	u64 kw;		/* KW_ISA_* bit; 0 for one that is always there */
 +	const char *alias;	/* another name kw.isa= takes */
 +};
 +
-+/* In HWCAP bit order, as the Features line lists them. */
++/* arm64's order (HWCAP, then HWCAP2 bits), as the Features line lists them. */
 +static const struct kw_isa_ext kw_isa_exts[] = {
-+	{ "fp",		HWCAP_FP,	0 },
-+	{ "asimd",	HWCAP_ASIMD,	0 },
-+	{ "aes",	HWCAP_AES,	KW_ISA_AES },
-+	{ "pmull",	HWCAP_PMULL,	KW_ISA_PMULL },
-+	{ "sha1",	HWCAP_SHA1,	KW_ISA_SHA1 },
-+	{ "sha2",	HWCAP_SHA2,	KW_ISA_SHA2 },
-+	{ "crc32",	HWCAP_CRC32,	KW_ISA_CRC32 },
-+	{ "atomics",	HWCAP_ATOMICS,	KW_ISA_LSE,	"lse" },
-+	{ "cpuid",	HWCAP_CPUID,	0 },	/* only if KW_HWCAP_CPUID */
-+	{ "sha3",	HWCAP_SHA3,	KW_ISA_SHA3 },
-+	{ "sha512",	HWCAP_SHA512,	KW_ISA_SHA512 },
++	{ "fp",		HWCAP_FP,	0, 0 },
++	{ "asimd",	HWCAP_ASIMD,	0, 0 },
++	{ "evtstrm",	HWCAP_EVTSTRM,	0, 0 },	/* only if KW_HWCAP_EVTSTRM */
++	{ "aes",	HWCAP_AES,	0, KW_ISA_AES },
++	{ "pmull",	HWCAP_PMULL,	0, KW_ISA_PMULL },
++	{ "sha1",	HWCAP_SHA1,	0, KW_ISA_SHA1 },
++	{ "sha2",	HWCAP_SHA2,	0, KW_ISA_SHA2 },
++	{ "crc32",	HWCAP_CRC32,	0, KW_ISA_CRC32 },
++	{ "atomics",	HWCAP_ATOMICS,	0, KW_ISA_LSE,		"lse" },
++	{ "fphp",	HWCAP_FPHP,	0, KW_ISA_FP16,		"fp16" },
++	{ "asimdhp",	HWCAP_ASIMDHP,	0, KW_ISA_FP16 },
++	{ "cpuid",	HWCAP_CPUID,	0, 0 },	/* only if KW_HWCAP_CPUID */
++	{ "asimdrdm",	HWCAP_ASIMDRDM,	0, KW_ISA_RDM,		"rdm" },
++	{ "jscvt",	HWCAP_JSCVT,	0, KW_ISA_JSCVT },
++	{ "fcma",	HWCAP_FCMA,	0, KW_ISA_FCMA },
++	{ "lrcpc",	HWCAP_LRCPC,	0, KW_ISA_LRCPC },
++	{ "dcpop",	HWCAP_DCPOP,	0, KW_ISA_DPB,		"dpb" },
++	{ "sha3",	HWCAP_SHA3,	0, KW_ISA_SHA3 },
++	{ "asimddp",	HWCAP_ASIMDDP,	0, KW_ISA_DOTPROD,	"dotprod" },
++	{ "sha512",	HWCAP_SHA512,	0, KW_ISA_SHA512 },
++	{ "asimdfhm",	HWCAP_ASIMDFHM,	0, KW_ISA_FHM,		"fhm" },
++	{ "dit",	HWCAP_DIT,	0, KW_ISA_DIT },
++	{ "uscat",	HWCAP_USCAT,	0, KW_ISA_LSE2,		"lse2" },
++	{ "ilrcpc",	HWCAP_ILRCPC,	0, KW_ISA_LRCPC2,	"lrcpc2" },
++	{ "flagm",	HWCAP_FLAGM,	0, KW_ISA_FLAGM },
++	{ "sb",		HWCAP_SB,	0, KW_ISA_SB },
++	{ "paca",	HWCAP_PACA,	0, KW_ISA_PAUTH,	"pauth" },
++	{ "pacg",	HWCAP_PACG,	0, KW_ISA_PAUTH },
++	{ "dcpodp",	0, HWCAP2_DCPODP,	KW_ISA_DPB2,	"dpb2" },
++	{ "flagm2",	0, HWCAP2_FLAGM2,	KW_ISA_FLAGM2 },
++	{ "frint",	0, HWCAP2_FRINT,	KW_ISA_FRINTTS,	"frintts" },
++	{ "bf16",	0, HWCAP2_BF16,		KW_ISA_BF16 },
++	{ "afp",	0, HWCAP2_AFP,		KW_ISA_AFP },
++};
++
++/*
++ * A feature that builds on another is off without it, as on arm64, whose
++ * ID register fields cannot say otherwise (ID_AA64ISAR0_EL1.AES = 2 is
++ * AES and PMULL, .SHA2 = 2 SHA-256 and SHA-512, .TS = 2 FlagM and FlagM2;
++ * ID_AA64ISAR1_EL1.LRCPC = 2 LRCPC and LRCPC2, .DPB = 2 DPB and DPB2), and
++ * FHM is FP16's.
++ */
++static const struct {
++	u64 kw, needs;
++} kw_isa_deps[] = {
++	{ KW_ISA_PMULL,		KW_ISA_AES },
++	{ KW_ISA_SHA512,	KW_ISA_SHA2 },
++	{ KW_ISA_FHM,		KW_ISA_FP16 },
++	{ KW_ISA_LRCPC2,	KW_ISA_LRCPC },
++	{ KW_ISA_DPB2,		KW_ISA_DPB },
++	{ KW_ISA_FLAGM2,	KW_ISA_FLAGM },
 +};
 +
 +/* The KW_ISA_* features the command line leaves on (all of them). */
 +static u64 kw_isa_want __initdata = ~(u64)0;
 +/* What user space sees; the defaults are ARMv8.0-A with FP and AdvSIMD. */
-+static char kw_isa_str[128] __ro_after_init = "fp asimd";
++static char kw_isa_str[256] __ro_after_init = "fp asimd";
 +unsigned long kw_elf_hwcap __ro_after_init = HWCAP_FP | HWCAP_ASIMD;
++unsigned long kw_elf_hwcap2 __ro_after_init;
++u32 kw_pstate_bits __ro_after_init;
++u32 kw_fpcr_bits __ro_after_init = KW_FPCR_MASK;
 +static u64 kw_isa_got __ro_after_init;
 +
 +u64 kw_isa_enabled(void)
@@ -5224,12 +5364,14 @@ new file mode 100644
 +/*
 + * kw.isa=LIST: a comma-separated list applied from left to right. "armv8"
 + * turns every optional feature off (ARMv8.0-A with FP and AdvSIMD only),
-+ * "-feat" turns one off, "+feat" (or "feat") turns one back on if kwemu
-+ * implements it; the names are those of the Features line (aes, pmull,
-+ * sha1, sha2, crc32, atomics, sha3, sha512; "lse" is atomics too). For example
-+ * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse or kw.isa=armv8,+crc32.
-+ * kwemu runs SHA512 only together with SHA2 (kw_set_isa drops it
-+ * otherwise), so -sha2 turns both off.
++ * "all" turns them all back on (the default), "-feat" turns one off,
++ * "+feat" (or "feat") turns one back on if kwemu implements it; the names
++ * are those of the Features line, or the aliases in kw_isa_exts[] ("lse"
++ * for atomics, "fp16" for fphp, "pauth" for paca, ...). A name stands for
++ * its whole KW_ISA_* feature: -asimdhp turns fphp off too, -pacg paca.
++ * For example kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse,-pauth or
++ * kw.isa=armv8,+crc32. A feature whose prerequisite is off stays off
++ * (kw_isa_deps[]), so -sha2 turns sha512 off too and -fp16 asimdfhm.
 + */
 +static int __init kw_isa_param(char *arg)
 +{
@@ -5245,6 +5387,10 @@ new file mode 100644
 +			continue;
 +		if (!strcmp(tok, "armv8")) {
 +			kw_isa_want = 0;
++			continue;
++		}
++		if (!strcmp(tok, "all")) {
++			kw_isa_want = ~(u64)0;
 +			continue;
 +		}
 +		if (*tok == '-' || *tok == '+')
@@ -5266,16 +5412,36 @@ new file mode 100644
 +}
 +early_param("kw.isa", kw_isa_param);
 +
++/* isa without the features whose prerequisites it lacks. */
++static u64 __init kw_isa_deps_met(u64 isa)
++{
++	u64 was;
++	int i;
++
++	do {
++		was = isa;
++		for (i = 0; i < ARRAY_SIZE(kw_isa_deps); i++)
++			if ((isa & kw_isa_deps[i].needs) != kw_isa_deps[i].needs)
++				isa &= ~kw_isa_deps[i].kw;
++	} while (isa != was);
++	return isa;
++}
++
 +/* Called once at boot, after kw_cpu_init and before any user code runs. */
 +void __init kw_isa_init(struct kw_cpu *cpu)
 +{
 +	char *p = kw_isa_str, *end = kw_isa_str + sizeof(kw_isa_str);
-+	unsigned long hwcap = 0;
++	unsigned long hwcap = 0, hwcap2 = 0;
 +	u64 got;
 +	int i;
 +
-+	got = kw_set_isa(cpu, kw_isa_want);
++	got = kw_set_isa(cpu, kw_isa_deps_met(kw_isa_want));
++	/* kwemu may implement a feature without the one it builds on. */
++	if (kw_isa_deps_met(got) != got)
++		got = kw_set_isa(cpu, kw_isa_deps_met(got));
 +	kw_isa_got = got;
++	kw_pstate_bits = got & KW_ISA_DIT ? PSR_DIT_BIT : 0;
++	kw_fpcr_bits = KW_FPCR_MASK | (got & KW_ISA_AFP ? KW_FPCR_AFP : 0);
 +
 +	*p = 0;
 +	for (i = 0; i < ARRAY_SIZE(kw_isa_exts); i++) {
@@ -5285,13 +5451,53 @@ new file mode 100644
 +			continue;
 +		if (e->hwcap == HWCAP_CPUID && !KW_HWCAP_CPUID)
 +			continue;
++		if (e->hwcap == HWCAP_EVTSTRM && !KW_HWCAP_EVTSTRM)
++			continue;
 +		hwcap |= e->hwcap;
++		hwcap2 |= e->hwcap2;
 +		p += scnprintf(p, end - p, "%s%s", p == kw_isa_str ? "" : " ",
 +			       e->name);
 +	}
 +	kw_elf_hwcap = hwcap;
++	kw_elf_hwcap2 = hwcap2;
 +	pr_info("kwemu: features %s (kwemu implements %#llx, enabled %#llx)\n",
 +		kw_isa_str, kw_isa_supported(), got);
++}
++
++/*
++ * Pointer authentication (KW_ISA_PAUTH) has an IMPLEMENTATION DEFINED
++ * algorithm whose PAC is 0, so there are no keys to set and none can be
++ * turned off (SCTLR_EL1.En{IA,IB,DA,DB} stay 1). PR_PAC_RESET_KEYS succeeds
++ * and changes nothing, PR_PAC_GET_ENABLED_KEYS reports the four address
++ * keys, and PR_PAC_SET_ENABLED_KEYS accepts what leaves them all enabled.
++ * Without KW_ISA_PAUTH all three fail with -EINVAL, as on an arm64 CPU
++ * without pointer authentication.
++ */
++static bool kw_pac_task(struct task_struct *tsk)
++{
++	return kw_isa_got & KW_ISA_PAUTH;
++}
++
++int kw_pac_reset_keys(struct task_struct *tsk, unsigned long keys)
++{
++	if (!kw_pac_task(tsk) || (keys & ~(KW_PAC_ENABLED_KEYS | PR_PAC_APGAKEY)))
++		return -EINVAL;
++	return 0;
++}
++
++int kw_pac_set_enabled_keys(struct task_struct *tsk, unsigned long keys,
++			    unsigned long enabled)
++{
++	if (!kw_pac_task(tsk) || (keys & ~KW_PAC_ENABLED_KEYS) || enabled != keys)
++		return -EINVAL;
++	return 0;
++}
++
++int kw_pac_get_enabled_keys(struct task_struct *tsk)
++{
++	if (!kw_pac_task(tsk))
++		return -EINVAL;
++	return KW_PAC_ENABLED_KEYS;
 +}
 +
 +#ifdef CONFIG_PROC_FS
@@ -7953,25 +8159,30 @@ diff --git a/arch/wasm/kernel/ptrace.c b/arch/wasm/kernel/ptrace.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/ptrace.c
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,342 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ptrace and core dump register sets in arm64's layouts (based on
 + * arch/arm64/kernel/ptrace.c): NT_PRSTATUS (struct user_pt_regs),
-+ * NT_PRFPREG (struct user_fpsimd_state), NT_ARM_TLS and
-+ * NT_ARM_SYSTEM_CALL. They read and write the task's struct kw_regs in
-+ * pt_regs, which holds its whole user context whenever it is stopped.
-+ * There is no SVE, SME, PAC, MTE, GCS, POE or FPMR state, and no hardware
-+ * breakpoints or watchpoints (NT_ARM_HW_BREAK, NT_ARM_HW_WATCH).
++ * NT_PRFPREG (struct user_fpsimd_state), NT_ARM_TLS, NT_ARM_SYSTEM_CALL
++ * and, with pointer authentication, NT_ARM_PAC_MASK and
++ * NT_ARM_PAC_ENABLED_KEYS. They read and write the task's struct kw_regs
++ * in pt_regs, which holds its whole user context whenever it is stopped.
++ * There is no SVE, SME, MTE, GCS, POE or FPMR state, no pointer
++ * authentication keys (NT_ARM_PACA_KEYS, NT_ARM_PACG_KEYS: kwemu's PAC has
++ * none), and no hardware breakpoints or watchpoints (NT_ARM_HW_BREAK,
++ * NT_ARM_HW_WATCH).
 + *
 + * Single-step is the kernel's: while TIF_SINGLESTEP is set, user mode runs
 + * one instruction per kw_run() (traps.c).
 + */
 +
 +#include <linux/elf.h>
++#include <linux/prctl.h>
 +#include <linux/ptrace.h>
 +#include <linux/regset.h>
 +#include <linux/sched/task_stack.h>
++#include <asm/hwcap.h>
 +#include <asm/syscall.h>
 +
 +#define PSR_NZCV	(PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT)
@@ -7985,7 +8196,7 @@ new file mode 100644
 +	membuf_write(&to, regs->user.x, sizeof(regs->user.x));
 +	membuf_store(&to, (u64)regs->user.sp);
 +	membuf_store(&to, (u64)regs->user.pc);
-+	return membuf_store(&to, (u64)regs->user.nzcv);
++	return membuf_store(&to, (u64)(regs->user.nzcv | regs->user.pstate));
 +}
 +
 +/*
@@ -8021,7 +8232,7 @@ new file mode 100644
 +	memcpy(newregs.regs, regs->user.x, sizeof(newregs.regs));
 +	newregs.sp = regs->user.sp;
 +	newregs.pc = regs->user.pc;
-+	newregs.pstate = regs->user.nzcv;
++	newregs.pstate = regs->user.nzcv | regs->user.pstate;
 +
 +	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &newregs, 0, -1);
 +	if (ret)
@@ -8029,9 +8240,9 @@ new file mode 100644
 +
 +	/*
 +	 * As arm64's valid_native_regs(): EL0t, AArch64, D, A, I and F
-+	 * clear, or -EINVAL. Of the rest only NZCV exists here (kwemu keeps
-+	 * no SSBS, BTYPE, DIT, TCO, PAN or UAO), so the other bits read back
-+	 * as zero.
++	 * clear, or -EINVAL. Of the rest only NZCV and, with KW_ISA_DIT, DIT
++	 * exist here (kwemu keeps no SSBS, BTYPE, TCO, PAN or UAO), so the
++	 * other bits read back as zero.
 +	 */
 +	if (newregs.pstate & (PSR_MODE_MASK | PSR_MODE32_BIT | PSR_D_BIT |
 +			      PSR_A_BIT | PSR_I_BIT | PSR_F_BIT))
@@ -8041,6 +8252,7 @@ new file mode 100644
 +	regs->user.sp = newregs.sp;
 +	regs->user.pc = newregs.pc;
 +	regs->user.nzcv = newregs.pstate & PSR_NZCV;
++	regs->user.pstate = newregs.pstate & kw_pstate_bits;
 +
 +	update_syscall_orig_x0_after_ptrace(target);
 +	return 0;
@@ -8078,7 +8290,7 @@ new file mode 100644
 +	memcpy(regs->user.v, newstate.vregs, sizeof(newstate.vregs));
 +	/* The bits kwemu keeps, as MSR FPSR and MSR FPCR would leave them. */
 +	regs->user.fpsr = newstate.fpsr & KW_FPSR_MASK;
-+	regs->user.fpcr = newstate.fpcr & KW_FPCR_MASK;
++	regs->user.fpcr = newstate.fpcr & kw_fpcr_bits;
 +	return 0;
 +}
 +
@@ -8139,11 +8351,68 @@ new file mode 100644
 +	return 0;
 +}
 +
++/*
++ * Pointer authentication (KW_ISA_PAUTH): where a PAC goes in a user
++ * pointer, as arm64's ptrauth_user_pac_mask() with 48-bit addresses and
++ * TBI (debuggers strip return addresses with it; kwemu's PAC is 0), and
++ * the enabled keys (cpu.c). Without it both fail with -EINVAL, as on arm64.
++ */
++#define KW_PAC_MASK	GENMASK_ULL(54, 48)
++
++static int pac_mask_get(struct task_struct *target,
++			const struct user_regset *regset,
++			struct membuf to)
++{
++	struct user_pac_mask uregs = {
++		.data_mask = KW_PAC_MASK,
++		.insn_mask = KW_PAC_MASK,
++	};
++
++	if (!(kw_isa_enabled() & KW_ISA_PAUTH))
++		return -EINVAL;
++
++	return membuf_write(&to, &uregs, sizeof(uregs));
++}
++
++static int pac_enabled_keys_get(struct task_struct *target,
++				const struct user_regset *regset,
++				struct membuf to)
++{
++	long enabled_keys = kw_pac_get_enabled_keys(target);
++
++	if (IS_ERR_VALUE(enabled_keys))
++		return enabled_keys;
++
++	return membuf_write(&to, &enabled_keys, sizeof(enabled_keys));
++}
++
++static int pac_enabled_keys_set(struct task_struct *target,
++				const struct user_regset *regset,
++				unsigned int pos, unsigned int count,
++				const void *kbuf, const void __user *ubuf)
++{
++	int ret;
++	long enabled_keys = kw_pac_get_enabled_keys(target);
++
++	if (IS_ERR_VALUE(enabled_keys))
++		return enabled_keys;
++
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &enabled_keys, 0,
++				 sizeof(long));
++	if (ret)
++		return ret;
++
++	return kw_pac_set_enabled_keys(target, KW_PAC_ENABLED_KEYS,
++				       enabled_keys);
++}
++
 +enum aarch64_regset {
 +	REGSET_GPR,
 +	REGSET_FPR,
 +	REGSET_TLS,
 +	REGSET_SYSTEM_CALL,
++	REGSET_PAC_MASK,
++	REGSET_PAC_ENABLED_KEYS,
 +};
 +
 +static const struct user_regset aarch64_regsets[] = {
@@ -8179,6 +8448,22 @@ new file mode 100644
 +		.align = sizeof(int),
 +		.regset_get = system_call_get,
 +		.set = system_call_set,
++	},
++	[REGSET_PAC_MASK] = {
++		USER_REGSET_NOTE_TYPE(ARM_PAC_MASK),
++		.n = sizeof(struct user_pac_mask) / sizeof(u64),
++		.size = sizeof(u64),
++		.align = sizeof(u64),
++		.regset_get = pac_mask_get,
++		/* this cannot be set dynamically */
++	},
++	[REGSET_PAC_ENABLED_KEYS] = {
++		USER_REGSET_NOTE_TYPE(ARM_PAC_ENABLED_KEYS),
++		.n = 1,
++		.size = sizeof(long),
++		.align = sizeof(long),
++		.regset_get = pac_enabled_keys_get,
++		.set = pac_enabled_keys_set,
 +	},
 +};
 +
@@ -8371,18 +8656,19 @@ diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/signal.c
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,327 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Signal delivery with arm64's rt_sigframe. Based on
 + * arch/arm64/kernel/signal.c.
 + *
 + * The frame: siginfo, then a ucontext whose sigcontext holds x0..x30, sp,
-+ * pc and pstate (NZCV, EL0t) and, in __reserved[], an fpsimd_context record
-+ * (FPSR, FPCR, V0..V31) followed by the null terminator; above the frame a
-+ * frame record {x29, x30} that the handler's x29 points to. There is no SVE,
-+ * SME, GCS, POE, TPIDR2 or FPMR state, and no ESR record (kwemu reports no
-+ * syndrome). With nothing else in __reserved[] the frame has a fixed size.
++ * pc and pstate (NZCV, DIT, EL0t) and, in __reserved[], an fpsimd_context
++ * record (FPSR, FPCR, V0..V31) followed by the null terminator; above the
++ * frame a frame record {x29, x30} that the handler's x29 points to. There
++ * is no SVE, SME, GCS, POE, TPIDR2 or FPMR state, and no ESR record (kwemu
++ * reports no syndrome). With nothing else in __reserved[] the frame has a
++ * fixed size. The handler starts with the interrupted DIT, as on arm64.
 + *
 + * There is no vDSO: a handler returns (x30) to sa_restorer when SA_RESTORER
 + * is set (musl and glibc always set it), else to the [sigpage] trampoline
@@ -8400,6 +8686,7 @@ new file mode 100644
 +#include <asm/sigcontext.h>
 +#include <asm/ucontext.h>
 +#include <asm/syscall.h>
++#include <asm/hwcap.h>
 +#include <asm/kw_emu.h>
 +#include <asm/kwcpu.h>
 +
@@ -8493,7 +8780,7 @@ new file mode 100644
 +	    __get_user(sp, &sc->sp) || __get_user(pc, &sc->pc) ||
 +	    __get_user(pstate, &sc->pstate))
 +		return -EFAULT;
-+	/* valid_user_regs(): AArch64 EL0t only; kwemu keeps NZCV alone. */
++	/* valid_user_regs(): AArch64 EL0t only; kwemu keeps NZCV and DIT. */
 +	if (pstate & (PSR_MODE32_BIT | PSR_MODE_MASK))
 +		return -EINVAL;
 +
@@ -8508,8 +8795,9 @@ new file mode 100644
 +	regs->user.sp = sp;
 +	regs->user.pc = pc;
 +	regs->user.nzcv = pstate & (PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT);
++	regs->user.pstate = pstate & kw_pstate_bits;
 +	regs->user.fpsr = fpsr & KW_FPSR_MASK;
-+	regs->user.fpcr = fpcr & KW_FPCR_MASK;
++	regs->user.fpcr = fpcr & kw_fpcr_bits;
 +	memcpy(regs->user.v, v, sizeof(v));
 +	return 0;
 +}
@@ -8567,7 +8855,7 @@ new file mode 100644
 +	err |= __copy_to_user(sc->regs, regs->user.x, sizeof(sc->regs));
 +	err |= __put_user(regs->user.sp, &sc->sp);
 +	err |= __put_user(regs->user.pc, &sc->pc);
-+	err |= __put_user((u64)regs->user.nzcv, &sc->pstate);
++	err |= __put_user((u64)(regs->user.nzcv | regs->user.pstate), &sc->pstate);
 +	/* The last user fault's address, as arm64's thread.fault_address. */
 +	err |= __put_user(regs->badaddr, &sc->fault_address);
 +	err |= __copy_to_user(&sf->uc.uc_sigmask, set, sizeof(*set));

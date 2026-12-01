@@ -1411,6 +1411,9 @@ func (t *translator) run(code []byte) int {
 // one translates the instruction at t.pc. ok is false if it has to run on
 // the reference; end says that the block ends with it.
 func (t *translator) one(inst uint32) (ok, end bool) {
+	if ok, end, done := t.v86(inst); done {
+		return ok, end
+	}
 	mark, lates, flags, checked := len(t.b), len(t.late), t.flags, t.fpChecked
 	switch inst >> 25 & 0xf {
 	case 8, 9:

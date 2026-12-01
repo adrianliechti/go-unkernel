@@ -21,19 +21,21 @@ const (
 	cpuBudget   = 24
 	cpuICount   = 32
 
-	regSP    = 248
-	regPC    = 256
-	regNZCV  = 264
-	regFPCR  = 268
-	regFPSR  = 272
-	regTPIDR = 280
-	regV     = 288
+	regSP     = 248
+	regPC     = 256
+	regNZCV   = 264
+	regFPCR   = 268
+	regFPSR   = 272
+	regPSTATE = 276
+	regTPIDR  = 280
+	regV      = 288
 )
 
 // fpcrMask is what of the guest's FPCR reaches the host's: the rounding
-// mode, flush to zero, default NaN and the alternative half precision. No
-// trap is ever enabled.
-const fpcrMask = 0x07c00000
+// mode, flush to zero (FZ, and FZ16 for half precision), default NaN, the
+// alternative half precision and FEAT_AFP's FIZ, AH and NEP. No trap is
+// ever enabled.
+const fpcrMask = 0x07c80007
 
 const (
 	tlbBits = 18 // 1 GiB of the guest's pages at once
@@ -320,6 +322,7 @@ type Engine struct {
 	exits exitTable
 	hostState
 	resets uint64
+	isa    uint64 // the guest's features, as Interpreter.SetISA left them
 
 	jcUsed  []uint32      // entries of jc that may hold something
 	tlbUsed []uint32      // and of tlb
@@ -356,6 +359,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	e := &Engine{pageTables: pageTables{ram: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.Stats.Steps = map[uint32]uint64{}
 	e.pgd, e.st.pre[slotExcl] = noPage, noPage
+	e.isa = SupportedISA
 	// The tables are large, so that a guest with much memory in use and
 	// much code finds what it looks for, and most of them is never
 	// touched: memory that is still zero is empty everywhere but in the
@@ -875,6 +879,10 @@ func exclKey(va uint64, size uint8) uint64 {
 func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 	st := e.st
 	regs := e.ram[regsAt:][:regV+32*16]
+	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[regFPCR:])) {
+		e.Stats.Why[0]++
+		return e.u64(uint64(cpu) + cpuBudget), -1
+	}
 	e.physBase = e.u64(uint64(cpu) + cpuPhysBase)
 	if pgd := e.u64(uint64(cpu) + cpuPGD); pgd != e.pgd {
 		e.SetPGD(pgd)

@@ -157,6 +157,7 @@ func (t *translator) fp(inst uint32) bool {
 		case 0:
 			sized(rax, vreg(rn, 0))
 		case 1, 2:
+			t.fpDefault() // AH keeps the sign of a NaN, NEP the rest of the register
 			sized(rax, vreg(rn, 0))
 			top := uint8(31)
 			if double {

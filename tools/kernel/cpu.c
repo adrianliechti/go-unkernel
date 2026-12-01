@@ -7,6 +7,7 @@
 /* Stop the build if the Linux register frame or CPU ABI changes. */
 _Static_assert(KW_ABI_VERSION == 6 && sizeof(struct kw_regs) == 800 &&
                offsetof(struct kw_regs, pc) == 256 &&
+               offsetof(struct kw_regs, pstate) == 276 &&
                offsetof(struct kw_regs, v) == 288 &&
                offsetof(struct kw_cpu, ev) == 40 &&
                sizeof(struct kw_cpu) <= KW_CPU_SIZE, "incompatible host CPU ABI");
@@ -27,22 +28,29 @@ IMPORT(cpu_x64_set_isa) uint64_t cpu_x64_set_isa(struct kw_cpu *, uint64_t);
 IMPORT(cpu_x64_load_segment) uint64_t cpu_x64_load_segment(struct kw_x64_regs *,
                                                             uint32_t, uint32_t);
 
+/* Every KW_ISA_* bit kw_emu.h defines. The Go CPU's SetISA keeps those it
+ * runs, so kw_cpu_init learns kw_isa_supported() from its answer. */
+#define ISA_DEFINED                                                           \
+	(KW_ISA_AES | KW_ISA_PMULL | KW_ISA_SHA1 | KW_ISA_SHA2 | KW_ISA_CRC32 |  \
+	 KW_ISA_LSE | KW_ISA_SHA512 | KW_ISA_SHA3 | KW_ISA_RDM | KW_ISA_FP16 |   \
+	 KW_ISA_DOTPROD | KW_ISA_FHM | KW_ISA_JSCVT | KW_ISA_FCMA |               \
+	 KW_ISA_LRCPC | KW_ISA_LRCPC2 | KW_ISA_DPB | KW_ISA_DPB2 | KW_ISA_FLAGM | \
+	 KW_ISA_FLAGM2 | KW_ISA_FRINTTS | KW_ISA_LSE2 | KW_ISA_DIT | KW_ISA_SB |  \
+	 KW_ISA_PAUTH | KW_ISA_BF16 | KW_ISA_AFP)
+static uint64_t isa_supported;
+
 void kw_cpu_init(struct kw_cpu *cpu)
 {
 	*cpu = (struct kw_cpu){0};
 	kw_host_reset(cpu);
-	kw_set_isa(cpu, kw_isa_supported());
+	isa_supported = cpu_set_isa(cpu, ISA_DEFINED);
 }
 
 uint32_t kw_abi_version(void) { return KW_ABI_VERSION; }
-uint64_t kw_isa_supported(void)
-{
-	return KW_ISA_AES | KW_ISA_PMULL | KW_ISA_SHA1 | KW_ISA_SHA2 |
-	       KW_ISA_CRC32 | KW_ISA_LSE | KW_ISA_SHA512 | KW_ISA_SHA3;
-}
+uint64_t kw_isa_supported(void) { return isa_supported; }
 uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa)
 {
-	return cpu_set_isa(cpu, isa & kw_isa_supported());
+	return cpu_set_isa(cpu, isa & ISA_DEFINED);
 }
 uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
 {

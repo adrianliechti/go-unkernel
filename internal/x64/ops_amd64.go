@@ -28,6 +28,7 @@ const (
 	kDiv
 	kRep
 	kVex   // general registers in three places, behind a VEX prefix
+	kAVX   // an instruction of AVX or AVX2 (avx_amd64.go)
 	kTouch // reaches for memory and does nothing with it
 	kMXCSR // loads the control and status of SSE
 )
@@ -175,7 +176,7 @@ var ops = func() map[x.Op]opInfo {
 // The kind is kNone for everything that it leaves to the interpreter.
 func classify(i *x.Inst, p *parsed) opInfo {
 	info, ok := ops[i.Op]
-	if !ok || p.vex != (info.kind == kVex) {
+	if !ok || p.vex != (info.kind == kVex || info.kind == kAVX) {
 		return opInfo{}
 	}
 	var mem, high, sp bool
@@ -189,7 +190,7 @@ func classify(i *x.Inst, p *parsed) opInfo {
 				high = true
 			case a == x.SPB, a == x.SP, a == x.ESP, a == x.RSP:
 				sp = true
-			case a >= x.AL && a <= x.R15, a >= x.X0 && a <= x.X15:
+			case a >= x.AL && a <= x.R15, a >= x.X0 && a <= x.X15, a >= x.Y0 && a <= x.Y15:
 			default:
 				// MMX, x87, segment, control and debug registers.
 				return opInfo{}
@@ -250,6 +251,8 @@ func classify(i *x.Inst, p *parsed) opInfo {
 		}
 	case kSSE, kXG, kXGw, kGX:
 		return classifySSE(i, p, info, mem)
+	case kAVX:
+		return classifyAVX(i, p, info, mem)
 	case kLea:
 		if !mem || narrow {
 			return opInfo{}

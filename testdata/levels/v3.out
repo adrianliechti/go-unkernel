@@ -1,0 +1,9 @@
+cpuid1.ecx 3cd83201 cpuid7.ebx 00000128 ext.ecx 00000021 xcr0 7
+cpu        f46f5201fbd1b1c7
+matmul     3adb9be1838a8fe2
+fp         782ea4a21c2225e5
+integer    a420a9c62bfddb10
+f16c       9f63bc379ed21a87
+strings    e6e4b04dba5410c5
+sort       7e75e001b733b97b
+xsave      47aa36ed85b5b08b

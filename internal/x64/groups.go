@@ -148,7 +148,7 @@ func clobbers(i *x.Inst, g int) bool {
 		x.LOOP, x.LOOPE, x.LOOPNE, x.XLATB, x.CPUID, x.RDTSC, x.RDTSCP, x.RDPMC, x.RDMSR, x.XGETBV,
 		x.SYSCALL, x.SYSRET, x.CMPXCHG, x.CMPXCHG8B, x.CMPXCHG16B, x.XCHG, x.XADD,
 		x.PUSH, x.POP, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ, x.CALL, x.RET, x.ENTER, x.LEAVE, x.LAHF,
-		x.IRET, x.IRETD, x.IRETQ, x.PCMPESTRI, x.PCMPISTRI, x.FNSTSW, x.IN, x.RDRAND,
+		x.IRET, x.IRETD, x.IRETQ, x.PCMPESTRI, x.PCMPISTRI, x.VPCMPESTRI, x.VPCMPISTRI, x.FNSTSW, x.IN, x.RDRAND,
 		opMULX:
 		return true
 	}

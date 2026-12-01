@@ -12,11 +12,11 @@ import (
 
 // registers is the little-endian register frame in arch/wasm's pt_regs.
 type registers struct {
-	x                      [31]uint64
-	sp, pc                 uint64
-	flags, fpcr, fpsr, pad uint32
-	tpidr                  uint64
-	v                      [32][16]byte
+	x                         [31]uint64
+	sp, pc                    uint64
+	flags, fpcr, fpsr, pstate uint32
+	tpidr                     uint64
+	v                         [32][16]byte
 }
 
 var le = binary.LittleEndian
@@ -50,8 +50,9 @@ type Interpreter struct {
 	foreign func(page []byte) bool
 }
 
-// SupportedISA contains the eight optional extensions in CPU ABI 4.
-const SupportedISA uint64 = 0xff
+// SupportedISA contains the eight optional extensions in CPU ABI 4 and
+// those of ARMv8.1 to ARMv8.6 (interpreter_v86.go).
+const SupportedISA uint64 = 0xff | isaV86 | isaV86FP
 
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	return &Interpreter{mmu: pageTables{ram: ram}, fast: fast, isa: SupportedISA, exclusive: noPage}
@@ -97,7 +98,9 @@ func (s *Interpreter) SetISA(mask uint64) uint64 {
 	if s.isa&8 == 0 {
 		s.isa &^= 64
 	}
+	s.isa = v86Needs(s.isa)
 	if s.fast != nil {
+		s.fast.isa = s.isa
 		s.fast.reset()
 	}
 	return s.isa
@@ -321,6 +324,8 @@ func (s *Interpreter) branch(i uint32) bool {
 		s.stop, s.addr = evBreakpoint, pc
 	case i&0xffc00000 == 0xd5000000:
 		return s.system(i)
+	case i&0xfe1f0800 == 0xd61f0800: // the branches of pointer authentication
+		return s.pacBranch(i)
 	default:
 		return false
 	}
@@ -330,6 +335,9 @@ func (s *Interpreter) branch(i uint32) bool {
 func (s *Interpreter) system(i uint32) bool {
 	rt := i & 31
 	val := s.x(rt)
+	if ok, done := s.systemV86(i); done {
+		return ok
+	}
 	switch {
 	case i&0xfffff01f == 0xd503201f:
 		return true // hints
@@ -377,6 +385,12 @@ func (s *Interpreter) system(i uint32) bool {
 			val = uint64(s.r.fpcr)
 		} else {
 			s.r.fpcr = uint32(val) & fpcrMask
+			if s.isa&isaFP16 == 0 {
+				s.r.fpcr &^= fpcrFZ16
+			}
+			if s.isa&isaAFP == 0 {
+				s.r.fpcr &^= fpcrFIZ | fpcrAH | fpcrNEP
+			}
 		}
 	case 0xd51b4420:
 		if read {
@@ -403,13 +417,10 @@ func (s *Interpreter) system(i uint32) bool {
 			val = 0xf0000
 		case 0xd51800a0:
 			val = 0x80000000
-		case 0xd5180400:
-			val = 0x11
+		case 0xd5180400, 0xd5180600, 0xd5180620, 0xd5180720, 0xd5180740:
+			val = s.idRegister(reg)
 		case 0xd5180500:
 			val = 6
-		case 0xd5180600:
-			m := s.isa
-			val = (m&1)*(1+(m>>1&1))<<4 | (m>>2&1)<<8 | (m>>3&1)*(1+(m>>6&1))<<12 | (m>>4&1)<<16 | (m>>5&1)<<21 | (m>>7&1)<<32
 		case 0xd5180700:
 			val = 0x111ff000000
 		default:

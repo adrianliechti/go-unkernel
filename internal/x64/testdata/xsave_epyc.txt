@@ -1,0 +1,277 @@
+init xsave rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=aaaaaaaa mask=aaaaaaaa st0=0000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+init xsave rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+init xsave rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=aa y577=aa
+init xsave rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=00 y577=00
+init xsave rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=aa b464=aa y576=00 y577=00
+init xsave rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=00 y577=00
+init xsave rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=00 y577=00
+init xsaveopt rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsaveopt rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=1  bv=0000000000000000 comp=8000000000000001 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=2  bv=0000000000000000 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=3  bv=0000000000000000 comp=8000000000000003 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=4  bv=0000000000000000 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=5  bv=0000000000000000 comp=8000000000000005 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=6  bv=0000000000000000 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init xsavec rfbm=7  bv=0000000000000000 comp=8000000000000007 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsave rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=aaaaaaaa mask=aaaaaaaa st0=0000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsave rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+init+mxcsr xsave rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001fa0 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=aa y577=aa
+init+mxcsr xsave rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=00 y577=00
+init+mxcsr xsave rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001fa0 mask=0002ffff st0=0000000000000000 xmm0=aa b464=aa y576=00 y577=00
+init+mxcsr xsave rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=00 y577=00
+init+mxcsr xsave rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001fa0 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=00 y577=00
+init+mxcsr xsaveopt rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsaveopt rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=1  bv=0000000000000000 comp=8000000000000001 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=2  bv=0000000000000002 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=3  bv=0000000000000002 comp=8000000000000003 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=4  bv=0000000000000000 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=5  bv=0000000000000000 comp=8000000000000005 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=6  bv=0000000000000002 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+init+mxcsr xsavec rfbm=7  bv=0000000000000002 comp=8000000000000007 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001fa0 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+loaded-zeros xsave rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=aaaaaaaa mask=aaaaaaaa st0=0000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsave rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+loaded-zeros xsave rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=aa y577=aa
+loaded-zeros xsave rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=00 y577=00
+loaded-zeros xsave rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=aa b464=aa y576=00 y577=00
+loaded-zeros xsave rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=00 y577=00
+loaded-zeros xsave rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=00 y577=00
+loaded-zeros xsaveopt rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsaveopt rfbm=7  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=1  bv=0000000000000000 comp=8000000000000001 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=2  bv=0000000000000000 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=3  bv=0000000000000000 comp=8000000000000003 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=4  bv=0000000000000000 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=5  bv=0000000000000000 comp=8000000000000005 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=6  bv=0000000000000000 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+loaded-zeros xsavec rfbm=7  bv=0000000000000000 comp=8000000000000007 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+all xsave rfbm=1  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+all xsave rfbm=2  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+all xsave rfbm=3  bv=00000000000000fb comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=aa y577=aa
+all xsave rfbm=4  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+all xsave rfbm=5  bv=00000000000000fd comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=22 y577=00
+all xsave rfbm=6  bv=00000000000000fe comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=22 y577=00
+all xsave rfbm=7  bv=00000000000000ff comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=22 y577=00
+all xsaveopt rfbm=1  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+all xsaveopt rfbm=2  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+all xsaveopt rfbm=3  bv=00000000000000fb comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=aa y577=aa
+all xsaveopt rfbm=4  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+all xsaveopt rfbm=5  bv=00000000000000fd comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=22 y577=00
+all xsaveopt rfbm=6  bv=00000000000000fe comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=22 y577=00
+all xsaveopt rfbm=7  bv=00000000000000ff comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=22 y577=00
+all xsavec rfbm=1  bv=0000000000000001 comp=8000000000000001 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+all xsavec rfbm=2  bv=0000000000000002 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+all xsavec rfbm=3  bv=0000000000000003 comp=8000000000000003 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=aa y577=aa
+all xsavec rfbm=4  bv=0000000000000004 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+all xsavec rfbm=5  bv=0000000000000005 comp=8000000000000005 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=22 y577=00
+all xsavec rfbm=6  bv=0000000000000006 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=22 y577=00
+all xsavec rfbm=7  bv=0000000000000007 comp=8000000000000007 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=11 b464=aa y576=22 y577=00
+xmm xsave rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=aaaaaaaa mask=aaaaaaaa st0=0000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+xmm xsave rfbm=2  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsave rfbm=3  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=11 b464=aa y576=aa y577=aa
+xmm xsave rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=00 y577=00
+xmm xsave rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=aa b464=aa y576=00 y577=00
+xmm xsave rfbm=6  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=00 y577=00
+xmm xsave rfbm=7  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=11 b464=aa y576=00 y577=00
+xmm xsaveopt rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=2  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=3  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=5  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=6  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsaveopt rfbm=7  bv=00000000000000fa comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsavec rfbm=1  bv=0000000000000000 comp=8000000000000001 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsavec rfbm=2  bv=0000000000000002 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsavec rfbm=3  bv=0000000000000002 comp=8000000000000003 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsavec rfbm=4  bv=0000000000000000 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsavec rfbm=5  bv=0000000000000000 comp=8000000000000005 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+xmm xsavec rfbm=6  bv=0000000000000002 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+xmm xsavec rfbm=7  bv=0000000000000002 comp=8000000000000007 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=11 b464=aa y576=aa y577=aa
+ymm xsave rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=aaaaaaaa mask=aaaaaaaa st0=0000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+ymm xsave rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+ymm xsave rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=aa y577=aa
+ymm xsave rfbm=4  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsave rfbm=5  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=aa b464=aa y576=22 y577=00
+ymm xsave rfbm=6  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=22 y577=00
+ymm xsave rfbm=7  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=037f ftw=00 mxcsr=00001f80 mask=0002ffff st0=0000000000000000 xmm0=00 b464=aa y576=22 y577=00
+ymm xsaveopt rfbm=1  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsaveopt rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsaveopt rfbm=3  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsaveopt rfbm=4  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsaveopt rfbm=5  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsaveopt rfbm=6  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsaveopt rfbm=7  bv=00000000000000fc comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsavec rfbm=1  bv=0000000000000000 comp=8000000000000001 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsavec rfbm=2  bv=0000000000000000 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsavec rfbm=3  bv=0000000000000000 comp=8000000000000003 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+ymm xsavec rfbm=4  bv=0000000000000004 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsavec rfbm=5  bv=0000000000000004 comp=8000000000000005 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsavec rfbm=6  bv=0000000000000004 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+ymm xsavec rfbm=7  bv=0000000000000004 comp=8000000000000007 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=22 y577=00
+x87 xsave rfbm=1  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsave rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=aa y577=aa
+x87 xsave rfbm=3  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=00 b464=aa y576=aa y577=aa
+x87 xsave rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=00 y577=00
+x87 xsave rfbm=5  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=00 y577=00
+x87 xsave rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=00 b464=aa y576=00 y577=00
+x87 xsave rfbm=7  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=00 b464=aa y576=00 y577=00
+x87 xsaveopt rfbm=1  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=2  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=3  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=4  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=5  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=6  bv=00000000000000f8 comp=0000000000000000 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=00001f80 mask=0002ffff st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsaveopt rfbm=7  bv=00000000000000f9 comp=0000000000000000 h16=0000000000000000 fcw=027f ftw=80 mxcsr=00001f80 mask=0002ffff st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=1  bv=0000000000000001 comp=8000000000000001 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=2  bv=0000000000000000 comp=8000000000000002 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=3  bv=0000000000000001 comp=8000000000000003 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=4  bv=0000000000000000 comp=8000000000000004 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=5  bv=0000000000000001 comp=8000000000000005 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=6  bv=0000000000000000 comp=8000000000000006 h16=0000000000000000 fcw=aaaa ftw=aa mxcsr=aaaaaaaa mask=aaaaaaaa st0=aaaaaaaaaaaaaaaa xmm0=aa b464=aa y576=aa y577=aa
+x87 xsavec rfbm=7  bv=0000000000000001 comp=8000000000000007 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=aa y577=aa
+standard rfbm=1 bv=0 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=1 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=2 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=3 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=4 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=5 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=6 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=1 bv=7 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+standard rfbm=2 bv=0 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=2 bv=1 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=2 bv=2 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=2 bv=3 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=2 bv=4 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=2 bv=5 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=2 bv=6 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=2 bv=7 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=3 bv=0 mxcsr=00001fa0 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=3 bv=1 mxcsr=00001fa0 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=3 bv=2 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=3 bv=3 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=3 bv=4 mxcsr=00001fa0 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=3 bv=5 mxcsr=00001fa0 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000022
+standard rfbm=3 bv=6 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=3 bv=7 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000022
+standard rfbm=4 bv=0 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=4 bv=1 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=4 bv=2 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=4 bv=3 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=4 bv=4 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=4 bv=5 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=4 bv=6 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=4 bv=7 mxcsr=00001fa0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=5 bv=0 mxcsr=00001fa0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=5 bv=1 mxcsr=00001fa0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=5 bv=2 mxcsr=00001fa0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=5 bv=3 mxcsr=00001fa0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000000
+standard rfbm=5 bv=4 mxcsr=00001fa0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=5 bv=5 mxcsr=00001fa0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=5 bv=6 mxcsr=00001fa0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=5 bv=7 mxcsr=00001fa0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000044
+standard rfbm=6 bv=0 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000000
+standard rfbm=6 bv=1 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000000
+standard rfbm=6 bv=2 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000000
+standard rfbm=6 bv=3 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000000
+standard rfbm=6 bv=4 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000044
+standard rfbm=6 bv=5 mxcsr=00001fa0 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000044
+standard rfbm=6 bv=6 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000044
+standard rfbm=6 bv=7 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000044
+standard rfbm=7 bv=0 mxcsr=00001fa0 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000000
+standard rfbm=7 bv=1 mxcsr=00001fa0 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000000
+standard rfbm=7 bv=2 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000000
+standard rfbm=7 bv=3 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000000
+standard rfbm=7 bv=4 mxcsr=00001fa0 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000044
+standard rfbm=7 bv=5 mxcsr=00001fa0 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000044
+standard rfbm=7 bv=6 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000044
+standard rfbm=7 bv=7 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000044
+compacted rfbm=1 bv=0 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=1 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=2 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=3 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=4 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=5 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=6 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=1 bv=7 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000022
+compacted rfbm=2 bv=0 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=2 bv=1 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=2 bv=2 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=2 bv=3 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=2 bv=4 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=2 bv=5 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=2 bv=6 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=2 bv=7 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=3 bv=0 mxcsr=00001f80 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=3 bv=1 mxcsr=00001f80 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=3 bv=2 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=3 bv=3 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=3 bv=4 mxcsr=00001f80 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=3 bv=5 mxcsr=00001f80 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000022
+compacted rfbm=3 bv=6 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=3 bv=7 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000022
+compacted rfbm=4 bv=0 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=4 bv=1 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=4 bv=2 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=4 bv=3 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=4 bv=4 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=4 bv=5 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=4 bv=6 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=4 bv=7 mxcsr=00001fc0 fcw=027f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=5 bv=0 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=5 bv=1 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=5 bv=2 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=5 bv=3 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000000
+compacted rfbm=5 bv=4 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=5 bv=5 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=5 bv=6 mxcsr=00001fc0 fcw=037f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=5 bv=7 mxcsr=00001fc0 fcw=007f xmm0=0000000000000011 ymm0h=0000000000000044
+compacted rfbm=6 bv=0 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000000
+compacted rfbm=6 bv=1 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000000
+compacted rfbm=6 bv=2 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000000
+compacted rfbm=6 bv=3 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000000
+compacted rfbm=6 bv=4 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000044
+compacted rfbm=6 bv=5 mxcsr=00001f80 fcw=027f xmm0=0000000000000000 ymm0h=0000000000000044
+compacted rfbm=6 bv=6 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000044
+compacted rfbm=6 bv=7 mxcsr=00001fa0 fcw=027f xmm0=0000000000000033 ymm0h=0000000000000044
+compacted rfbm=7 bv=0 mxcsr=00001f80 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000000
+compacted rfbm=7 bv=1 mxcsr=00001f80 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000000
+compacted rfbm=7 bv=2 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000000
+compacted rfbm=7 bv=3 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000000
+compacted rfbm=7 bv=4 mxcsr=00001f80 fcw=037f xmm0=0000000000000000 ymm0h=0000000000000044
+compacted rfbm=7 bv=5 mxcsr=00001f80 fcw=007f xmm0=0000000000000000 ymm0h=0000000000000044
+compacted rfbm=7 bv=6 mxcsr=00001fa0 fcw=037f xmm0=0000000000000033 ymm0h=0000000000000044
+compacted rfbm=7 bv=7 mxcsr=00001fa0 fcw=007f xmm0=0000000000000033 ymm0h=0000000000000044
+xsavec rfbm=5 full bv=0000000000000005 comp=8000000000000005 h16=0000000000000000 fcw=027f ftw=80 mxcsr=aaaaaaaa mask=aaaaaaaa st0=8000000000000000 xmm0=aa b464=aa y576=22 y577=00
+xsavec rfbm=5 a512+64=2200
+gp std xcomp_bv status=008b
+gp std byte16 status=008b
+gp std byte24 status=0000
+gp std byte63 status=0000
+gp std bv bit3 status=008b
+gp std mxcsr status=008b
+gp std mxcsr rfbm1 status=0000
+gp c byte16 status=008b
+gp c byte63 status=008b
+gp c bv not in comp status=008b
+gp c comp bit3 status=008b
+gp c mxcsr bv0 status=0000
+gp c mxcsr bv2 status=008b
+gp xsave align16 status=008b
+gp xsavec align16 status=008b
+gp xrstor align32 status=008b

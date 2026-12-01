@@ -337,6 +337,9 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 // one translates the instruction at t.pc. ok is false if it has to run on
 // the reference; end says that the block ends with it.
 func (t *translator) one(inst uint32) (ok, end bool) {
+	if ok, end, done := t.v86(inst); done {
+		return ok, end
+	}
 	switch inst >> 25 & 0xf {
 	case 8, 9:
 		if inst>>24&3 == 0 { // adr, adrp
@@ -427,9 +430,10 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	if !ok || !hostRegisterOp(inst) {
 		return false, false
 	}
-	mark := t.pos()
+	mark, lates := t.pos(), len(t.late)
+	t.fpGuard(inst)
 	if !t.rename(inst, uses) {
-		t.w = t.w[:mark]
+		t.w, t.late = t.w[:mark], t.late[:lates]
 		return false, false
 	}
 	return true, false

@@ -63,21 +63,42 @@ func (f fpFormat) number(x uint64, ahp bool) float64 {
 	}
 	return v
 }
+
+// flushFP is the flushing of FPUnpack: a denormal number of half precision
+// is zero with FZ16; one of the other sizes with FIZ, or with FZ while AH is
+// clear, which alone raises IDC.
 func (s *Interpreter) flushFP(f fpFormat, x uint64) uint64 {
-	if f.frac != 10 && s.r.fpcr&(1<<24) != 0 && x&f.inf == 0 && x&^f.sign != 0 {
+	if x&f.inf != 0 || x&^f.sign == 0 {
+		return x
+	}
+	switch fz := s.r.fpcr&(1<<24|fpcrAH) == 1<<24; {
+	case f.frac == 10:
+		if s.r.fpcr&fpcrFZ16 != 0 {
+			return x & f.sign
+		}
+	case fz:
 		s.r.fpsr |= fpDenormal
+		return x & f.sign
+	case s.r.fpcr&fpcrFIZ != 0:
 		return x & f.sign
 	}
 	return x
 }
+
+// processNaN is FPProcessNaNs of one, two or three operands (the addend
+// first): the NaN that comes out of them, or 0. A signaling NaN goes before
+// a quiet one, except while AH is set: then of two NaNs the first comes out,
+// and of three operands the second, the third and the first in this order,
+// and any signaling NaN among them is invalid.
 func (s *Interpreter) processNaN(f fpFormat, xs ...uint64) uint64 {
 	var first uint64
+	nans, signaling := 0, false
 	for _, x := range xs {
 		if f.nan(x) {
-			if x&f.quiet() == 0 {
-				s.r.fpsr |= fpInvalid
+			nans++
+			if x&f.quiet() == 0 && !signaling {
+				signaling = true
 				first = x
-				break
 			}
 			if first == 0 {
 				first = x
@@ -87,8 +108,19 @@ func (s *Interpreter) processNaN(f fpFormat, xs ...uint64) uint64 {
 	if first == 0 {
 		return 0
 	}
+	if nans > 1 && s.r.fpcr&fpcrAH != 0 {
+		first = xs[0]
+		if len(xs) == 3 && f.nan(xs[1]) {
+			first = xs[1]
+		} else if len(xs) == 3 {
+			first = xs[2]
+		}
+	}
+	if signaling {
+		s.r.fpsr |= fpInvalid
+	}
 	if s.r.fpcr&(1<<25) != 0 {
-		return f.inf | f.quiet()
+		return s.defaultNaN(f)
 	}
 	return first | f.quiet()
 }
@@ -153,8 +185,17 @@ func (s *Interpreter) roundFP(f fpFormat, r *big.Rat, mode uint32, negativeZero 
 			e--
 		}
 	}
-	tiny := e < 1-f.bias
-	if tiny && s.r.fpcr&(1<<24) != 0 && f.frac != 10 {
+	tiny := e < 1-f.bias // the result has the precision of a denormal number
+	under := tiny        // and underflows if it is inexact
+	if tiny && s.r.fpcr&fpcrAH != 0 {
+		// AH tests tininess after rounding, as if the exponent had no
+		// limit, and flushes to zero after rounding.
+		under = tinyAfterRounding(f, &num, &den, e, negative, mode)
+		if under && s.flushes(f) {
+			s.r.fpsr |= fpUnderflow | fpInexact
+			return sign
+		}
+	} else if tiny && s.flushes(f) {
 		s.r.fpsr |= fpUnderflow
 		return sign
 	}
@@ -168,7 +209,10 @@ func (s *Interpreter) roundFP(f fpFormat, r *big.Rat, mode uint32, negativeZero 
 	v := m.Uint64()
 	if tiny {
 		if inexact {
-			s.r.fpsr |= fpInexact | fpUnderflow
+			s.r.fpsr |= fpInexact
+			if under {
+				s.r.fpsr |= fpUnderflow
+			}
 		}
 		return sign | v
 	}
@@ -192,6 +236,13 @@ func (s *Interpreter) roundFP(f fpFormat, r *big.Rat, mode uint32, negativeZero 
 func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, word uint32) (uint64, bool) {
 	f := format(n.size)
 	to := format(d.size)
+	if n.size == 2 || d.size == 2 {
+		defer s.halfFPCR(op)()
+	}
+	ah := s.r.fpcr&fpcrAH != 0
+	if ah && (op == "FRECPE" || op == "FRSQRTE" || op == "FRECPX" || op == "FRECPS" || op == "FRSQRTS") {
+		defer s.quietFP()()
+	}
 	mode := s.r.fpcr >> 22 & 3
 	ahp := s.r.fpcr&(1<<26) != 0
 	if op == "FCSEL" {
@@ -201,10 +252,10 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 		return y, true
 	}
 	if op == "FABS" {
-		return x &^ f.sign, true
+		return s.fpAbs(f, x), true
 	}
 	if op == "FNEG" {
-		return x ^ f.sign, true
+		return s.fpNeg(f, x), true
 	}
 	if strings.HasPrefix(op, "FCCMP") && !s.cond(word>>12&15) {
 		s.r.flags = (word & 15) << 28
@@ -235,6 +286,9 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 	if op == "FCMP" || op == "FCMPE" || strings.HasPrefix(op, "FCCMP") || strings.HasPrefix(op, "FCM") || strings.HasPrefix(op, "FAC") {
 		isNaN := f.nan(x) || f.nan(y)
 		a, b := f.number(x, false), f.number(y, false)
+		if !isNaN {
+			s.processDenorms(f, x, y)
+		}
 		if isNaN {
 			if op != "FCMEQ" && op != "FCMP" && op != "FCCMP" || f.nan(x) && x&f.quiet() == 0 || f.nan(y) && y&f.quiet() == 0 {
 				s.r.fpsr |= fpInvalid
@@ -291,6 +345,7 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 				}
 				return x/f.sign*to.sign | to.inf, true
 			}
+			s.processDenorms(f, x)
 			return s.roundFP(to, new(big.Rat).SetFloat64(f.number(x, ahp)), mode, x&f.sign != 0), true
 		}
 		mode = roundMode(op[4], mode)
@@ -367,20 +422,20 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 		z = old
 		fma = true
 		if op == "FMLS" {
-			x ^= f.sign
+			x = s.fpNeg(f, x)
 		}
 	case "FMADD", "FMSUB", "FNMADD", "FNMSUB":
 		fma = true
 		if op == "FMSUB" || op == "FNMADD" {
-			x ^= f.sign
+			x = s.fpNeg(f, x)
 		}
 		if op == "FNMADD" || op == "FNMSUB" {
-			z ^= f.sign
+			z = s.fpNeg(f, z)
 		}
 	case "FRECPS", "FRSQRTS":
 		fma = true
 		halve = op == "FRSQRTS"
-		x ^= f.sign
+		x = s.fpNeg(f, x)
 		z = uint64(f.bias+1) << f.frac
 		if halve {
 			z |= f.quiet()
@@ -397,17 +452,12 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 		}
 		return z, true
 	}
-	if fma && infZero && f.nan(z) && z&f.quiet() != 0 {
+	if fma && infZero && f.nan(z) && z&f.quiet() != 0 && !ah {
 		s.r.fpsr |= fpInvalid
-		return f.inf | f.quiet(), true
+		return s.defaultNaN(f), true
 	}
-	if strings.HasSuffix(op, "NM") {
-		if f.nan(x) && x&f.quiet() != 0 && !f.nan(y) {
-			return y, true
-		}
-		if f.nan(y) && y&f.quiet() != 0 && !f.nan(x) {
-			return x, true
-		}
+	if strings.HasPrefix(op, "FMIN") || strings.HasPrefix(op, "FMAX") {
+		return s.fpMinMax(op, f, x, y), true
 	}
 	var nan uint64
 	if fma {
@@ -417,26 +467,14 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 	}
 	if nan != 0 {
 		if abs {
-			nan &^= f.sign
+			nan = s.fpAbs(f, nan)
 		}
 		if op == "FNMUL" {
-			nan ^= f.sign
+			nan = s.fpNeg(f, nan)
 		}
 		return nan, true
 	}
 	a, b, c := f.number(x, false), f.number(y, false), f.number(z, false)
-	if strings.HasPrefix(op, "FMIN") || strings.HasPrefix(op, "FMAX") {
-		if a == b {
-			if op[1] == 'M' && op[2] == 'I' {
-				return x | y, true
-			}
-			return x & y, true
-		}
-		if (a < b) == strings.HasPrefix(op, "FMIN") {
-			return x, true
-		}
-		return y, true
-	}
 	var val float64
 	switch {
 	case fma:
@@ -452,8 +490,9 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 	case op == "FSQRT":
 		if a < 0 {
 			s.r.fpsr |= fpInvalid
-			return f.inf | f.quiet(), true
+			return s.defaultNaN(f), true
 		}
+		s.processDenorms(f, x)
 		if a == 0 || math.IsInf(a, 1) {
 			return x, true
 		}
@@ -462,6 +501,9 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 		near := math.Float64bits(val)
 		if n.size == 4 {
 			near = uint64(math.Float32bits(float32(val)))
+		}
+		if n.size == 2 {
+			near = halfNearest(val)
 		}
 		r := new(big.Rat).SetFloat64(f.number(near, false))
 		cmp := r.Mul(r, r).Cmp(new(big.Rat).SetFloat64(a))
@@ -479,11 +521,17 @@ func (s *Interpreter) fpLane(op string, d, n, m operand, x, y, z, old uint64, wo
 	}
 	if math.IsNaN(val) {
 		s.r.fpsr |= fpInvalid
-		v := f.inf | f.quiet()
+		v := s.defaultNaN(f)
 		if op == "FNMUL" {
-			v ^= f.sign
+			v = s.fpNeg(f, v)
 		}
 		return v, true
+	}
+	switch {
+	case fma:
+		s.processDenorms(f, x, y, z)
+	case op != "FDIV" || y&^f.sign != 0:
+		s.processDenorms(f, x, y)
 	}
 	if op == "FDIV" && b == 0 && !math.IsInf(a, 0) {
 		s.r.fpsr |= fpDivZero
@@ -572,7 +620,7 @@ func (s *Interpreter) estimateFP(f fpFormat, op string, x uint64, mode uint32) u
 	}
 	if op == "FRSQRTE" && sign != 0 {
 		s.r.fpsr |= fpInvalid
-		return f.inf | f.quiet()
+		return s.defaultNaN(f)
 	}
 	if x&^f.sign == f.inf {
 		return sign
@@ -597,7 +645,7 @@ func (s *Interpreter) estimateFP(f fpFormat, op string, x uint64, mode uint32) u
 	rexp := 2*f.bias - 1 - exp
 	mant := uint64(recipEstimate(int(256|frac>>44))) << (f.frac - 8)
 	if rexp <= 0 {
-		if s.r.fpcr&(1<<24) != 0 {
+		if s.flushes(f) {
 			s.r.fpsr |= fpUnderflow
 			return sign
 		}

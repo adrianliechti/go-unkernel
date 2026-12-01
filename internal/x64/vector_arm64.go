@@ -11,10 +11,12 @@ import (
 // runs. An instruction of SSE leaves the upper half of a YMM register as it
 // is, and that half stays in the frame.
 
-// xmm returns the vector register of an XMM operand.
+// xmm returns the vector register of an XMM operand. The guest's are X0
+// to X15; X24 to X31 are the scratch vectors of VEX instructions
+// (vex_arm64.go), which run the translations here on them.
 func xmm(a x.Arg) (uint32, bool) {
 	r, ok := a.(x.Reg)
-	if !ok || r < x.X0 || r > x.X15 {
+	if !ok || r < x.X0 || r > x.X15 && (r < x.X24 || r > x.X31) {
 		return 0, false
 	}
 	return uint32(r - x.X0), true
@@ -899,7 +901,19 @@ func (t *translator) float(i *x.Inst, f floatOp) bool {
 		if !ok {
 			return false
 		}
+		if s == vT0 {
+			// The comparisons of its bits below take vT0.
+			t.vmov(vT1, s)
+			s = vT1
+		}
 		if f.kind == fToInt {
+			if w == 4 && f.n == 8 {
+				// A double that may not fit in 32 bits is the
+				// interpreter's: rounded first, it would be flagged
+				// inexact as well as invalid.
+				t.vexBeyond([]uint32{s}, 8, true, 0x41dfffffffc00000) // 2^31-1
+				step(t.cbnz(true, hA))
+			}
 			// To an integer as FPCR rounds, which is as the guest's
 			// MXCSR says, and inexact if the number is not one.
 			frintx := uint32(0x1e274000)
@@ -917,14 +931,14 @@ func (t *translator) float(i *x.Inst, f floatOp) bool {
 			word &^= 1 << 31
 		}
 		t.emit(word | s<<5 | hT2)
-		t.ordered(s, f)
+		t.vexNaN(s, s, false, f.n, true)
 		// The guest's processor has one integer for all that does not
 		// fit, the most negative one. The host gives zero for a NaN and
 		// the nearest integer for a number that is too large: the
 		// largest. A double or float that converts to the largest of 64
 		// bits is too large; for 32 bits, its bits say whether it is.
 		t.logic(opEORi, opEOR, w == 8, hC, hT2, 1<<(8*w-1)-1, hC)
-		nan := t.cbz(true, hA)
+		nan := t.cbnz(true, hA)
 		fits := t.cbnz(true, hC)
 		largest := -1
 		if w == 4 {

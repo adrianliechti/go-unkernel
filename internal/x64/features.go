@@ -3,6 +3,7 @@ package x64
 import (
 	"hash/crc32"
 	"math/bits"
+	"os"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -10,26 +11,62 @@ import (
 // These bits are the kernel's kw_x64_set_isa ABI. Linux queries SupportedISA
 // at boot, then applies kw.x86isa before exporting the features to user space.
 const (
-	isaSSE3   uint64 = 1 << 0
-	isaSSSE3  uint64 = 1 << 2
-	isaCX16   uint64 = 1 << 4
-	isaSSE41  uint64 = 1 << 5
-	isaSSE42  uint64 = 1 << 6
-	isaMOVBE  uint64 = 1 << 7
-	isaPOPCNT uint64 = 1 << 8
-	isaBMI1   uint64 = 1 << 14
-	isaBMI2   uint64 = 1 << 16
-	isaLZCNT  uint64 = 1 << 19
-	isaLAHF   uint64 = 1 << 20
+	isaSSE3     uint64 = 1 << 0
+	isaSSSE3    uint64 = 1 << 2
+	isaFMA      uint64 = 1 << 3
+	isaCX16     uint64 = 1 << 4
+	isaSSE41    uint64 = 1 << 5
+	isaSSE42    uint64 = 1 << 6
+	isaMOVBE    uint64 = 1 << 7
+	isaPOPCNT   uint64 = 1 << 8
+	isaXSAVE    uint64 = 1 << 10
+	isaAVX      uint64 = 1 << 11
+	isaF16C     uint64 = 1 << 12
+	isaBMI1     uint64 = 1 << 14
+	isaAVX2     uint64 = 1 << 15
+	isaBMI2     uint64 = 1 << 16
+	isaLZCNT    uint64 = 1 << 19
+	isaLAHF     uint64 = 1 << 20
+	isaXSAVEOPT uint64 = 1 << 21
+	isaXSAVEC   uint64 = 1 << 22
 
-	SupportedISA = isaSSE3 | isaSSSE3 | isaCX16 | isaSSE41 | isaSSE42 | isaPOPCNT | isaLAHF |
+	baseISA = isaSSE3 | isaSSSE3 | isaCX16 | isaSSE41 | isaSSE42 | isaPOPCNT | isaLAHF |
 		isaMOVBE | isaBMI1 | isaBMI2 | isaLZCNT
+
+	// V3ISA is what x86-64-v3 adds to the features above: XSAVE and its
+	// kin, AVX, AVX2, FMA and F16C.
+	V3ISA = isaFMA | isaXSAVE | isaAVX | isaF16C | isaAVX2 | isaXSAVEOPT | isaXSAVEC
 )
+
+// SupportedISA is the features that this build implements and offers: all
+// of x86-64-v3, or with ROOMETTE_X64_V3=0 none of what V3ISA adds.
+var SupportedISA = func() uint64 {
+	if os.Getenv("ROOMETTE_X64_V3") == "0" {
+		return baseISA
+	}
+	return baseISA | V3ISA
+}()
+
+// isaClosure drops the features of mask whose prerequisites it lacks, as
+// the kernel does: AVX, XSAVEOPT and XSAVEC need XSAVE, and FMA, F16C and
+// AVX2 need AVX.
+func isaClosure(mask uint64) uint64 {
+	if mask&isaXSAVE == 0 {
+		mask &^= isaAVX | isaXSAVEOPT | isaXSAVEC
+	}
+	if mask&isaAVX == 0 {
+		mask &^= isaFMA | isaF16C | isaAVX2
+	}
+	return mask
+}
 
 func (c *CPU) featureECX() uint32 {
 	return uint32(flag(c.isa&isaSSE3 != 0, 1) | flag(c.isa&isaSSSE3 != 0, 1<<9) |
 		flag(c.isa&isaCX16 != 0, 1<<13) | flag(c.isa&isaSSE41 != 0, 1<<19) |
-		flag(c.isa&isaSSE42 != 0, 1<<20) | flag(c.isa&isaPOPCNT != 0, 1<<23) | flag(c.isa&isaMOVBE != 0, 1<<22))
+		flag(c.isa&isaSSE42 != 0, 1<<20) | flag(c.isa&isaPOPCNT != 0, 1<<23) | flag(c.isa&isaMOVBE != 0, 1<<22) |
+		flag(c.isa&isaFMA != 0, 1<<12) | flag(c.isa&isaAVX != 0, 1<<28) | flag(c.isa&isaF16C != 0, 1<<29) |
+		// OSXSAVE: the kernel enables XSAVE whenever it offers it.
+		flag(c.isa&isaXSAVE != 0, 1<<26|1<<27))
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -111,7 +148,12 @@ func (c *CPU) extension() bool {
 		return c.isa&isaSSE42 != 0 && c.sse41()
 	case x.PCMPESTRI, x.PCMPESTRM, x.PCMPISTRI, x.PCMPISTRM:
 		return c.isa&isaSSE42 != 0 && c.pcmpstr()
+	case x.XGETBV, x.XSAVE, x.XSAVE64, x.XSAVEOPT, x.XSAVEOPT64, x.XSAVEC, x.XSAVEC64, x.XRSTOR, x.XRSTOR64:
+		return c.xstate()
 	default:
+		if isVEX(i) {
+			return c.avx()
+		}
 		return c.x87()
 	}
 	return true

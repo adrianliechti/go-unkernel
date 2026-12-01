@@ -1138,7 +1138,10 @@ func (p *randomPair) load(code *randomProgram, seed uint64) {
 // is how many, and ROOMETTE_RANDOM_SEED the first of them.
 func TestRandomPrograms(t *testing.T) { randomPrograms(t, 4000) }
 
-func randomPrograms(t *testing.T, programs uint64) {
+func randomPrograms(t *testing.T, programs uint64) { randomProgramsOf(t, programs, randomCode) }
+
+// randomProgramsOf runs programs that gen makes.
+func randomProgramsOf(t *testing.T, programs uint64, gen func(seed, at uint64, count int) *randomProgram) {
 	first := uint64(1)
 	if n, err := strconv.ParseUint(os.Getenv("ROOMETTE_RANDOM"), 10, 64); err == nil {
 		programs = n
@@ -1165,7 +1168,7 @@ func randomPrograms(t *testing.T, programs uint64) {
 			pair.close()
 			pair = newRandomPair(t)
 		}
-		code, problem := randomRun(pair, seed)
+		code, problem := randomRun(pair, seed, gen)
 		if problem == "" {
 			if pair.r[0].rip == code.at+uint64(len(code.b)) {
 				ended++
@@ -1179,7 +1182,7 @@ func randomPrograms(t *testing.T, programs uint64) {
 		pair.close()
 		pair = newRandomPair(t)
 		alone := "also alone"
-		if _, again := randomRun(pair, seed); again == "" {
+		if _, again := randomRun(pair, seed, gen); again == "" {
 			alone = "not alone"
 		}
 		pair.close()
@@ -1188,9 +1191,9 @@ func randomPrograms(t *testing.T, programs uint64) {
 	}
 }
 
-func randomRun(pair *randomPair, seed uint64) (code *randomProgram, problem string) {
+func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count int) *randomProgram) (code *randomProgram, problem string) {
 	at := []uint64{0, 0x40, 0xf80, 0xfc8}[seed%4]
-	code = randomCode(seed, at, 6+int(seed%29))
+	code = gen(seed, at, 6+int(seed%29))
 	pair.load(code, seed)
 	ci, cn, mi, mn, ri, rn := pair.c[0], pair.c[1], pair.m[0], pair.m[1], pair.r[0], pair.r[1]
 	for round := range 2 {
@@ -1201,11 +1204,28 @@ func randomRun(pair *randomPair, seed uint64) (code *randomProgram, problem stri
 			if seed%8 == 5 {
 				r.mxcsr |= uint32(1+seed/8%3) << 13
 			}
+			// Some take denormals for zeros, flush them, or have an
+			// exception that is not masked.
+			switch seed % 16 {
+			case 3:
+				r.mxcsr |= mxcsrDAZ
+			case 7:
+				r.mxcsr |= mxcsrDAZ | mxcsrFTZ
+			case 11:
+				r.mxcsr |= mxcsrFTZ
+			case 13:
+				r.mxcsr &^= 1 << (7 + seed/16%6)
+			}
 			r.gpr[14] = seed >> 3 & 15
 			r.flags = 0x202 | seed>>1&0x8d5
 			rng := rand.New(rand.NewPCG(seed, 3))
 			for i := range r.ymm {
 				special(rng, r.ymm[i][:16])
+				// With AVX, the upper halves too, but in one program in
+				// four, which leaves them zero.
+				if SupportedISA&isaAVX != 0 && seed%4 != 1 {
+					special(rng, r.ymm[i][16:])
+				}
 			}
 		}
 		ei, en := run(ci, 100000), run(cn, 100000)
@@ -1238,7 +1258,7 @@ func randomRun(pair *randomPair, seed uint64) (code *randomProgram, problem stri
 			}
 			for i := range ri.ymm {
 				if ri.ymm[i] != rn.ymm[i] {
-					diff += fmt.Sprintf("\n  xmm%d: %x, the interpreter's is %x", i, rn.ymm[i][:16], ri.ymm[i][:16])
+					diff += fmt.Sprintf("\n  ymm%d: %x, the interpreter's is %x", i, rn.ymm[i], ri.ymm[i])
 				}
 			}
 			return code, fmt.Sprintf("round %d: event %d, rip %#x flags %#x mxcsr %#x, the interpreter's are %#x %#x %#x%s",

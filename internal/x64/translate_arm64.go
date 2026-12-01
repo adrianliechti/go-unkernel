@@ -350,7 +350,8 @@ func (t *translator) lookup(va uint32, size int, write, align bool) {
 			va: va, size: uint8(size), write: write, align: align, carry: t.carry})
 	}
 	if align {
-		t.logic(opANDi, opAND, true, hC, va, 15, hB)
+		// Aligned to its size: 16 bytes, or 32.
+		t.logic(opANDi, opAND, true, hC, va, uint64(max(size, 16)-1), hB)
 		miss(t.cbnz(true, hC))
 	}
 	if stack {
@@ -1999,6 +2000,9 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	t.grouped, t.page = noReg, hB
 	i := &ti.inst
 	next := int64(ti.off + i.Len)
+	if isVEX(i) || i.Op >= opANDN {
+		return t.vex(i), false
+	}
 	lock := false
 	for _, p := range i.Prefix {
 		if p == 0 {
@@ -2325,10 +2329,14 @@ func liveness(insts []tinst, safe func(int) bool) {
 // instruction: it is what ends a block before the instruction, and what
 // counts the instructions that the interpreter runs in a row.
 func translatable(i *x.Inst) bool {
+	if isVEX(i) || i.Op >= opANDN {
+		return vexArm64(i)
+	}
 	switch i.Op {
 	case x.SYSCALL, x.CPUID, x.RDTSC, x.RDTSCP, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
 		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ, x.RCL, x.RCR, x.LAHF, x.SAHF,
 		x.FXSAVE, x.FXRSTOR, x.FXSAVE64, x.FXRSTOR64, x.EMMS, x.XGETBV, x.CMPXCHG8B, x.CMPXCHG16B,
+		x.XSAVE, x.XSAVE64, x.XSAVEOPT, x.XSAVEOPT64, x.XSAVEC, x.XSAVEC64, x.XRSTOR, x.XRSTOR64,
 		x.LOOP, x.LOOPE, x.LOOPNE, x.JCXZ:
 		return false
 	}
@@ -2368,7 +2376,7 @@ func groupAccess(i *x.Inst) access {
 	n := i.MemBytes
 	_, first := i.Args[0].(x.Mem)
 	write := first && i.Op != x.CMP && i.Op != x.TEST && i.Op != x.BT
-	return access{ok: n >= 1 && n <= 16, size: n, write: write}
+	return access{ok: n >= 1 && n <= 32, size: n, write: write}
 }
 
 // body translates the instructions of a block from insts[from] on, and

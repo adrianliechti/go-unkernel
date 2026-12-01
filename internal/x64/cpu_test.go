@@ -47,6 +47,12 @@ func bareCPU() (*CPU, *testMemory, *registers) {
 	r.fpuCW = 0x37f
 	r.fpuTW = 0xffff
 	r.mxcsr = 0x1f80
+	// The XCR0 that the kernel gives a task: AVX's state where it is
+	// offered.
+	r.xcr0 = 3
+	if SupportedISA&isaAVX != 0 {
+		r.xcr0 = 7
+	}
 	return c, m, r
 }
 
@@ -387,7 +393,13 @@ func TestReciprocal(t *testing.T) {
 	}
 }
 
+// TestUnimplementedVectorState: without what x86-64-v3 adds, as with
+// ROOMETTE_X64_V3=0, CPUID offers none of it and its instructions are
+// invalid.
 func TestUnimplementedVectorState(t *testing.T) {
+	saved := SupportedISA
+	SupportedISA = baseISA
+	t.Cleanup(func() { SupportedISA = saved })
 	c, m, r := testCPU(t)
 	copy(m.page[0][:], []byte{0x0f, 0xa2})
 	for _, tc := range []struct {

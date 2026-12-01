@@ -21,11 +21,11 @@ extern "C" {
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
- * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, tpidr_el0 280, and
- * the 32 128-bit V registers at 288 (16-byte aligned; each is two
- * little-endian 64-bit halves, low half first, i.e. the memory image of a
- * little-endian __uint128_t). Register number 31 is SP or XZR depending on
- * the instruction, as in the architecture; there is no x[31].
+ * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, pstate 276,
+ * tpidr_el0 280, and the 32 128-bit V registers at 288 (16-byte aligned;
+ * each is two little-endian 64-bit halves, low half first, i.e. the memory
+ * image of a little-endian __uint128_t). Register number 31 is SP or XZR
+ * depending on the instruction, as in the architecture; there is no x[31].
  */
 struct kw_regs {
 	uint64_t x[31];
@@ -35,7 +35,9 @@ struct kw_regs {
 			      reads them); the other bits are zero */
 	uint32_t fpcr;     /* FPCR as MSR/MRS see it */
 	uint32_t fpsr;     /* FPSR (cumulative exception flags, QC) */
-	uint32_t _pad;
+	uint32_t pstate;   /* the other PSTATE bits EL0 changes, where
+			      SPSR_EL1 and MRS keep them: DIT in bit 24
+			      (KW_ISA_DIT); the other bits are zero */
 	uint64_t tpidr_el0;
 	uint64_t v[32][2] __attribute__((aligned(16)));
 } __attribute__((aligned(16)));
@@ -125,13 +127,17 @@ uint32_t kw_abi_version(void);
 
 /*
  * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
- * (they map to the AT_HWCAP bits the kernel reports). Bits 8..63 are
- * reserved. An instruction of a feature that is not implemented, or not
- * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
+ * (they map to the AT_HWCAP and AT_HWCAP2 bits the kernel reports). Bits
+ * 24, 25, 28, 29 and 31..63 are reserved. An instruction of a feature that
+ * is not implemented, or not enabled, raises KW_EV_ILLEGAL like any other
+ * unknown encoding, and the ID registers MRS reads describe the enabled
+ * set. A feature that needs another is only enabled together with it: the
+ * kernel never asks for it alone, and kw_set_isa may drop it.
  * kw_isa_supported() says which ones this build implements.
  */
 #define KW_ISA_AES	(1ULL << 0)	/* AESE, AESD, AESMC, AESIMC (HWCAP_AES) */
-#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL) */
+#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL);
+					   needs KW_ISA_AES */
 #define KW_ISA_SHA1	(1ULL << 2)	/* SHA1C, SHA1P, SHA1M, SHA1H, SHA1SU0/1 (HWCAP_SHA1) */
 #define KW_ISA_SHA2	(1ULL << 3)	/* SHA256H, SHA256H2, SHA256SU0/1 (HWCAP_SHA2) */
 #define KW_ISA_CRC32	(1ULL << 4)	/* CRC32B/H/W/X, CRC32CB/H/W/X (HWCAP_CRC32) */
@@ -140,6 +146,41 @@ uint32_t kw_abi_version(void);
 #define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
 					   needs KW_ISA_SHA2: kw_set_isa drops it without */
 #define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
+#define KW_ISA_RDM	(1ULL << 8)	/* SQRDMLAH, SQRDMLSH (HWCAP_ASIMDRDM) */
+#define KW_ISA_FP16	(1ULL << 9)	/* half-precision FP and AdvSIMD arithmetic,
+					   FPCR.FZ16 (HWCAP_FPHP, HWCAP_ASIMDHP) */
+#define KW_ISA_DOTPROD	(1ULL << 10)	/* SDOT, UDOT (HWCAP_ASIMDDP) */
+#define KW_ISA_FHM	(1ULL << 11)	/* FMLAL, FMLAL2, FMLSL, FMLSL2 (HWCAP_ASIMDFHM);
+					   needs KW_ISA_FP16 */
+#define KW_ISA_JSCVT	(1ULL << 12)	/* FJCVTZS (HWCAP_JSCVT) */
+#define KW_ISA_FCMA	(1ULL << 13)	/* FCMLA, FCADD (HWCAP_FCMA) */
+#define KW_ISA_LRCPC	(1ULL << 14)	/* LDAPR, LDAPRB, LDAPRH (HWCAP_LRCPC) */
+#define KW_ISA_LRCPC2	(1ULL << 15)	/* LDAPUR*, STLUR* (HWCAP_ILRCPC);
+					   needs KW_ISA_LRCPC */
+#define KW_ISA_DPB	(1ULL << 16)	/* DC CVAP (HWCAP_DCPOP) */
+#define KW_ISA_DPB2	(1ULL << 17)	/* DC CVADP (HWCAP2_DCPODP); needs KW_ISA_DPB */
+#define KW_ISA_FLAGM	(1ULL << 18)	/* CFINV, RMIF, SETF8, SETF16 (HWCAP_FLAGM) */
+#define KW_ISA_FLAGM2	(1ULL << 19)	/* AXFLAG, XAFLAG (HWCAP2_FLAGM2);
+					   needs KW_ISA_FLAGM */
+#define KW_ISA_FRINTTS	(1ULL << 20)	/* FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
+					   (HWCAP2_FRINT) */
+#define KW_ISA_LSE2	(1ULL << 21)	/* single-copy atomicity of aligned 16-byte
+					   LDP/STP and of unaligned accesses within
+					   16 bytes (HWCAP_USCAT) */
+#define KW_ISA_DIT	(1ULL << 22)	/* PSTATE.DIT: MSR/MRS DIT, kept in struct
+					   kw_regs pstate (HWCAP_DIT) */
+#define KW_ISA_SB	(1ULL << 23)	/* SB (HWCAP_SB) */
+/* Bit 24 (SSBS) and bit 25 (BTI) are reserved. */
+#define KW_ISA_PAUTH	(1ULL << 26)	/* PAC*, AUT*, XPAC*, PACGA, BRA*, BLRA*,
+					   RETA*, LDRA* and the hint-space forms, with
+					   an IMPLEMENTATION DEFINED algorithm whose
+					   PAC is 0, and no keys (HWCAP_PACA, HWCAP_PACG) */
+#define KW_ISA_BF16	(1ULL << 27)	/* BFCVT, BFCVTN/N2, BFDOT, BFMLALB/T, BFMMLA
+					   (HWCAP2_BF16) */
+/* Bit 28 (I8MM) and bit 29 (ECV) are reserved. */
+#define KW_ISA_AFP	(1ULL << 30)	/* FPCR.FIZ, AH and NEP: alternate FP behaviour
+					   (HWCAP2_AFP) */
+/* Bits 31..63 are reserved. */
 
 /* The KW_ISA_* features the host CPU implements. */
 uint64_t kw_isa_supported(void);
@@ -149,7 +190,7 @@ uint64_t kw_isa_supported(void);
  * kw_isa_supported()) and disable all others; returns the enabled set.
  * kw_cpu_init enables every implemented feature. Call it once at boot,
  * after kw_cpu_init and before the first kw_run. The kernel advertises
- * exactly the returned set to user space (AT_HWCAP).
+ * exactly the returned set to user space (AT_HWCAP, AT_HWCAP2).
  */
 uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
 

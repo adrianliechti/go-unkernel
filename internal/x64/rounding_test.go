@@ -56,9 +56,6 @@ func interpret(t *testing.T, code []byte, mxcsr uint32, set func(r *registers)) 
 	return *r
 }
 
-// The rounding modes of MXCSR as math/big has them.
-var bigModes = [4]big.RoundingMode{big.ToNearestEven, big.ToNegativeInf, big.ToPositiveInf, big.ToZero}
-
 // ieee is x as a number of n bytes, rounded as mode says with the denormals
 // and the overflow of IEEE 754. x is exact, or rounded the same way to far
 // more bits, which rounds alike.

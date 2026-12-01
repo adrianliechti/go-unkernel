@@ -1,0 +1,138 @@
+package x64
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// ymmText is a YMM register as testdata/gatherprobe.c prints it: its four
+// quadwords from the highest.
+func ymmText(v [32]byte) string {
+	var q []string
+	for k := 3; k >= 0; k-- {
+		q = append(q, fmt.Sprintf("%016x", le.Uint64(v[8*k:])))
+	}
+	return strings.Join(q, "_")
+}
+
+func setYMM(r *registers, n int, q0, q1, q2, q3 uint64) {
+	for k, q := range []uint64{q0, q1, q2, q3} {
+		le.PutUint64(r.ymm[n][8*k:], q)
+	}
+}
+
+// A gather or a masked access whose element is in a page that may not be
+// accessed so, as an AMD EPYC leaves it (testdata/gatherprobe.c): what the
+// gather loaded below the fault stays, with its elements of the mask
+// clear and the others as they were; nothing above the elements becomes
+// zero yet; a masked store stores nothing and a masked load loads nothing.
+func TestGatherFaultsAgainstEPYC(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		code       []byte
+		rdi        uint64
+		dword      bool
+		index      [4]uint64
+		fault      uint64
+		ymm0, ymm1 string
+	}{
+		{"vpgatherqq ymm", []byte{0xc4, 0xe2, 0xf5, 0x91, 0x04, 0x17}, 0x4fe0, false, [4]uint64{0, 0x10, 0x20, 0x30}, 0x5000,
+			"00ffffffffffffff_00ffffffffffffff_f7f6f5f4f3f2f1f0_e7e6e5e4e3e2e1e0",
+			"8000000000000000_8000000000000000_0000000000000000_0000000000000000"},
+		{"vpgatherqq xmm", []byte{0xc4, 0xe2, 0xf1, 0x91, 0x04, 0x17}, 0x4fe0, false, [4]uint64{0x20, 0x30, 0x40, 0x50}, 0x5000,
+			"00ffffffffffffff_00ffffffffffffff_00ffffffffffffff_00ffffffffffffff",
+			"8000000000000000_8000000000000000_8000000000000000_8000000000000000"},
+		{"vpgatherdd ymm", []byte{0xc4, 0xe2, 0x75, 0x90, 0x04, 0x97}, 0x4fe0, true, [4]uint64{1 << 32, 3<<32 | 2, 9<<32 | 8, 11<<32 | 10}, 0x5000,
+			"00ffffff00ffffff_00ffffff00ffffff_efeeedecebeae9e8_e7e6e5e4e3e2e1e0",
+			"8000000080000000_8000000080000000_0000000000000000_0000000000000000"},
+	} {
+		c, m, r := v3CPU(t)
+		for i := 0xfe0; i < 0x1000; i++ {
+			m.page[4][i] = byte(i)
+		}
+		copy(m.page[0][:], tc.code)
+		r.gpr[7] = tc.rdi
+		if tc.dword {
+			setYMM(r, 0, 0x00ffffff00ffffff, 0x00ffffff00ffffff, 0x00ffffff00ffffff, 0x00ffffff00ffffff)
+			setYMM(r, 1, 0x8000000080000000, 0x8000000080000000, 0x8000000080000000, 0x8000000080000000)
+		} else {
+			setYMM(r, 0, 0x00ffffffffffffff, 0x00ffffffffffffff, 0x00ffffffffffffff, 0x00ffffffffffffff)
+			setYMM(r, 1, 1<<63, 1<<63, 1<<63, 1<<63)
+		}
+		setYMM(r, 2, tc.index[0], tc.index[1], tc.index[2], tc.index[3])
+		if ev := run(c, 1); ev != fault || le.Uint64(c.ram[48:]) != tc.fault || r.rip != 0 {
+			t.Fatalf("%s: event %d for %#x", tc.name, ev, le.Uint64(c.ram[48:]))
+		}
+		if got := ymmText(r.ymm[0]); got != tc.ymm0 {
+			t.Errorf("%s: destination %s, the EPYC's %s", tc.name, got, tc.ymm0)
+		}
+		if got := ymmText(r.ymm[1]); got != tc.ymm1 {
+			t.Errorf("%s: mask %s, the EPYC's %s", tc.name, got, tc.ymm1)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		rdi   uint64
+		fault uint64
+	}{
+		{"vmaskmovps store", []byte{0xc4, 0xe2, 0x65, 0x2e, 0x77, 0x10}, 0x2fe0, 0x300c},
+		{"vpmaskmovd store", []byte{0xc4, 0xe2, 0x65, 0x8e, 0x77, 0x10}, 0x2fe0, 0x300c},
+		{"vmaskmovps load", []byte{0xc4, 0xe2, 0x65, 0x2c, 0x77, 0x10}, 0x4fe0, 0x500c},
+	} {
+		c, m, r := v3CPU(t)
+		for i := 0xfe0; i < 0x1000; i++ {
+			m.page[2][i], m.page[4][i] = byte(i), byte(i)
+		}
+		copy(m.page[0][:], tc.code)
+		r.gpr[7] = tc.rdi
+		setYMM(r, 3, 0xffffffff, 0, 0, 0xffffffff<<32)
+		setYMM(r, 6, ^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0))
+		if ev := run(c, 1); ev != fault || le.Uint64(c.ram[48:]) != tc.fault {
+			t.Fatalf("%s: event %d for %#x", tc.name, ev, le.Uint64(c.ram[48:]))
+		}
+		for i := 0xfe0; i < 0x1000; i++ {
+			if m.page[2][i] != byte(i) {
+				t.Fatalf("%s: stored at %#x", tc.name, i)
+			}
+		}
+		if r.ymm[6] != [32]byte(ymm{}) && ymmText(r.ymm[6]) != "ffffffffffffffff_ffffffffffffffff_ffffffffffffffff_ffffffffffffffff" {
+			t.Fatalf("%s: loaded %s", tc.name, ymmText(r.ymm[6]))
+		}
+	}
+}
+
+// A gather that completes clears its mask and what is above its
+// elements in the destination; elements whose mask is clear keep their
+// value, and an address of 32 bits wraps.
+func TestGatherCompletes(t *testing.T) {
+	c, m, r := v3CPU(t)
+	for i := range 4096 {
+		m.page[2][i] = byte(i * 7)
+	}
+	// vpgatherqd xmm0, [rdi+ymm2*4+0x10], xmm1; addr32 vpgatherdd xmm3, [edi+xmm2*1], xmm4
+	copy(m.page[0][:], []byte{0xc4, 0xe2, 0x75, 0x91, 0x44, 0x97, 0x10, 0x67, 0xc4, 0xe2, 0x59, 0x90, 0x1c, 0x17})
+	r.gpr[7] = 0x2000
+	setYMM(r, 0, 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444)
+	setYMM(r, 1, 0x00000000_80000000, 0x80000000_00000000, 7, 7)
+	setYMM(r, 2, 0, 1, 2, 0xffffffffffffffff)
+	if run(c, 1) != budget {
+		t.Fatal("vpgatherqd")
+	}
+	// The first and the last element, the last from index -1.
+	want := [32]byte{}
+	copy(want[0:], m.page[2][0x10:0x14])
+	le.PutUint32(want[4:], 0x11111111)
+	le.PutUint32(want[8:], 0x22222222)
+	copy(want[12:], m.page[2][0x0c:0x10])
+	if r.ymm[0] != want || r.ymm[1] != [32]byte{} {
+		t.Fatalf("vpgatherqd: %s mask %s", ymmText(r.ymm[0]), ymmText(r.ymm[1]))
+	}
+	r.gpr[7] = 0x1_0000_2000
+	setYMM(r, 2, 0x10, 0, 0, 0)
+	setYMM(r, 4, ^uint64(0), ^uint64(0), 0, 0)
+	if run(c, 1) != budget || le.Uint32(r.ymm[3][:]) != le.Uint32(m.page[2][0x10:]) || le.Uint32(r.ymm[3][4:]) != le.Uint32(m.page[2][:]) {
+		t.Fatalf("addr32 vpgatherdd: %s", ymmText(r.ymm[3]))
+	}
+}

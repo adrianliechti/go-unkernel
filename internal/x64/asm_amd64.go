@@ -217,5 +217,32 @@ func (a *asm) loadFlags() { a.raw(0x04, 0x7f, 0x9e) }
 // alignment.
 func (a *asm) movdq(op byte, x uint8, m opnd) { a.ins(0xf3, false, x, m, 0x0f, op) }
 
+// vexIns emits an instruction with a VEX prefix of three bytes: its map m (1
+// for 0f, 2 for 0f 38, 3 for 0f 3a), VEX.L and the implied prefix in lp,
+// VEX.W, the register that VEX.vvvv names, reg in ModRM.reg and rm for the
+// rest.
+func (a *asm) vexIns(m, lp byte, w bool, vvvv, reg uint8, rm opnd, op byte) {
+	b1 := 0xe0 | m
+	if reg != noReg && reg >= 8 {
+		b1 &^= 0x80
+	}
+	if rm.mem && rm.index != noReg && rm.index >= 8 {
+		b1 &^= 0x40
+	}
+	if rm.reg != noReg && rm.reg >= 8 {
+		b1 &^= 0x20
+	}
+	b2 := (^vvvv&15)<<3 | lp
+	if w {
+		b2 |= 0x80
+	}
+	a.raw(0xc4, b1, b2, op)
+	a.modrm(reg, rm)
+}
+
+// movdqy loads (0x6f) or stores (0x7f) a YMM register without regard to
+// alignment.
+func (a *asm) movdqy(op byte, y uint8, m opnd) { a.vexIns(1, 4|2, false, 0, y, m, op) }
+
 // mxcsr stores (3) or loads (2) the control and status of SSE.
 func (a *asm) mxcsr(ext uint8, m opnd) { a.ins(0, false, ext, m, 0x0f, 0xae) }

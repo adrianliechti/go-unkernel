@@ -41,7 +41,7 @@ func hostRegisterOp(i uint32) bool {
 	}
 	ins, err := decodeInstruction(i)
 	if err != nil {
-		return false
+		return hostExtension(i)
 	}
 	switch ins.Op.String() {
 	case "AESE", "AESD", "AESMC", "AESIMC":

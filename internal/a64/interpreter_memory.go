@@ -33,6 +33,8 @@ func (s *Interpreter) memory(i uint32) bool {
 	switch {
 	case i&0xbf000000 == 0x0c000000 || i&0xbf000000 == 0x0d000000:
 		return s.structures(i)
+	case isLDAPR(i):
+		return s.ldapr(i)
 	case i&0x3f000000 == 0x08000000 || i&0x3f200c00 == 0x38200000:
 		return s.atomic(i)
 	}
@@ -43,7 +45,7 @@ func (s *Interpreter) memory(i uint32) bool {
 	}
 	m, ok := decodeMem(word)
 	if !ok {
-		return false
+		return s.memoryV86(i)
 	}
 	if m.prefetch {
 		return true
@@ -252,7 +254,7 @@ func (s *Interpreter) atomic(i uint32) bool {
 		n *= 2
 	}
 	va := s.base(rn)
-	if va&uint64(n-1) != 0 {
+	if s.misaligned(va, n) {
 		s.stop, s.addr = evMisaligned, va
 		return true
 	}

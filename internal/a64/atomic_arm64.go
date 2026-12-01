@@ -170,7 +170,14 @@ func (t *translator) system(inst uint32) bool {
 	case inst&0xffffffe0 == 0xd51b4200, inst&0xffffffe0 == 0xd51b4420: // msr nzcv, msr fpsr
 		return t.rename(inst, []use{{0, fR}})
 	case inst&0xffffffe0 == 0xd51b4400: // msr fpcr: only what fpcrMask has
-		t.emit(0x926a1000 | t.getReg(rt, rT0)<<5 | rT0) // and x16, xt, #0x07c00000
+		if hostHas.fp&isaAFP == 0 {
+			return false // FIZ, AH and NEP stay with the reference
+		}
+		x := t.getReg(rt, rT0)
+		t.emit(0x926d1c00 | x<<5 | rT1)             // and x17, xt, #0x07f80000
+		t.emit(0x926af400 | rT1<<5 | rT1)           // and x17, x17, #~0x00300000
+		t.emit(0x92400800 | x<<5 | rT0)             // and x16, xt, #7
+		t.emit(0xaa000000 | rT1<<16 | rT0<<5 | rT0) // orr x16, x16, x17
 		t.emit(0xd51b4400 | rT0)
 	case inst&0xffffffe0 == 0xd53b00e0: // mrs dczid_el0: 64 bytes
 		t.setReg(rt, func(h uint32) { t.movConst(h, 4) })

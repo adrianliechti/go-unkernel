@@ -20,6 +20,7 @@ type vectorOp struct {
 	word uint32
 	name string
 	args [5]operand
+	need uint64 // the guest features of an extension that x/arch does not decode
 }
 type operand struct {
 	kind               byte
@@ -43,7 +44,7 @@ func decodeVector(i uint32) vectorOp {
 	v := vectorOp{word: i}
 	inst, err := decodeInstruction(i)
 	if err != nil {
-		return v
+		return decodeExtension(i)
 	}
 	v.name = inst.Op.String()
 	for j, arg := range inst.Args {
@@ -141,6 +142,9 @@ func (s *Interpreter) vector(i uint32) bool {
 	if i>>24 == 0xce || i&0xff3e0c00 == 0x4e280800 || i&0xff208c00 == 0x5e000000 || i&0xff3e0c00 == 0x5e280800 {
 		return s.crypto(i)
 	}
+	if isRDMDot(i) {
+		return s.rdmDot(i)
+	}
 	item := &s.decoded[(i^(i>>11)^(i>>19))%uint32(len(s.decoded))]
 	if item.word != i {
 		*item = decodeVector(i)
@@ -149,6 +153,14 @@ func (s *Interpreter) vector(i uint32) bool {
 	if op == "" {
 		return false
 	}
+	if item.need != 0 {
+		if item.need&^s.isa != 0 {
+			return false
+		}
+		if done, ok := s.extension(item); done {
+			return ok
+		}
+	}
 	d, n, m, a := item.args[0], item.args[1], item.args[2], item.args[3]
 	var out [16]byte
 	start, count := 0, d.count
@@ -156,6 +168,9 @@ func (s *Interpreter) vector(i uint32) bool {
 		out = s.r.v[d.reg]
 		start = d.index
 		count = 1
+	}
+	if src, ok := s.mergeSource(item); ok {
+		out = s.r.v[src] // FPCR.NEP
 	}
 	if d.size == 0 {
 		return false
@@ -247,11 +262,7 @@ func (s *Interpreter) vector(i uint32) bool {
 		var ok bool
 		switch {
 		case reduce && fp:
-			laneOp := func(x, y uint64) uint64 {
-				v, _ := s.fpLane(strings.TrimSuffix(op, "V"), d, n, n, x, y, 0, 0, i)
-				return v
-			}
-			val = laneOp(laneOp(s.value(n, 0), s.value(n, 1)), laneOp(s.value(n, 2), s.value(n, 3)))
+			val = s.fpReduce(strings.TrimSuffix(op, "V"), d, n, 0, n.count, i)
 		case reduce:
 			val = s.value(n, 0)
 			for lane := 1; lane < n.count; lane++ {

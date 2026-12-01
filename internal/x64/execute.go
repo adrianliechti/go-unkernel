@@ -288,14 +288,19 @@ func (c *CPU) cpuid() {
 	switch uint32(c.r.gpr[0]) {
 	case 0:
 		a, b, d, e = 7, 0x756e6547, 0x49656e69, 0x6c65746e // GenuineIntel
+		if c.isa&isaXSAVE != 0 {
+			a = 0xd
+		}
 	case 1:
 		a, b = 0x00000663, 1<<16|8<<8
 		e = c.featureECX()
 		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
 	case 7:
 		if uint32(c.r.gpr[1]) == 0 {
-			b = uint32(flag(c.isa&isaBMI1 != 0, 1<<3) | flag(c.isa&isaBMI2 != 0, 1<<8))
+			b = uint32(flag(c.isa&isaBMI1 != 0, 1<<3) | flag(c.isa&isaBMI2 != 0, 1<<8) | flag(c.isa&isaAVX2 != 0, 1<<5))
 		}
+	case 0xd:
+		a, b, e, d = c.xsaveLeaf(uint32(c.r.gpr[1]))
 	case 0x80000000:
 		a = 0x80000001
 	case 0x80000001:

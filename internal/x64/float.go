@@ -3,6 +3,7 @@ package x64
 import (
 	"cmp"
 	"math"
+	"math/big"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
@@ -15,33 +16,10 @@ func (c *CPU) fxstate(op x.Op, m x.Mem) {
 		c.event, c.addr = gpf, c.r.rip
 		return
 	}
-	r := c.r
 	var image [512]byte
-	save := op == x.FXSAVE || op == x.FXSAVE64
 	wide := op == x.FXSAVE64 || op == x.FXRSTOR64
-	if save {
-		le.PutUint16(image[:], r.fpuCW)
-		le.PutUint16(image[2:], r.fpuSW)
-		le.PutUint16(image[6:], r.fpuOp)
-		le.PutUint32(image[24:], r.mxcsr)
-		le.PutUint32(image[28:], 0xffff)
-		if wide {
-			le.PutUint64(image[8:], r.fpuIP)
-			le.PutUint64(image[16:], r.fpuDP)
-		} else {
-			le.PutUint32(image[8:], uint32(r.fpuIP))
-			le.PutUint32(image[16:], uint32(r.fpuDP))
-		}
-		for i := range 8 {
-			if (r.fpuTW>>(2*i))&3 != 3 {
-				image[4] |= 1 << i
-			}
-			physical := (int(r.fpuSW>>11) + i) & 7
-			copy(image[32+16*i:], r.st[physical][:10])
-		}
-		for i := range 16 {
-			copy(image[160+16*i:], r.ymm[i][:16])
-		}
+	if op == x.FXSAVE || op == x.FXSAVE64 {
+		c.fxSave(image[:], wide, true, true, true)
 		c.transfer(va, image[:], true)
 		return
 	}
@@ -53,32 +31,8 @@ func (c *CPU) fxstate(op x.Op, m x.Mem) {
 		c.event, c.addr = gpf, c.r.rip
 		return
 	}
-	r.mxcsr = mxcsr
-	r.fpuCW, r.fpuSW, r.fpuOp = le.Uint16(image[:]), le.Uint16(image[2:]), le.Uint16(image[6:])&0x7ff
-	r.fpuIP, r.fpuDP = le.Uint64(image[8:]), le.Uint64(image[16:])
-	if !wide {
-		r.fpuIP = uint64(uint32(r.fpuIP))
-		r.fpuDP = uint64(uint32(r.fpuDP))
-	}
-	r.fpuTW = 0xffff
-	for i := range 8 {
-		p := (int(r.fpuSW>>11) + i) & 7
-		copy(r.st[p][:10], image[32+16*i:])
-		if image[4]&(1<<p) == 0 {
-			continue
-		}
-		sig, exp := le.Uint64(r.st[p][:]), le.Uint16(r.st[p][8:])&0x7fff
-		tag := uint16(0)
-		if exp == 0 && sig == 0 {
-			tag = 1
-		} else if exp == 0 || exp == 0x7fff || sig>>63 == 0 {
-			tag = 2
-		}
-		r.fpuTW = r.fpuTW&^(3<<(2*p)) | tag<<(2*p)
-	}
-	for i := range 16 {
-		copy(r.ymm[i][:16], image[160+16*i:])
-	}
+	c.r.mxcsr = mxcsr
+	c.fxLoad(image[:], wide, true, true)
 }
 
 func setFloat(b []byte, n int, v float64) {
@@ -122,15 +76,28 @@ func (c *CPU) rounding() uint32 { return c.r.mxcsr >> 13 & 3 }
 // that is found before the operations compute stops them all, and then only
 // such ones are flagged, from every operation.
 func (c *CPU) raise(status uint32) bool {
-	unmasked := status &^ (c.r.mxcsr >> 7)
-	if unmasked == 0 {
-		c.r.mxcsr |= status
+	if c.collect {
+		// The lanes of a VEX instruction raise theirs together.
+		c.collected |= status
 		return false
 	}
-	if unmasked&earlyFlags != 0 {
+	if status&^(c.r.mxcsr>>7)&earlyFlags != 0 {
 		status &= earlyFlags
 	}
+	return c.flag(status)
+}
+
+// flag flags in MXCSR the exceptions in status, all of them, and reports
+// whether one of them is not masked: the processor then raises #XM.
+func (c *CPU) flag(status uint32) bool {
+	if c.collect {
+		c.collected |= status
+		return false
+	}
 	c.r.mxcsr |= status
+	if status&^(c.r.mxcsr>>7) == 0 {
+		return false
+	}
 	// Linux tells the handler of the signal which exception it was from
 	// all the flags that are not masked, also from before: the first of
 	// these.
@@ -559,23 +526,22 @@ func rounded(op x.Op, l, r, v float64, err int, n int, mode uint32) float64 {
 // coarse is precision if the result of op on l and r, rounded to as many
 // bits as a number of n bytes has but with no bound on its exponent, is
 // inexact: the processor flags it so with an overflow or an underflow that
-// is not masked. Each operand is scaled to [0.5, 1) for it, and a sum to
-// half, as one that overflows is of numbers too large to be denormals; one
-// that underflows is exact.
+// is not masked. A sum is exact as a big.Float; for a product or quotient
+// each operand is scaled to [0.5, 1).
 func coarse(op x.Op, l, r float64, n int) uint32 {
 	v, err := l, 0 // CVTSD2SS of l
 	switch op {
 	case x.ADDSD, x.ADDSS, x.ADDPD, x.ADDPS, x.SUBSD, x.SUBSS, x.SUBPD, x.SUBPS:
-		if math.Abs(l)+math.Abs(r) < 1 {
-			return 0
-		}
-		l, r = l/2, r/2
 		switch op {
 		case x.SUBSD, x.SUBSS, x.SUBPD, x.SUBPS:
 			r = -r
 		}
-		v = l + r
-		err = sumError(l, r, v)
+		z := new(big.Float).SetPrec(2200).SetFloat64(l)
+		z.Add(z, new(big.Float).SetFloat64(r))
+		if new(big.Float).SetPrec(uint(formatOf(n).prec)).Set(z).Cmp(z) != 0 {
+			return precisionFlag
+		}
+		return 0
 	case x.MULSD, x.MULSS, x.MULPD, x.MULPS:
 		l, _ = math.Frexp(l)
 		r, _ = math.Frexp(r)

@@ -135,7 +135,7 @@ func (s *Interpreter) integer(i uint32) bool {
 	var v uint64
 	// The same allocation checks protect both the native and interpreted forms.
 	if _, ok := regOnly(i); !ok {
-		return false
+		return s.integerV86(i)
 	}
 	switch {
 	case i>>28&1 == 0 && i>>24&1 == 0:

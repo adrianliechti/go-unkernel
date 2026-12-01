@@ -71,6 +71,8 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		x.IMUL, x.MUL, x.DIV, x.IDIV, x.BSF, x.BSR, x.TZCNT, x.LZCNT, x.POPCNT,
 		x.PTEST, x.PCMPESTRI, x.PCMPESTRM, x.PCMPISTRI, x.PCMPISTRM,
 		x.COMISD, x.UCOMISD, x.COMISS, x.UCOMISS,
+		x.VPTEST, x.VTESTPS, x.VTESTPD, x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM,
+		x.VCOMISD, x.VUCOMISD, x.VCOMISS, x.VUCOMISS,
 		opANDN, opBEXTR, opBZHI, opBLSI, opBLSMSK, opBLSR:
 		return 0, fAll, fAll
 	case x.ADC, x.SBB:
@@ -116,7 +118,8 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.CLFLUSH,
 		x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW,
 		x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ,
-		x.LODSB, x.LODSW, x.LODSD, x.LODSQ, x.LDMXCSR, x.STMXCSR,
+		x.LODSB, x.LODSW, x.LODSD, x.LODSQ, x.LDMXCSR, x.STMXCSR, x.VLDMXCSR, x.VSTMXCSR,
+		x.VZEROUPPER, x.VZEROALL,
 		opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX:
 		return 0, 0, 0
 	}
@@ -126,10 +129,10 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		}
 		return condFlags(byte(cc)), 0, 0
 	}
-	// What has an XMM register and is not named above computes with
-	// vectors and leaves the flags alone.
+	// What has an XMM or a YMM register and is not named above computes
+	// with vectors and leaves the flags alone.
 	for _, a := range i.Args {
-		if r, ok := a.(x.Reg); ok && r >= x.X0 && r <= x.X15 {
+		if r, ok := a.(x.Reg); ok && (r >= x.X0 && r <= x.X15 || r >= x.Y0 && r <= x.Y15) {
 			return 0, 0, 0
 		}
 	}
