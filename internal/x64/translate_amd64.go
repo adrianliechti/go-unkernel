@@ -1073,11 +1073,6 @@ func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
 // translator's n says which.
 func (e *engine) emit(b *block, insts []tinst, mem []byte) (*translator, bool) {
 	liveness(insts)
-	if e.stats.Steps != nil {
-		for i := range insts {
-			e.name(&insts[i].inst)
-		}
-	}
 	pg := b.page
 	t := &translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg}
 	t.b = e.bytes[:0]

@@ -5,6 +5,11 @@
 //	go run ./examples/bench
 //	go run ./examples/bench cpu                  # only the workloads of one group
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
+//	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
+//
+// The workloads run on the initramfs's busybox, an ARM64 program. With
+// -busybox they run on a static busybox from the host instead, shell
+// included: one for x86-64 times the bundle's other guest CPU.
 //
 // The disk workloads use two temporary files below os.TempDir.
 package main
@@ -62,8 +67,8 @@ var workloads = []workload{
 	{"disk", "ext4 remove", 0, `$B rm -rf /mnt/d /mnt/big; $B sync`},
 }
 
-const prelude = `#!/bin/busybox sh
-B=/bin/busybox
+const prelude = `#!%[1]s sh
+B=%[1]s
 $B mount -t devtmpfs dev /dev
 $B mount -t proc proc /proc
 $B mount -t tmpfs tmp /tmp
@@ -74,19 +79,30 @@ echo "@@ boot"
 func main() {
 	modes := map[string]roomette.SyncMode{"full": roomette.SyncFull, "ordered": roomette.SyncOrdered, "none": roomette.SyncNone}
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
+	busybox := flag.String("busybox", "", "a static Linux busybox to run the workloads on, instead of the initramfs's")
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
 		log.Fatalf("unknown sync mode %q", *name)
 	}
-	if err := run(flag.Args(), mode); err != nil {
+	if err := run(flag.Args(), mode, *busybox); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, mode roomette.SyncMode) error {
+func run(groups []string, mode roomette.SyncMode, busybox string) error {
+	files := map[string][]byte{}
+	shell := "/bin/busybox"
+	if busybox != "" {
+		program, err := os.ReadFile(busybox)
+		if err != nil {
+			return err
+		}
+		// By a name that busybox takes for its own, not for an applet's.
+		files["busybox-bench"], shell = program, "/busybox-bench"
+	}
 	var script strings.Builder
-	script.WriteString(prelude)
+	fmt.Fprintf(&script, prelude, shell)
 	for i, w := range workloads {
 		if len(groups) == 0 || slices.Contains(groups, w.group) {
 			fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, w.command, i)
@@ -116,12 +132,13 @@ func run(groups []string, mode roomette.SyncMode) error {
 	defer data.File.Close()
 	data.Sync = mode
 
+	files["init"] = []byte(script.String())
 	t := &timer{start: time.Now()}
 	err = roomette.Run(context.Background(), roomette.Config{
 		Kernel:    roomette.Bundle,
 		Console:   t,
 		Disks:     []roomette.Disk{raw, data},
-		InitFiles: map[string][]byte{"init": []byte(script.String())},
+		InitFiles: files,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err

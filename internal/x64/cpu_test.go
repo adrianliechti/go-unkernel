@@ -23,10 +23,17 @@ func (m *testMemory) UserPage(addr uint64, access uint32) []byte {
 
 func testCPU(t *testing.T) (*CPU, *testMemory, *registers) {
 	t.Helper()
+	c, m, r := bareCPU()
+	t.Cleanup(c.Close)
+	return c, m, r
+}
+
+// bareCPU is testCPU for a test that makes many of them and closes each
+// itself: one that a test cleans up stays in memory until the test ends.
+func bareCPU() (*CPU, *testMemory, *registers) {
 	m := &testMemory{}
 	m.access = [5]uint8{5, 5, 3, 1, 3}
 	c := New(make([]byte, 4096), m)
-	t.Cleanup(c.Close)
 	r := c.frame(128)
 	r.flags = 0x202
 	r.fpuCW = 0x37f
@@ -101,8 +108,8 @@ func TestSyscallFaultAndInterruptEvents(t *testing.T) {
 }
 
 func TestNativeBlockRevalidation(t *testing.T) {
-	if runtime.GOARCH != "amd64" {
-		t.Skip("same-ISA translator")
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		t.Skip("no translator")
 	}
 	c, m, r := testCPU(t)
 	c.EnableNative()
@@ -119,7 +126,7 @@ func TestNativeBlockRevalidation(t *testing.T) {
 		}
 	}
 	if c.NativeInstructions == 0 {
-		t.Fatal("same-ISA translator did not execute a block")
+		t.Fatal("the translator did not execute a block")
 	}
 	// The kernel says so when it changes code or what a page allows.
 	m.page[0][7] = 2
@@ -411,6 +418,33 @@ func TestPackedStringLengthWidth(t *testing.T) {
 		r.ymm[0][0], r.ymm[1][0] = 'a', 'a'
 		if run(c, 1) != budget || r.gpr[1] != test.index {
 			t.Fatalf("PCMPESTRI %x index %d, want %d", test.code, r.gpr[1], test.index)
+		}
+	}
+}
+
+// x86asm reads past the end of some VEX instructions that are cut short.
+// The bytes before the end of a page may be any, also of an instruction
+// that the next page has the rest of.
+func TestTruncatedVEX(t *testing.T) {
+	// rorx r8, [r10+0x11], 0x11, and what a page can have of it.
+	full := []byte{0xc4, 0x43, 0xfb, 0xf0, 0x42, 0x11, 0x11}
+	for n := 1; n < len(full); n++ {
+		if inst, err := decode(full[:n]); err == nil && inst.Len > n {
+			t.Fatalf("%d bytes decoded as %d", n, inst.Len)
+		}
+	}
+	c, m, r := testCPU(t)
+	m.access[1] = 5
+	for split := 1; split < len(full); split++ {
+		at := 4096 - split
+		m.page[0], m.page[1] = [4096]byte{}, [4096]byte{}
+		copy(m.page[0][at:], full[:split])
+		copy(m.page[1][:], full[split:])
+		m.page[1][len(full)-split] = 0xf4
+		le.PutUint64(m.page[2][0x11:], 0x1122334455667788)
+		r.rip, r.gpr[10], r.gpr[8] = uint64(at), 0x2000, 0
+		if ev := run(c, 16); ev != gpf || r.gpr[8] != 0x3bc4089119a22ab3 {
+			t.Fatalf("split at %d: event %d, r8 %#x", split, ev, r.gpr[8])
 		}
 	}
 }

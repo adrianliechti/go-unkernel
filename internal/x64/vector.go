@@ -205,31 +205,7 @@ func (c *CPU) vector() bool {
 			n = 4
 		}
 		for j := 0; j < 16; j += n {
-			l, r := floating(d[j:], n), floating(v[j:], n)
-			var z float64
-			switch op {
-			case x.ADDPD, x.ADDPS:
-				z = l + r
-			case x.SUBPD, x.SUBPS:
-				z = l - r
-			case x.MULPD, x.MULPS:
-				z = l * r
-			case x.DIVPD, x.DIVPS:
-				z = l / r
-			case x.SQRTPD, x.SQRTPS:
-				z = math.Sqrt(r)
-			case x.MINPD, x.MINPS:
-				z = r
-				if l < r {
-					z = l
-				}
-			case x.MAXPD, x.MAXPS:
-				z = r
-				if l > r {
-					z = l
-				}
-			}
-			setFloat(d[j:], n, z)
+			arithmetic(op, d[j:], v[j:], n)
 		}
 		return c.putVector(a, d, 16)
 	case x.CVTDQ2PS, x.CVTDQ2PD, x.CVTPS2DQ, x.CVTTPS2DQ, x.CVTPD2DQ, x.CVTTPD2DQ, x.CVTPS2PD, x.CVTPD2PS:

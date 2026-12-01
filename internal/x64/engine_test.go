@@ -1,0 +1,333 @@
+//go:build amd64 || arm64
+
+package x64
+
+import (
+	"bytes"
+	"testing"
+)
+
+// What the engine has to do whatever host it makes code for: charge blocks
+// to the budget, yield to interrupts, see stores into code, and leave an
+// instruction that faults so that it can start again.
+
+func TestEngineCallReturnFlags(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	// CMP sets CF/PF/AF/SF. CALL must pass them into the leaf, and RET
+	// must pass the result of the leaf's ADD back to the caller.
+	code := []byte{
+		0x48, 0x83, 0xf8, 1, // cmp rax,1
+		0xe8, 5, 0, 0, 0, // call leaf
+		0x0f, 0x92, 0xc2, // setb dl
+		0xf4, 0x90,
+		0x0f, 0x92, 0xc1, // leaf: setb cl
+		0x48, 0x83, 0xc0, 1, // add rax,1
+		0xc3,
+	}
+	copy(m.page[0][:], code)
+	r.gpr[4] = 5 * 4096
+	for _, input := range []uint64{0, ^uint64(0)} {
+		r.rip, r.gpr[0], r.gpr[1], r.gpr[2] = 0, input, 0xaa, 0xaa
+		carryIn, carryOut, flags := uint64(1), uint64(0), uint64(0x202)
+		if input != 0 {
+			carryIn, carryOut, flags = 0, 1, 0x202|cf|af|zf|pf
+		}
+		before := c.NativeInstructions
+		if got := run(c, 128); got != gpf || r.rip != 12 || r.gpr[4] != 5*4096 || r.gpr[1] != carryIn || r.gpr[2] != carryOut || r.flags != flags || r.gpr[0] != input+1 {
+			t.Fatalf("event %d rip %x regs %x flags %x", got, r.rip, r.gpr[:5], r.flags)
+		}
+		if n := c.NativeInstructions - before; n != 6 {
+			t.Fatalf("%d instructions ran translated, want 6", n)
+		}
+	}
+}
+
+func TestEngineChainedBudget(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	// inc rax; jmp back. A linked loop must yield before an instruction
+	// it has no budget for. The final odd instruction is interpreted.
+	copy(m.page[0][:], []byte{0x48, 0xff, 0xc0, 0xeb, 0xfb})
+	for _, n := range []uint64{129, 1, 80} {
+		prior := le.Uint64(c.ram[32:])
+		if got := run(c, n); got != budget || le.Uint64(c.ram[24:]) != 0 || le.Uint64(c.ram[32:]) != prior+n {
+			t.Fatalf("budget %d event %d", n, got)
+		}
+		total := prior + n
+		if r.gpr[0] != (total+1)/2 || r.rip != 3*(total%2) {
+			t.Fatalf("retired %d rax %d rip %d", total, r.gpr[0], r.rip)
+		}
+	}
+	if c.NativeInstructions < 200 {
+		t.Fatalf("only %d native instructions", c.NativeInstructions)
+	}
+}
+
+type aliasMemory struct{ *testMemory }
+
+func (m aliasMemory) UserPage(addr uint64, access uint32) []byte {
+	if addr>>12 == 4 {
+		return m.page[0][:]
+	}
+	return m.testMemory.UserPage(addr, access)
+}
+
+func TestEngineStoreThroughCodeAlias(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.mem = aliasMemory{m}
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	// First execute the store on a data page to warm the translated block.
+	// Then direct the same store through a writable alias of its own page.
+	code := []byte{0xc6, 0x07, 7, 0xb8, 1, 0, 0, 0, 0xf4}
+	copy(m.page[0][:], code)
+	for j, dst := range []uint64{8192, 4*4096 + 4} {
+		r.rip, r.gpr[7] = 0, dst
+		if got := run(c, 128); got != gpf || r.rip != 8 {
+			t.Fatal("store event", got, r.rip)
+		}
+		if want := []uint64{1, 7}[j]; r.gpr[0] != want {
+			t.Fatalf("stale block: rax=%d want=%d", r.gpr[0], want)
+		}
+	}
+	// The kernel says so when it changes what a page allows.
+	m.access[0] = 1
+	c.Flush(0, 4096)
+	r.rip = 0
+	if run(c, 128) != fault || c.access != 2 || r.rip != 0 {
+		t.Fatal("lost execute permission")
+	}
+}
+
+func TestEngineRestartableMemoryFault(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	copy(m.page[0][:], []byte{0x48, 0xff, 0xc1, 0x48, 0x89, 0x07, 0xf4}) // inc rcx; mov [rdi],rax
+	r.gpr[7], r.gpr[0] = 3*4096-4, 0x8877665544332211
+	if run(c, 128) != fault || c.addr != 3*4096 || c.access != 1 || r.rip != 3 || r.gpr[1] != 1 || le.Uint64(c.ram[24:]) != 127 || !bytes.Equal(m.page[2][4092:], []byte{0, 0, 0, 0}) {
+		t.Fatal("imprecise cross-page store fault")
+	}
+	m.access[3] = 3
+	if run(c, 128) != gpf || r.rip != 6 || le.Uint32(m.page[2][4092:]) != 0x44332211 || le.Uint32(m.page[3][:]) != 0x88776655 || r.gpr[1] != 1 {
+		t.Fatal("restarted store")
+	}
+}
+
+// A guest that is told of fewer features than the translator assumes runs
+// on the interpreter, which refuses the ones it was not told of.
+func TestEngineMaskedISA(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	copy(m.page[0][:], []byte{0xf3, 0x48, 0x0f, 0xb8, 0xc1, 0xf4}) // popcnt rax,rcx; hlt
+	for _, mask := range []uint64{SupportedISA, SupportedISA &^ isaBMI2, SupportedISA &^ isaPOPCNT, SupportedISA} {
+		c.SetISA(mask)
+		r.rip, r.gpr[0], r.gpr[1] = 0, 42, 0xabcd
+		before := c.NativeInstructions
+		got := run(c, 128)
+		translated := c.NativeInstructions - before
+		switch {
+		case mask&isaPOPCNT == 0:
+			if got != illegal || r.rip != 0 || r.gpr[0] != 42 || translated != 0 {
+				t.Fatal("POPCNT ran without its feature")
+			}
+		case got != gpf || r.rip != 5 || r.gpr[0] != 10:
+			t.Fatalf("mask %#x: event %d, rip %#x, rax %d", mask, got, r.rip, r.gpr[0])
+		case (mask == SupportedISA) != (translated == 1):
+			t.Fatalf("mask %#x: %d instructions ran translated", mask, translated)
+		}
+	}
+}
+
+// Raise an IRQ while the first load in a linked loop fills its TLB entry.
+type irqMemory struct {
+	*testMemory
+	pending []byte
+}
+
+func (m irqMemory) UserPage(addr uint64, access uint32) []byte {
+	if addr == 8192 && access == 0 {
+		le.PutUint32(m.pending, 1)
+	}
+	return m.testMemory.UserPage(addr, access)
+}
+
+func TestEngineChainedInterrupt(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.mem = irqMemory{m, c.ram[64:68]}
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	le.PutUint64(c.ram[16:], 64)
+	r.gpr[6] = 8192
+	copy(m.page[0][:], []byte{0x8b, 0x06, 0xeb, 0xfc}) // mov eax,[rsi]; jmp back
+	if got := run(c, 128); got != interrupt || r.rip != 0 || c.NativeInstructions != 2 || le.Uint64(c.ram[24:]) != 126 {
+		t.Fatalf("event %d rip %x native %d budget %d", got, r.rip, c.NativeInstructions, le.Uint64(c.ram[24:]))
+	}
+}
+
+func TestEngineWordLeaveAtPageEnd(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	copy(m.page[0][:], []byte{0x66, 0xc9, 0xf4})
+	m.access[3] = 0
+	le.PutUint16(m.page[2][4094:], 0x1234)
+	r.gpr[5] = 3*4096 - 2
+	if ev := run(c, 128); ev != gpf || r.rip != 2 || r.gpr[4] != 3*4096 || r.gpr[5] != 0x1234 {
+		t.Fatalf("event %d, rip %#x, rsp %#x, rbp %#x", ev, r.rip, r.gpr[4], r.gpr[5])
+	}
+}
+
+// farMemory has one page more, a gigabyte above the stack's: the two have
+// the same place in the engine's table of pages.
+type farMemory struct{ *testMemory }
+
+func (m farMemory) UserPage(addr uint64, access uint32) []byte {
+	if addr>>12 == 1<<18+4 {
+		return m.page[2][:]
+	}
+	return m.testMemory.UserPage(addr, access)
+}
+
+// An instruction with two addresses needs both of their pages. Where the
+// table has one place for the two, filling in the one takes the other out.
+func TestEngineTwoPagesOnePlace(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.mem = farMemory{m}
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	copy(m.page[0][:], []byte{
+		0xff, 0x30, // push [rax]
+		0x8f, 0x40, 0x08, // pop [rax+8]
+		0xff, 0x10, // call [rax], which is the pop below
+		0xf4, 0x90,
+		0x59,             // pop rcx
+		0xb9, 2, 0, 0, 0, // mov ecx,2
+		0xbf, 0x00, 0x4e, 0, 0, // mov edi,0x4e00
+		0x48, 0x89, 0xc6, // mov rsi,rax
+		0xf3, 0x48, 0xa5, // rep movsq
+		0xf4,
+	})
+	const far = 1<<30 + 0x4010
+	le.PutUint64(m.page[2][0x10:], 9)
+	for range 3 {
+		clear(m.page[4][:])
+		le.PutUint64(m.page[2][0x18:], 0)
+		r.rip, r.gpr[0], r.gpr[4] = 0, far, 0x4f00
+		if ev := run(c, 1000); ev != gpf || r.rip != 0x1a || r.gpr[4] != 0x4f00 || r.gpr[1] != 0 || r.gpr[6] != far+16 || r.gpr[7] != 0x4e10 {
+			t.Fatalf("event %d, rip %#x, rsp %#x, rcx %#x, rsi %#x, rdi %#x", ev, r.rip, r.gpr[4], r.gpr[1], r.gpr[6], r.gpr[7])
+		}
+		if le.Uint64(m.page[2][0x18:]) != 9 || le.Uint64(m.page[4][0xe00:]) != 9 || le.Uint64(m.page[4][0xe08:]) != 9 || le.Uint64(m.page[4][0xef8:]) != 7 {
+			t.Fatal("the instructions with two addresses left other memory than they should")
+		}
+	}
+	if c.NativeInstructions == 0 {
+		t.Fatal("nothing ran translated")
+	}
+}
+
+// Addresses at the ends of the address space and of the engine's table:
+// an access there is a fault or the interpreter's, whatever the table has
+// in the entry that the address picks, and never a hit on an empty entry.
+func TestEngineEdgeAddresses(t *testing.T) {
+	code := []byte{
+		0x8a, 0x03, // mov al,[rbx]
+		0x48, 0x8b, 0x0b, // mov rcx,[rbx]
+		0x0f, 0x10, 0x03, // movups xmm0,[rbx]
+		0x48, 0x89, 0x13, // mov [rbx],rdx
+		0xf4,
+	}
+	starts := []uint64{0, 2, 5, 8}
+	var addresses []uint64
+	for _, page := range []uint64{0, 1, 1 << 18, 1<<18 - 1, 1<<18 + 1, 1<<35 - 1, 1<<51 - 1, 1 << 51, 1<<52 - 1} {
+		for _, off := range []uint64{0, 1, 0xff0, 0xff1, 0xff9, 0xfff} {
+			addresses = append(addresses, page<<12|off)
+		}
+	}
+	for _, va := range addresses {
+		for _, start := range starts {
+			var events [2]uint64
+			var frames [2]registers
+			for native := range 2 {
+				c, m, r := testCPU(t)
+				if native == 1 {
+					c.EnableNative()
+					if c.eng == nil || !c.eng.ready() {
+						t.Skip("executable memory unavailable")
+					}
+				}
+				copy(m.page[0][:], code)
+				m.page[0][start+3] = 0xf4 // one instruction, then the end
+				if start == 0 {
+					m.page[0][2] = 0xf4
+				}
+				// Twice: the second time the table has what the first
+				// left in it.
+				for range 2 {
+					r.rip, r.gpr[3], r.gpr[2] = start, va, 0x1122334455667788
+					events[native] = run(c, 100)
+				}
+				frames[native] = *r
+				c.Close()
+			}
+			if events[0] != events[1] || frames[0] != frames[1] {
+				t.Fatalf("address %#x, instruction at %d: event %d, rip %#x; the interpreter's are %d, %#x",
+					va, start, events[1], frames[1].rip, events[0], frames[0].rip)
+			}
+		}
+	}
+}
+
+// Code on the stack, written and written again through the stack pointer:
+// a store that the stack pointer leads to is one that the engine has to
+// see like any other, once code has run from the stack's page.
+func TestEngineCodeOnStack(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	m.access[4] = 7
+	returns := func(v byte) []byte { // mov rax, the bytes of "mov eax,v; ret"
+		return []byte{0x48, 0xb8, 0xb8, v, 0, 0, 0, 0xc3, 0x90, 0x90}
+	}
+	var code []byte
+	code = append(code, returns(1)...)
+	code = append(code, 0x50, 0xff, 0xd4, 0x89, 0xc3) // push rax; call rsp; mov ebx,eax
+	code = append(code, returns(2)...)
+	code = append(code, 0x48, 0x89, 0x04, 0x24, 0xff, 0xd4, 0x89, 0xc1) // mov [rsp],rax; call rsp; mov ecx,eax
+	code = append(code, returns(3)...)
+	code = append(code, 0x48, 0x89, 0x04, 0x24, 0xff, 0xd4, 0x89, 0xc2) // mov [rsp],rax; call rsp; mov edx,eax
+	code = append(code, 0xf4)
+	copy(m.page[0][:], code)
+	for round := range 4 {
+		r.rip, r.gpr[4], r.gpr[3], r.gpr[1], r.gpr[2] = 0, 0x4f00, 0, 0, 0
+		if ev := run(c, 1000); ev != gpf || r.rip != uint64(len(code)-1) || r.gpr[4] != 0x4ef8 || r.gpr[3] != 1 || r.gpr[1] != 2 || r.gpr[2] != 3 {
+			t.Fatalf("round %d: event %d, rip %#x, rsp %#x; the code on the stack returned %d, %d and %d",
+				round, ev, r.rip, r.gpr[4], r.gpr[3], r.gpr[1], r.gpr[2])
+		}
+	}
+	if c.NativeInstructions == 0 {
+		t.Fatal("nothing ran translated")
+	}
+}

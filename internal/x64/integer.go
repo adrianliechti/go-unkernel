@@ -140,7 +140,14 @@ func (c *CPU) shift(op x.Op, dst, src, count x.Arg, n int) {
 	if n == 8 {
 		k = uint(c.read(count, 1)) & 63
 	}
-	if c.event != running || k == 0 {
+	if c.event != running {
+		return
+	}
+	if k == 0 {
+		// No flag changes, but the destination is written like any
+		// other: that clears the upper half of a register of four
+		// bytes, and needs memory that may be written.
+		c.write(dst, n, a)
 		return
 	}
 	width := uint(8 * n)

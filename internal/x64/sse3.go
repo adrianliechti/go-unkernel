@@ -131,23 +131,27 @@ func (c *CPU) sse3() bool {
 		case x.ADDSUBPD, x.HADDPD, x.HSUBPD:
 			n = 8
 		}
+		add, sub := x.ADDPS, x.SUBPS
+		if n == 8 {
+			add, sub = x.ADDPD, x.SUBPD
+		}
 		for j := 0; j < 16; j += n {
-			l, r := floating(d[j:], n), floating(s[j:], n)
+			l, r := d[j:j+n], s[j:j+n]
 			if i.Op != x.ADDSUBPS && i.Op != x.ADDSUBPD {
 				input := d
 				if j >= 8 {
 					input = s
 				}
 				p := 2 * (j & 7)
-				l, r = floating(input[p:], n), floating(input[p+n:], n)
+				l, r = input[p:p+n], input[p+n:p+2*n]
 			}
-			sub := i.Op == x.HSUBPS || i.Op == x.HSUBPD ||
-				(i.Op == x.ADDSUBPS || i.Op == x.ADDSUBPD) && (j/n)%2 == 0
-			if sub {
-				setFloat(out[j:], n, l-r)
-			} else {
-				setFloat(out[j:], n, l+r)
+			op := add
+			if i.Op == x.HSUBPS || i.Op == x.HSUBPD ||
+				(i.Op == x.ADDSUBPS || i.Op == x.ADDSUBPD) && (j/n)%2 == 0 {
+				op = sub
 			}
+			copy(out[j:j+n], l)
+			arithmetic(op, out[j:], r, n)
 		}
 	}
 	return c.putVector(a, out, 16)

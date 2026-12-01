@@ -1,369 +1,2341 @@
 package x64
 
 import (
-	"unsafe"
+	"math/bits"
 
 	x "golang.org/x/arch/x86/x86asm"
 )
 
-func armWidth(i *x.Inst, arg x.Arg) int {
-	if r, ok := arg.(x.Reg); ok {
-		_, n, _ := regInfo(r)
-		return n
-	}
-	return i.MemBytes
+// A tinst is one guest instruction of the block being translated.
+type tinst struct {
+	off  int // in the page
+	inst x.Inst
+	tail []byte // what the instruction has of the page after the block's
 }
 
-func (a *armAsm) instruction(i *x.Inst) bool {
-	for _, p := range i.Prefix {
-		if p == 0 {
+// A late stub is code that the block's straight path jumps to: it is
+// emitted after the path.
+type late struct {
+	kind   uint8
+	at     int   // the branch on the path that leads here
+	k      int   // the block's instructions retired before the stub runs
+	target int64 // lateTaken, lateChain: where to, from the start of the page
+	off    int   // else: the instruction
+	resume int   // lateMiss: where the instruction's code starts
+	va     uint32
+	size   uint8
+	write  bool
+	align  bool
+	carry  bool // the sense of the host's carry on the path there
+	linked bool // lateChain: the jump already goes to the target's block
+	// lateStack: the branch for an access that ends in the next page, if
+	// there is one, and where the path goes on once the page is found.
+	at2, join int
+}
+
+const (
+	lateMiss   = iota // an address is not in the table
+	lateIRQ           // a pending interrupt at block entry
+	lateBudget        // the budget does not cover the block
+	lateTaken         // a conditional branch is taken
+	lateChain         // the target's block is not known yet
+	lateStep          // the instruction is the interpreter's after all
+	lateFP            // the host's control of floating point is still in place
+	lateStack         // an address of the stack is not in the page that the state remembers
+)
+
+type translator struct {
+	asm
+	e      *engine
+	base   uintptr // host address of the first word
+	pg     *page
+	n      int // instructions translated
+	resume int // where the code of the instruction being translated starts
+	ti     *tinst
+	// The host's carry flag is the guest's as it is. Between blocks, and
+	// after a subtraction, it is the guest's inverted.
+	carry bool
+	// Of the instruction being translated: it has looked at the table,
+	// and has inverted the carry after that.
+	looked, again bool
+	// The address that ea computed last is the stack pointer's, with or
+	// without a displacement.
+	sp bool
+	// The guest's control of floating point is known to be in place: an
+	// instruction found it so, and nothing since can have left for Go,
+	// which puts the host's back.
+	fpOn  bool
+	late  []late
+	exits []int
+}
+
+// jumpAbs emits a branch to a host address.
+func (t *translator) jumpAbs(target uintptr) {
+	here := t.base + uintptr(4*len(t.w))
+	t.emit(0x14000000 | uint32((int64(target)-int64(here))>>2)&0x03ffffff)
+}
+
+// call emits a call of a stub of the engine's. It changes hOff, which is
+// the host's link register.
+func (t *translator) call(target uintptr) {
+	here := t.base + uintptr(4*len(t.w))
+	t.emit(0x94000000 | uint32((int64(target)-int64(here))>>2)&0x03ffffff)
+}
+
+// exit emits the way out to the engine through exit d.
+func (t *translator) exit(d exitDesc) int {
+	d.carry = t.carry
+	id := t.e.exits.add(d)
+	t.exits = append(t.exits, id)
+	t.movImm(hB, uint64(id))
+	t.jumpAbs(t.e.exitCommon)
+	return id
+}
+
+// pcConst loads the guest address that is off from the start of the block's
+// page into r: the address of the page as the guest has it now, plus off.
+func (t *translator) pcConst(r uint32, off int64) { t.addImm(true, r, hPg, off, hB) }
+
+// cfinv inverts the host's carry flag. Without the instruction for it, it
+// uses hB.
+func (t *translator) cfinv() {
+	if hostFlagM {
+		t.emit(0xd500401f)
+		return
+	}
+	t.mrsNZCV(hB)
+	t.logic(opEORi, opEOR, true, hB, hB, 1<<29, hA)
+	t.msrNZCV(hB)
+}
+
+// inverted makes the host's carry the guest's inverted, which is what
+// conditions and other blocks take it for; direct makes it the guest's own.
+func (t *translator) inverted() { t.sense(false) }
+func (t *translator) direct()   { t.sense(true) }
+
+func (t *translator) sense(direct bool) {
+	if t.carry == direct {
+		return
+	}
+	t.cfinv()
+	t.carry = direct
+	// An instruction that starts again after a look at the table must
+	// not invert the carry again.
+	if t.looked {
+		t.again = true
+	} else {
+		t.resume = t.pos()
+	}
+}
+
+// fp makes sure that FPCR is the guest's before an instruction that
+// computes with floating point, or reads or writes its control. It comes
+// first in the instruction's code, so that the instruction finds out again
+// if it starts again. It uses hB and hOff.
+func (t *translator) fp() {
+	if t.fpOn {
+		return
+	}
+	t.fpOn = true
+	t.load(8, hB, hSt, 8*slotFPOn)
+	t.late = append(t.late, late{kind: lateFP, at: t.cbz(true, hB), carry: t.carry})
+}
+
+// The host's flags, as the masks of RMIF name them.
+const (
+	flagV = 1
+	flagC = 2
+	flagZ = 4
+	flagN = 8
+)
+
+// flagBit makes one of the host's flags bit bit of register r. Without the
+// instruction for it, it uses hA and hB.
+func (t *translator) flagBit(flag, r, bit uint32) {
+	pos := uint32(bits.TrailingZeros32(flag))
+	if hostFlagM {
+		t.emit(0xba000400 | (bit-pos)&63<<15 | r<<5 | flag)
+		return
+	}
+	t.ubfx(true, hA, r, bit, 1)
+	t.mrsNZCV(hB)
+	t.bfi(hB, hA, 28+pos, 1)
+	t.msrNZCV(hB)
+}
+
+// The conditions of the guest by the low four bits of its opcodes, as the
+// host's when the carry is inverted. Parity has none.
+var hostCond = [16]uint32{cVS, cVC, cLO, cHS, cEQ, cNE, cLS, cHI, cMI, cPL, 0xff, 0xff, cLT, cGE, cLE, cGT}
+
+// cond returns the host's condition for the guest's cc. For parity it
+// leaves a value in hA whose bit 0 says odd, and returns false.
+func (t *translator) cond(cc uint32) (uint32, bool) {
+	switch cc {
+	case 10, 11:
+		t.rrsr(opEOR, false, hA, hPF, hPF, 1, 4)
+		t.rrsr(opEOR, false, hA, hA, hA, 1, 2)
+		t.rrsr(opEOR, false, hA, hA, hA, 1, 1)
+		return 0, false
+	case 2, 3:
+		// Below, or not: the carry alone, in either sense.
+		if t.carry {
+			return hostCond[cc] ^ 1, true
+		}
+	case 6, 7:
+		t.inverted()
+	}
+	return hostCond[cc], true
+}
+
+// ccOf returns the condition that a conditional jump, move or set tests.
+func ccOf(op x.Op) (uint32, bool) {
+	switch op {
+	case x.JO, x.CMOVO, x.SETO:
+		return 0, true
+	case x.JNO, x.CMOVNO, x.SETNO:
+		return 1, true
+	case x.JB, x.CMOVB, x.SETB:
+		return 2, true
+	case x.JAE, x.CMOVAE, x.SETAE:
+		return 3, true
+	case x.JE, x.CMOVE, x.SETE:
+		return 4, true
+	case x.JNE, x.CMOVNE, x.SETNE:
+		return 5, true
+	case x.JBE, x.CMOVBE, x.SETBE:
+		return 6, true
+	case x.JA, x.CMOVA, x.SETA:
+		return 7, true
+	case x.JS, x.CMOVS, x.SETS:
+		return 8, true
+	case x.JNS, x.CMOVNS, x.SETNS:
+		return 9, true
+	case x.JP, x.CMOVP, x.SETP:
+		return 10, true
+	case x.JNP, x.CMOVNP, x.SETNP:
+		return 11, true
+	case x.JL, x.CMOVL, x.SETL:
+		return 12, true
+	case x.JGE, x.CMOVGE, x.SETGE:
+		return 13, true
+	case x.JLE, x.CMOVLE, x.SETLE:
+		return 14, true
+	case x.JG, x.CMOVG, x.SETG:
+		return 15, true
+	}
+	return 0, false
+}
+
+// gpr returns the general register that r is all or part of, how many
+// bytes of it, and whether those are its second byte.
+func gpr(r x.Reg) (g uint32, n int, high, ok bool) {
+	i, w, shift := regInfo(r)
+	return uint32(i), w, shift != 0, i >= 0
+}
+
+// widthOf is how many bytes operand a of i has.
+func widthOf(i *x.Inst, a x.Arg) int {
+	switch a := a.(type) {
+	case x.Reg:
+		_, n, _ := regInfo(a)
+		return n
+	case x.Mem:
+		return i.MemBytes
+	}
+	return i.DataSize / 8
+}
+
+// eaInto computes the guest address of m in d, without a segment's base.
+// d may be one of the registers that m names. It uses hB.
+func (t *translator) eaInto(d uint32, m x.Mem) bool {
+	i := &t.ti.inst
+	if m.Base == x.RIP || m.Base == x.EIP {
+		t.pcConst(d, int64(t.ti.off+i.Len)+m.Disp)
+	} else {
+		base, index := -1, -1
+		if m.Base != 0 {
+			if base, _, _ = regInfo(m.Base); base < 0 {
+				return false
+			}
+		}
+		if m.Index != 0 {
+			if index, _, _ = regInfo(m.Index); index < 0 {
+				return false
+			}
+		}
+		scale := uint32(bits.TrailingZeros8(m.Scale | 8))
+		switch {
+		case base >= 0 && index >= 0:
+			t.rrs(opADD, true, d, uint32(base), uint32(index), scale)
+			t.addImm(true, d, d, m.Disp, hB)
+		case base >= 0:
+			t.addImm(true, d, uint32(base), m.Disp, hB)
+		case index >= 0:
+			t.lsl(true, d, uint32(index), scale)
+			t.addImm(true, d, d, m.Disp, hB)
+		default:
+			t.movImm(d, uint64(m.Disp))
+		}
+	}
+	if i.AddrSize == 32 {
+		t.mov(false, d, d)
+	}
+	return i.AddrSize != 16
+}
+
+// ea returns a register with the guest address of m: its base register if
+// that is all there is to it, else hA.
+func (t *translator) ea(m x.Mem) (uint32, bool) {
+	fs := m.Segment == x.FS || m.Segment == x.GS
+	t.sp = !fs && m.Base == x.RSP && m.Index == 0 && t.ti.inst.AddrSize == 64
+	if !fs && m.Index == 0 && m.Disp == 0 && t.ti.inst.AddrSize == 64 && m.Base >= x.RAX && m.Base <= x.R15 {
+		return uint32(m.Base - x.RAX), true
+	}
+	if !t.eaInto(hA, m) {
+		return 0, false
+	}
+	if fs {
+		s := slotFS
+		if m.Segment == x.GS {
+			s = slotGS
+		}
+		t.load(8, hB, hSt, 8*s)
+		t.rrr(opADD, true, hA, hA, hB)
+	}
+	return hA, true
+}
+
+// lookup turns the guest address in va into the host's, for an access of
+// size bytes: the page is in hB then, and hOff is where in it. It uses hC
+// and changes no flag.
+func (t *translator) lookup(va uint32, size int, write, align bool) {
+	if t.again {
+		panic("x64: a look at the table after the carry was inverted")
+	}
+	t.looked = true
+	stack := t.sp
+	t.sp = false
+	miss := func(at int) {
+		t.late = append(t.late, late{kind: lateMiss, at: at, k: t.n, off: t.ti.off, resume: t.resume,
+			va: va, size: uint8(size), write: write, align: align, carry: t.carry})
+	}
+	if align {
+		t.logic(opANDi, opAND, true, hC, va, 15, hB)
+		miss(t.cbnz(true, hC))
+	}
+	if stack {
+		t.lookupStack(va, size, write)
+		return
+	}
+	t.ubfx(true, hB, va, 12, tlbBits)
+	t.rrs(opADD, true, hB, hSt, hB, 5)
+	tag := tlbOff
+	if write {
+		tag += 8
+	}
+	t.load(8, hOff, hB, tag)
+	// What is left is where in the page the address is, if the page is
+	// the entry's; anything else has a bit above the twelve of a place in
+	// a page, and still has one with the access's last byte added: the
+	// sum does not wrap around to a small number (emptyTag says why).
+	t.rrr(opEOR, true, hOff, hOff, va)
+	if size > 1 {
+		t.addImm(true, hC, hOff, int64(size-1), hC)
+		t.lsr(true, hC, hC, 12)
+	} else {
+		t.lsr(true, hC, hOff, 12)
+	}
+	miss(t.cbnz(true, hC))
+	t.load(8, hB, hB, tlbOff+16)
+}
+
+// lookupStack is lookup for an address that the stack pointer gives. Most
+// of them are in the page that the stack was last written in, and the
+// state remembers that page: its number and where the host has it. That
+// takes no look at the table, and what it loads does not wait for the
+// address. Any other page is looked for in the table by a stub, which also
+// remembers it if it may be written to.
+func (t *translator) lookupStack(va uint32, size int, write bool) {
+	t.looked = true
+	t.pair(true, hC, hB, hSt, 8*slotStack)
+	t.rrsr(opEOR, true, hC, hC, va, 1, 12)
+	other := t.cbnz(true, hC)
+	join := t.pos()
+	t.logic(opANDi, opAND, true, hOff, va, 0xfff, hC)
+	across := -1
+	if size > 1 {
+		t.addImm(true, hC, hOff, int64(size-1), hC)
+		across = t.tbnz(hC, 12)
+	}
+	t.late = append(t.late, late{kind: lateStack, at: other, at2: across, join: join, k: t.n, off: t.ti.off, resume: t.resume,
+		va: va, size: uint8(size), write: write, carry: t.carry})
+}
+
+// A place is where an operand is: all or part of a general register, or
+// memory that lookup has found.
+type place struct {
+	reg  uint32
+	n    int
+	high bool
+	mem  bool
+}
+
+// open makes operand a of n bytes ready to be read, and written if write.
+// It returns a register that has the operand in its low n bytes, with
+// anything above them: the guest's register itself, or tmp.
+func (t *translator) open(a x.Arg, n int, write bool, tmp uint32) (p place, v uint32, ok bool) {
+	switch a := a.(type) {
+	case x.Reg:
+		g, w, high, ok := gpr(a)
+		if !ok || w != n {
+			return p, 0, false
+		}
+		p = place{reg: g, n: n, high: high}
+		if high {
+			t.ubfx(false, tmp, g, 8, 8)
+			return p, tmp, true
+		}
+		return p, g, true
+	case x.Mem:
+		if n != 1 && n != 2 && n != 4 && n != 8 {
+			return p, 0, false
+		}
+		va, ok := t.ea(a)
+		if !ok {
+			return p, 0, false
+		}
+		t.lookup(va, n, write, false)
+		t.loadx(n, tmp, hB, hOff)
+		return place{n: n, mem: true}, tmp, true
+	}
+	return p, 0, false
+}
+
+// put writes the low bytes of src to p.
+func (t *translator) put(p place, src uint32) {
+	switch {
+	case p.mem:
+		t.storex(p.n, src, hB, hOff)
+	case p.n == 8:
+		t.mov(true, p.reg, src)
+	case p.n == 4:
+		t.mov(false, p.reg, src)
+	case p.high:
+		t.bfi(p.reg, src, 8, 8)
+	default:
+		t.bfi(p.reg, src, 0, uint32(8*p.n))
+	}
+}
+
+// value returns a register with operand a of n bytes in its low bytes, as
+// open does, for an operand that is only read: also an immediate.
+func (t *translator) value(a x.Arg, n int, tmp uint32) (uint32, bool) {
+	if imm, ok := a.(x.Imm); ok {
+		t.movImm(tmp, uint64(imm)&mask(n))
+		return tmp, true
+	}
+	_, v, ok := t.open(a, n, false, tmp)
+	return v, ok
+}
+
+// result is the register that an instruction computes into: the guest's
+// own if all of it, or its low half, is what the instruction writes.
+func (p place) result() uint32 {
+	if !p.mem && p.n >= 4 {
+		return p.reg
+	}
+	return hT2
+}
+
+// arith is the code of an addition or subtraction with flags: of a and b,
+// or of a and the constant imm if b is none. sub says which; with carry
+// the guest's carry goes in. The result is in d.
+func (t *translator) arith(wide, sub, withCarry bool, d, a, b uint32, imm int64) {
+	const none = 0xff
+	if b == none {
+		switch {
+		case withCarry && imm == 0:
+			b = zr
+		case withCarry || imm >= 1<<12 || imm <= -1<<12:
+			t.movImm(hA, uint64(imm))
+			b = hA
+		}
+	}
+	op := uint32(opADDS)
+	switch {
+	case withCarry && sub:
+		op = opSBCS
+	case withCarry:
+		op = opADCS
+	case sub:
+		op = opSUBS
+	}
+	switch {
+	case b != none:
+		t.rrr(op, wide, d, a, b)
+	case imm >= 0:
+		t.addsImm(wide, sub, d, a, uint32(imm))
+	default:
+		// The same carry and overflow as with the immediate itself.
+		t.addsImm(wide, !sub, d, a, uint32(-imm))
+	}
+	t.carry = !sub
+}
+
+const noReg = 0xff
+
+// auxiliary notes what the guest's AF comes from, before an addition or
+// subtraction of a and b, or of a and imm, changes either.
+func (t *translator) auxiliary(a, b uint32, imm int64) {
+	switch {
+	case b != noReg:
+		t.rrr(opEOR, true, hAF, a, b)
+	case imm&16 != 0:
+		t.logic(opEORi, opEOR, true, hAF, a, 16, hA)
+	default:
+		t.mov(true, hAF, a)
+	}
+}
+
+// compute emits d = a + b, or a - b, for registers with operands of n
+// bytes, with all the flags of it but parity, which is the caller's to
+// note from the result.
+func (t *translator) compute(n int, sub bool, d, a, b uint32) {
+	t.rrr(opEOR, true, hAF, a, b)
+	if n >= 4 {
+		t.arith(n == 8, sub, false, d, a, b, 0)
+		return
+	}
+	// The operands at the top of a word, as alu has them.
+	shift := uint32(32 - 8*n)
+	o := uint32(opADDS)
+	if sub {
+		o = opSUBS
+	}
+	t.lsl(false, hA, a, shift)
+	t.rrs(o, false, hA, hA, b, shift)
+	t.lsr(false, d, hA, shift)
+	t.carry = !sub
+}
+
+// alu translates the instructions of two operands that set the flags by
+// their result, and the ones of one operand that are like them.
+func (t *translator) alu(i *x.Inst, n int) bool {
+	op := i.Op
+	dst, src := i.Args[0], i.Args[1]
+	writes := op != x.CMP && op != x.TEST
+	unary := op == x.INC || op == x.DEC || op == x.NEG || op == x.NOT
+	narrow := n < 4
+	if n != 1 && n != 2 && n != 4 && n != 8 {
+		return false
+	}
+	switch op {
+	case x.ADC:
+		t.direct()
+	case x.SBB:
+		t.inverted()
+	}
+	p, a, ok := t.open(dst, n, writes, hT0)
+	if !ok {
+		return false
+	}
+	b, imm := uint32(noReg), int64(0)
+	if v, isImm := src.(x.Imm); isImm {
+		imm = signed(uint64(v), n)
+	} else if !unary {
+		if b, ok = t.value(src, n, hT1); !ok {
+			return false
+		}
+	}
+	wide := n == 8
+	d := p.result()
+	if op == x.NOT {
+		t.rrr(opORN, wide, d, zr, a)
+		if d != p.reg || p.mem {
+			t.put(p, d)
+		}
+		return true
+	}
+	saved, zero := false, false
+	switch op {
+	case x.INC, x.DEC:
+		// The carry is not theirs to change.
+		imm = 1
+		t.cset(hT1, cHS)
+		saved = true
+	case x.NEG:
+		a, b = zr, a
+	}
+	sub := op == x.SUB || op == x.CMP || op == x.SBB || op == x.DEC || op == x.NEG
+	sense := t.carry
+	switch op {
+	case x.ADD, x.ADC, x.SUB, x.SBB, x.CMP, x.INC, x.DEC, x.NEG:
+		if op == x.NEG {
+			t.mov(true, hAF, b)
+		} else {
+			t.auxiliary(a, b, imm)
+		}
+		if !narrow {
+			if op == x.CMP {
+				d = hPF
+			}
+			t.arith(wide, sub, op == x.ADC || op == x.SBB, d, a, b, imm)
+			if d != hPF {
+				t.mov(true, hPF, d)
+			}
 			break
 		}
-		if p&x.PrefixInvalid != 0 || byte(p) == 0xf0 || p.IsVEX() || p.IsEVEX() {
-			return false
-		}
-	}
-	dst, src := i.Args[0], i.Args[1]
-	n := armWidth(i, dst)
-	switch i.Op {
-	case x.NOP, x.PAUSE:
-		return true
-	case x.MOV:
-		return (n == 1 || n == 2 || n == 4 || n == 8) && a.operand(i, src, n, result) && a.dest(i, dst, n, result)
-	case x.MOVZX, x.MOVSX, x.MOVSXD:
-		r, ok := dst.(x.Reg)
-		w := armWidth(i, src)
-		if !ok || w < 1 || w > 8 || !a.operand(i, src, w, result) {
-			return false
-		}
-		if i.Op != x.MOVZX {
-			a.emit(0x93400000 | uint32(w*8-1)<<10 | result<<5 | result)
-		}
-		return a.writeReg(r, result)
-	case x.LEA:
-		m, ok := src.(x.Mem)
-		r, reg := dst.(x.Reg)
-		return ok && reg && a.address(m, i.AddrSize, false) && a.writeReg(r, vaReg)
-	case x.ADC, x.SBB, x.ADD, x.SUB, x.NEG, x.CMP, x.INC, x.DEC, x.AND, x.TEST, x.OR, x.XOR:
-		return a.alu(i, n)
-	case x.SHL, x.SHR, x.SAR, x.ROL, x.ROR:
-		return a.shift(i, n)
-	case x.MUL, x.IMUL:
-		return a.multiply(i, n)
-	case x.BSF, x.BSR, x.TZCNT, x.LZCNT:
-		return a.scan(i, n)
-	case x.BSWAP:
-		r, ok := dst.(x.Reg)
-		if !ok || (n != 4 && n != 8) || !a.readReg(lhs, r) {
-			return false
-		}
-		word := uint32(0x5ac00844)
-		if n == 8 {
-			word = 0xdac00c44
-		}
-		a.emit(word)
-		return a.writeReg(r, result)
-	case x.BT:
-		r, ok := dst.(x.Reg)
-		if !ok || !a.readReg(lhs, r) || !a.operand(i, src, n, rhs) {
-			return false
-		}
-		a.bits(rhs, rhs, 0, uint32(4+n/4)) // low log2(width) bits
-		a.rr(0x9ac02400, result, lhs, rhs)
-		a.loadFlags()
-		a.insert(flagsReg, result, 0, 1)
-		a.saveFlags()
-		return true
-	case x.XCHG:
-		// Use the memory operand as the destination on either encoding.
-		if _, mem := src.(x.Mem); mem {
-			dst, src = src, dst
-		}
-		r, ok := src.(x.Reg)
-		if !ok || n < 1 || !a.readReg(rhs, r) {
-			return false
-		}
-		if m, mem := dst.(x.Mem); mem {
-			if !a.address(m, i.AddrSize, true) {
-				return false
+		if op == x.ADC || op == x.SBB {
+			// The operands at the top of 64 bits. Below the first one
+			// an addition has ones, which pass the carry on to it, and
+			// a subtraction zeros, which borrow from it.
+			shift := uint32(64 - 8*n)
+			d = hT2
+			t.lsl(true, hT2, a, shift)
+			if op == x.ADC {
+				t.logic(opORRi, opORR, true, hT2, hT2, 1<<shift-1, hA)
 			}
-			a.lookup(n, true)
-			a.load(n, lhs, hostReg, 0)
-			a.store(n, rhs, hostReg, 0)
+			if b == noReg {
+				t.movImm(hA, uint64(imm)&mask(n)<<shift)
+			} else {
+				t.lsl(true, hA, b, shift)
+			}
+			o := uint32(opADCS)
+			if sub {
+				o = opSBCS
+			}
+			t.rrr(o, true, hT2, hT2, hA)
+			t.carry = !sub
+			t.lsr(true, hT2, hT2, shift)
+			t.mov(true, hPF, hT2)
+			// Zero is the result's to say, not what is below it.
+			t.addImm(true, hT1, hT2, -1, hT1)
+			zero = true
+			break
+		}
+		// The operands at the top of a word, so that the word's carry,
+		// sign and overflow are theirs.
+		shift := uint32(32 - 8*n)
+		d = hT2
+		if a == zr {
+			t.movImm(hT2, 0)
 		} else {
-			d, ok := dst.(x.Reg)
-			if !ok || !a.readReg(lhs, d) || !a.writeReg(d, rhs) {
-				return false
+			t.lsl(false, hT2, a, shift)
+		}
+		o := uint32(opADDS)
+		if sub {
+			o = opSUBS
+		}
+		if b == noReg {
+			t.movImm(hA, uint64(imm)&mask(n)<<shift)
+			t.rrr(o, false, hT2, hT2, hA)
+		} else {
+			t.rrs(o, false, hT2, hT2, b, shift)
+		}
+		t.carry = !sub
+		if op == x.CMP {
+			t.lsr(false, hPF, hT2, shift)
+		} else {
+			t.lsr(false, hT2, hT2, shift)
+			t.mov(true, hPF, hT2)
+		}
+	default:
+		// AND, OR, XOR, TEST: no carry, no overflow, no auxiliary carry.
+		if !narrow && (op == x.AND || op == x.TEST) {
+			if op == x.TEST {
+				d = hPF
+			}
+			if b == noReg {
+				t.logic(opANDSi, opANDS, wide, d, a, uint64(imm), hA)
+			} else {
+				t.rrr(opANDS, wide, d, a, b)
+			}
+			t.carry = true
+		} else {
+			o, oi := uint32(opAND), uint32(opANDi)
+			switch op {
+			case x.OR:
+				o, oi = opORR, opORRi
+			case x.XOR:
+				o, oi = opEOR, opEORi
+			}
+			if narrow {
+				d = hT2
+			}
+			if b == noReg {
+				t.logic(oi, o, wide, d, a, uint64(imm)&mask(n), hA)
+			} else {
+				t.rrr(o, wide, d, a, b)
+			}
+			if narrow {
+				// A comparison with zero of the result at the top of
+				// a word: its sign and zero, and no borrow.
+				t.lsl(false, hA, d, uint32(32-8*n))
+				t.addsImm(false, true, zr, hA, 0)
+				t.carry = false
+			} else {
+				t.rrr(opANDS, wide, zr, d, d)
+				t.carry = true
 			}
 		}
-		return a.writeReg(r, lhs)
-	case x.NOT:
-		if !a.updateOperand(i, n) {
-			return false
-		}
-		a.emit(0xaa2003e0 | lhs<<16 | result)
-		return a.writeBack(dst, n)
-	case x.CDQE, x.CDQ, x.CQO:
-		a.load(8, lhs, 0, 0)
-		bit := uint32(31)
-		if i.Op == x.CQO {
-			bit = 63
-		}
-		destination := x.RAX
-		lo := uint32(0)
-		if i.Op != x.CDQE {
-			lo = bit
-			destination = high(int((bit + 1) / 8))
-		}
-		a.emit(0x93400000 | lo<<16 | bit<<10 | lhs<<5 | result)
-		return a.writeReg(destination, result)
-	case x.LEAVE:
-		w := stackWidth(i)
-		a.load(8, vaReg, 0, 5*8)
-		a.lookup(w, false)
-		a.load(w, result, hostReg, 0)
-		a.store(w, result, 0, 5*8)
-		a.addConst(vaReg, vaReg, int64(w))
-		a.store(8, vaReg, 0, 4*8)
-		return true
-	case x.POPCNT:
-		if a.isa&isaPOPCNT == 0 || n < 2 || !a.operand(i, src, n, lhs) {
-			return false
-		}
-		a.emit(0x9e670000 | lhs<<5) // FMOV D0, Xlhs
-		a.emit(0x0e205800)          // CNT V0.8B, V0.8B
-		a.emit(0x0e31b800)          // ADDV B0, V0.8B
-		a.emit(0x0e013c00 | result) // UMOV Wresult, V0.B[0]
-		a.loadFlags()
-		a.imm(tmp, arithmeticFlags)
-		a.rr(0x8a200000, flagsReg, flagsReg, tmp) // BIC
-		a.rr(0xeb000000, 31, lhs, 31)
-		a.cset(tmp, 0)
-		a.insert(flagsReg, tmp, 6, 1)
-		a.saveFlags()
-		r, ok := dst.(x.Reg)
-		return ok && a.writeReg(r, result)
-	case x.PUSH, x.POP, x.CALL, x.RET:
-		return a.stack(i)
-	case x.JMP:
-		if !a.operand(i, dst, 8, result) {
-			return false
-		}
-		a.pcReg(result)
-		a.terminal = true
-		return true
+		t.mov(true, hPF, d)
+		t.mov(true, hAF, d)
 	}
-	if i.Op >= x.JA && i.Op <= x.JS {
-		rel, ok := dst.(x.Rel)
+	if writes && (d != p.reg || p.mem || narrow) {
+		t.put(p, d)
+	}
+	if saved {
+		t.flagBit(flagC, hT1, 0)
+		t.carry = sense
+	}
+	if zero {
+		t.flagBit(flagZ, hT1, 63)
+	}
+	return true
+}
+
+// move translates MOV.
+func (t *translator) move(i *x.Inst) bool {
+	dst, src := i.Args[0], i.Args[1]
+	n := widthOf(i, dst)
+	if n != 1 && n != 2 && n != 4 && n != 8 {
+		return false
+	}
+	if m, ok := dst.(x.Mem); ok {
+		v := uint32(zr)
+		if imm, isImm := src.(x.Imm); !isImm {
+			if v, ok = t.value(src, n, hT0); !ok {
+				return false
+			}
+		} else if uint64(imm)&mask(n) != 0 {
+			t.movImm(hT0, uint64(imm)&mask(n))
+			v = hT0
+		}
+		va, ok := t.ea(m)
 		if !ok {
 			return false
 		}
-		a.condition(i)
-		a.imm(lhs, a.next)
-		a.imm(rhs, a.next+uint64(rel))
-		a.emit(0x9a800000 | lhs<<16 | 1<<12 | rhs<<5 | result) // CSEL taken,fallthrough,NE
-		a.pcReg(result)
-		a.terminal = true
+		t.lookup(va, n, true, false)
+		t.storex(n, v, hB, hOff)
 		return true
 	}
-	if i.Op >= x.SETA && i.Op <= x.SETS {
-		a.condition(i)
-		a.cset(result, 1)
-		return a.dest(i, dst, 1, result)
+	g, w, high, ok := gpr(dst.(x.Reg))
+	if !ok || w != n {
+		return false
 	}
-	if i.Op >= x.CMOVA && i.Op <= x.CMOVS {
-		r, ok := dst.(x.Reg)
-		if !ok || !a.operand(i, src, n, rhs) || !a.readReg(lhs, r) {
+	p := place{reg: g, n: n, high: high}
+	switch s := src.(type) {
+	case x.Imm:
+		if n >= 4 {
+			t.movImm(g, uint64(s)&mask(n))
+			return true
+		}
+		t.movImm(hT0, uint64(s)&mask(n))
+		t.put(p, hT0)
+	case x.Mem:
+		va, ok := t.ea(s)
+		if !ok {
 			return false
 		}
-		a.condition(i)
-		a.emit(0x9a800000 | lhs<<16 | 1<<12 | rhs<<5 | result)
-		return a.writeReg(r, result)
+		t.lookup(va, n, false, false)
+		if n >= 4 {
+			t.loadx(n, g, hB, hOff)
+			return true
+		}
+		t.loadx(n, hT0, hB, hOff)
+		t.put(p, hT0)
+	default:
+		v, ok := t.value(src, n, hT0)
+		if !ok {
+			return false
+		}
+		t.put(p, v)
 	}
-	return a.vector(i)
+	return true
 }
 
-func (a *armAsm) loadFlags() { a.load(8, flagsReg, 0, int(unsafe.Offsetof(registers{}.flags))) }
-func (a *armAsm) saveFlags() { a.store(8, flagsReg, 0, int(unsafe.Offsetof(registers{}.flags))) }
-
-// Set NZCV so NE means the x86 condition holds. The low opcode nibble
-// encodes the same sixteen conditions for Jcc, CMOVcc and SETcc.
-func (a *armAsm) condition(i *x.Inst) {
-	cc := i.Opcode >> 24
-	if cc == 0x0f {
-		cc = i.Opcode >> 16
+// extend translates MOVZX, MOVSX and MOVSXD.
+func (t *translator) extend(i *x.Inst) bool {
+	dst, src := i.Args[0], i.Args[1]
+	g, n, _, ok := gpr(dst.(x.Reg))
+	w := widthOf(i, src)
+	if !ok || n < 2 || w != 1 && w != 2 && w != 4 {
+		return false
 	}
-	a.loadFlags()
-	switch (cc >> 1) & 7 {
-	case 0:
-		a.bits(tmp, flagsReg, 11, 1) // O
-	case 1:
-		a.bits(tmp, flagsReg, 0, 1) // B
-	case 2:
-		a.bits(tmp, flagsReg, 6, 1) // E
-	case 3: // BE
-		a.bits(tmp, flagsReg, 6, 1)
-		a.bits(aux, flagsReg, 0, 1)
-		a.rr(0xaa000000, tmp, tmp, aux)
-	case 4:
-		a.bits(tmp, flagsReg, 7, 1) // S
-	case 5:
-		a.bits(tmp, flagsReg, 2, 1) // P
-	case 6, 7: // L and LE
-		a.bits(tmp, flagsReg, 7, 1)
-		a.bits(aux, flagsReg, 11, 1)
-		a.rr(0xca000000, tmp, tmp, aux)
-		if (cc>>1)&7 == 7 {
-			a.bits(aux, flagsReg, 6, 1)
-			a.rr(0xaa000000, tmp, tmp, aux)
+	sign := i.Op != x.MOVZX
+	d := g
+	if n == 2 {
+		d = hT2
+	}
+	wide := n == 8
+	if m, ok := src.(x.Mem); ok {
+		va, ok := t.ea(m)
+		if !ok {
+			return false
+		}
+		t.lookup(va, w, false, false)
+		if sign {
+			t.loadsx(w, d, hB, hOff)
+			if !wide {
+				t.mov(false, d, d)
+			}
+		} else {
+			t.loadx(w, d, hB, hOff)
+		}
+	} else {
+		s, sw, high, ok := gpr(src.(x.Reg))
+		if !ok || sw != w {
+			return false
+		}
+		pos := uint32(0)
+		if high {
+			pos = 8
+		}
+		if sign {
+			t.sbfx(wide, d, s, pos, uint32(8*w))
+		} else {
+			t.ubfx(false, d, s, pos, uint32(8*w))
 		}
 	}
-	a.emit(0xf100001f | (cc&1)<<10 | tmp<<5) // CMP tmp, inverted
+	if n == 2 {
+		t.bfi(g, hT2, 0, 16)
+	}
+	return true
 }
 
-func (a *armAsm) alu(i *x.Inst, n int) bool {
+// shift translates the shifts and rotates by a constant or by CL.
+func (t *translator) shift(i *x.Inst, n int) bool {
+	op := i.Op
+	dst := i.Args[0]
+	rotate := op == x.ROL || op == x.ROR
+	if n != 1 && n != 2 && n != 4 && n != 8 {
+		return false
+	}
+	w := uint32(8 * n)
+	limit := uint32(31)
+	if n == 8 {
+		limit = 63
+	}
+	wide := n == 8
+	imm, constant := i.Args[1].(x.Imm)
+	if !constant {
+		if r, ok := i.Args[1].(x.Reg); !ok || r != x.CL || rotate && n < 4 {
+			return false
+		}
+		return t.shiftCL(i, n)
+	}
+	k := uint32(imm) & limit
+	p, a, ok := t.open(dst, n, true, hT0)
+	if !ok {
+		return false
+	}
+	if k == 0 {
+		// Nothing but the write, which clears the upper half of a
+		// register of four bytes.
+		t.put(p, a)
+		return true
+	}
+	if rotate && n < 4 {
+		// The operand twice, one above the other: the bits from where
+		// the rotation starts are the result. A count of the width or
+		// more goes around.
+		amount := k % w
+		if op == x.ROL {
+			amount = (w - amount) % w
+		}
+		t.ubfx(true, hT2, a, 0, w)
+		t.rrs(opORR, true, hT2, hT2, hT2, w)
+		t.ubfx(true, hT2, hT2, amount, w)
+	} else if rotate {
+		amount := k
+		if op == x.ROL {
+			amount = w - k
+		}
+		t.ror(wide, hT2, a, amount)
+	}
+	if rotate {
+		if p.mem {
+			t.put(p, hT2)
+		}
+		// The carry is the bit that went around; the overflow of a
+		// rotate by one says whether the sign changed.
+		switch {
+		case k != 1:
+			t.movImm(hT1, 0)
+		case op == x.ROL:
+			t.rrsr(opEOR, true, hT1, hT2, hT2, 1, w-1)
+		default:
+			t.rrs(opEOR, true, hT1, hT2, hT2, 1)
+			t.lsr(true, hT1, hT1, w-1)
+		}
+		t.flagBit(flagV, hT1, 0)
+		if op == x.ROL {
+			t.flagBit(flagC, hT2, 0)
+		} else {
+			t.flagBit(flagC, hT2, w-1)
+		}
+		t.carry = true
+		if !p.mem {
+			t.put(p, hT2)
+		}
+		return true
+	}
+	// The bit of the operand that is the carry, if it has one, and the
+	// result.
+	carryBit, has := uint32(0), true
+	switch {
+	case op == x.SHL:
+		carryBit, has = w-k, k <= w
+		t.lsl(wide, hT2, a, k)
+	case n >= 4 && op == x.SHR:
+		carryBit = k - 1
+		t.lsr(wide, hT2, a, k)
+	case n >= 4:
+		carryBit = k - 1
+		t.asr(wide, hT2, a, k)
+	case op == x.SHR:
+		carryBit, has = k-1, k <= w
+		if k < w {
+			t.ubfx(false, hT2, a, k, w-k)
+		} else {
+			t.movImm(hT2, 0)
+		}
+	default:
+		carryBit = min(k-1, w-1)
+		if k < w {
+			t.sbfx(false, hT2, a, k, w-k)
+		} else {
+			t.sbfx(false, hT2, a, w-1, 1)
+		}
+	}
+	// The sign and zero of the result, no carry and no overflow yet.
+	if n >= 4 {
+		t.rrr(opANDS, wide, zr, hT2, hT2)
+	} else {
+		t.lsl(false, hT1, hT2, 32-w)
+		t.rrr(opANDS, false, zr, hT1, hT1)
+	}
+	t.mov(true, hPF, hT2)
+	if p.mem {
+		t.put(p, hT2)
+	}
+	if k == 1 {
+		// The overflow of a shift by one: whether the sign changed, or
+		// for a shift to the right what the sign was.
+		switch op {
+		case x.SHL:
+			t.rrs(opEOR, true, hT1, a, a, 1)
+			t.flagBit(flagV, hT1, w-1)
+		case x.SHR:
+			t.flagBit(flagV, a, w-1)
+		}
+	}
+	if has {
+		t.flagBit(flagC, a, carryBit)
+	}
+	t.carry = true
+	if !p.mem {
+		t.put(p, hT2)
+	}
+	return true
+}
+
+// shiftCL translates a shift or rotate by CL. A count of zero changes no
+// flag, so the carry has the same sense on both ways through: inverted.
+func (t *translator) shiftCL(i *x.Inst, n int) bool {
+	op := i.Op
+	w := uint32(8 * n)
+	wide := n == 8
+	t.inverted()
+	p, a, ok := t.open(i.Args[0], n, true, hT0)
+	if !ok {
+		return false
+	}
+	limit := uint64(31)
+	if wide {
+		limit = 63
+	}
+	t.logic(opANDi, opAND, false, hT1, 1, limit, hA) // the count
+	// An operand of fewer than four bytes is shifted as 64 bits, so that
+	// a count beyond its width does what the guest's processor does.
+	big := wide
+	if n < 4 {
+		big = true
+		if op == x.SAR {
+			t.sbfx(true, hT0, a, 0, w)
+		} else {
+			t.ubfx(true, hT0, a, 0, w)
+		}
+		a = hT0
+	}
+	switch op {
+	case x.SHL:
+		t.shiftv(0, big, hT2, a, hT1)
+	case x.SHR:
+		t.shiftv(1, big, hT2, a, hT1)
+	case x.SAR:
+		t.shiftv(2, big, hT2, a, hT1)
+	case x.ROR:
+		t.shiftv(3, big, hT2, a, hT1)
+	case x.ROL:
+		t.rrr(opSUB, false, hA, zr, hT1)
+		t.shiftv(3, big, hT2, a, hA)
+	}
+	if p.mem {
+		t.put(p, hT2)
+	}
+	skip := t.cbz(false, hT1)
+	// The carry goes to bit 0 of hC, and to hA a value whose bit at
+	// overflow is the overflow flag of a shift by one.
+	overflow := uint32(0)
+	switch op {
+	case x.ROL:
+		t.mov(true, hC, hT2)
+		t.rrsr(opEOR, true, hA, hT2, hT2, 1, w-1)
+	case x.ROR:
+		t.lsr(true, hC, hT2, w-1)
+		t.rrs(opEOR, true, hA, hT2, hT2, 1)
+		overflow = w - 1
+	case x.SHL:
+		// The last bit that left: bit w of the operand shifted.
+		if n >= 4 {
+			t.rrr(opSUB, false, hA, zr, hT1)
+			t.shiftv(1, wide, hC, a, hA)
+		} else {
+			t.lsr(true, hC, hT2, w)
+		}
+		t.rrs(opEOR, true, hA, a, a, 1) // whether the sign changed
+		overflow = w - 1
+	default:
+		// The bit below the count.
+		t.addImm(false, hA, hT1, -1, hA)
+		t.shiftv(1, big, hC, a, hA)
+		if op == x.SHR {
+			t.mov(true, hA, a) // what the sign was
+			overflow = w - 1
+		} else {
+			t.movImm(hA, 0)
+		}
+	}
+	// Only a count of one has an overflow flag.
+	t.addImm(false, hT0, hT1, -1, hT0)
+	one := t.cbz(false, hT0)
+	t.movImm(hA, 0)
+	t.bind(one)
+	if op != x.ROL && op != x.ROR {
+		// The sign and zero of the result, and its parity.
+		if n >= 4 {
+			t.rrr(opANDS, wide, zr, hT2, hT2)
+		} else {
+			t.lsl(false, hT0, hT2, 32-w)
+			t.rrr(opANDS, false, zr, hT0, hT0)
+		}
+		t.mov(true, hPF, hT2)
+	}
+	t.flagBit(flagV, hA, overflow)
+	t.flagBit(flagC, hC, 0)
+	t.cfinv()
+	t.bind(skip)
+	if !p.mem {
+		t.put(p, hT2)
+	}
+	return true
+}
+
+// double translates SHLD and SHRD by a constant.
+func (t *translator) double(i *x.Inst, n int) bool {
+	imm, constant := i.Args[2].(x.Imm)
+	if !constant || n != 4 && n != 8 {
+		return false
+	}
+	w := uint32(8 * n)
+	wide := n == 8
+	k := uint32(imm) & (w - 1)
+	if n == 4 {
+		k = uint32(imm) & 31
+	}
+	p, a, ok := t.open(i.Args[0], n, true, hT0)
+	if !ok {
+		return false
+	}
+	if k == 0 {
+		t.put(p, a)
+		return true
+	}
+	b, ok := t.value(i.Args[1], n, hT1)
+	if !ok {
+		return false
+	}
+	sf := sfBit(wide)
+	extr := sf | sf>>9 | 0x13800000
+	carryBit := k - 1
+	if i.Op == x.SHLD {
+		// The upper bits of a and b as one number, shifted right.
+		t.emit(extr | b<<16 | (w-k)<<10 | a<<5 | hT2)
+		carryBit = w - k
+	} else {
+		t.emit(extr | a<<16 | k<<10 | b<<5 | hT2)
+	}
+	t.rrr(opANDS, wide, zr, hT2, hT2)
+	t.mov(true, hPF, hT2)
+	if p.mem {
+		t.put(p, hT2)
+	}
+	if k == 1 {
+		t.rrr(opEOR, true, hT1, a, hT2)
+		t.flagBit(flagV, hT1, w-1)
+	}
+	t.flagBit(flagC, a, carryBit)
+	t.carry = true
+	if !p.mem {
+		t.put(p, hT2)
+	}
+	return true
+}
+
+// multiply translates MUL and IMUL of four and eight bytes.
+func (t *translator) multiply(i *x.Inst, n int) bool {
+	if n != 4 && n != 8 {
+		return false
+	}
+	wide := n == 8
+	signedOp := i.Op == x.IMUL
+	args := i.Args
+	one := args[1] == nil
+	var a, b uint32
+	var ok bool
+	switch {
+	case one:
+		a = 0
+		if b, ok = t.value(args[0], n, hT1); !ok {
+			return false
+		}
+	case args[2] != nil:
+		if a, ok = t.value(args[1], n, hT0); !ok {
+			return false
+		}
+		t.movImm(hT1, uint64(args[2].(x.Imm)))
+		b = hT1
+	default:
+		g, w, _, ok := gpr(args[0].(x.Reg))
+		if !ok || w != n {
+			return false
+		}
+		a = g
+		if b, ok = t.value(args[1], n, hT1); !ok {
+			return false
+		}
+	}
+	// The product in hT2 and, of a multiplication with one operand, its
+	// upper half in hA; and a comparison that says "not equal" if the
+	// upper half is more than the sign of the lower.
+	if wide {
+		high := uint32(0x9bc07c00) // UMULH
+		if signedOp {
+			high = 0x9b407c00
+		}
+		t.emit(high | b<<16 | a<<5 | hA)
+		t.emit(0x9b007c00 | b<<16 | a<<5 | hT2) // MUL
+		if signedOp {
+			t.rrsr(opSUBS, true, zr, hA, hT2, 2, 63)
+		} else {
+			t.rrr(opSUBS, true, zr, hA, zr)
+		}
+	} else {
+		long := uint32(0x9ba07c00) // UMULL
+		if signedOp {
+			long = 0x9b207c00
+		}
+		t.emit(long | b<<16 | a<<5 | hT2)
+		t.lsr(true, hA, hT2, 32)
+		if signedOp {
+			t.emit(0xeb20c01f | hT2<<16 | hT2<<5) // CMP X, W, SXTW
+		} else {
+			t.rrr(opSUBS, true, zr, hA, zr)
+		}
+	}
+	// Carry and overflow both, if it does not fit.
+	t.emit(0x3a400003 | zr<<16 | cEQ<<12 | zr<<5) // CCMN WZR, WZR, #3, EQ
+	t.carry = true
+	if one {
+		t.mov(wide, 0, hT2)
+		t.mov(wide, 2, hA)
+		return true
+	}
+	g, w, _, ok := gpr(args[0].(x.Reg))
+	if !ok || w != n {
+		return false
+	}
+	t.mov(wide, g, hT2)
+	return true
+}
+
+// divide translates DIV and IDIV of four and eight bytes where the
+// quotient fits; the interpreter has the others, and their exceptions.
+func (t *translator) divide(i *x.Inst, n int) bool {
+	if n != 4 && n != 8 {
+		return false
+	}
+	signedOp := i.Op == x.IDIV
+	d, ok := t.value(i.Args[0], n, hT1)
+	if !ok {
+		return false
+	}
+	step := func(at int) {
+		t.late = append(t.late, late{kind: lateStep, at: at, k: t.n, off: t.ti.off, carry: t.carry})
+	}
+	div := uint32(0x9ac00800) // UDIV, 64 bits
+	if signedOp {
+		div = 0x9ac00c00
+	}
+	if n == 8 {
+		// The upper half of the dividend has to be nothing but the
+		// extension of the lower.
+		if signedOp {
+			t.rrsr(opEOR, true, hA, 2, 0, 2, 63)
+			step(t.cbnz(true, hA))
+			t.addImm(true, hA, d, 1, hA)
+			step(t.cbz(true, hA))
+		} else {
+			step(t.cbnz(true, 2))
+		}
+		step(t.cbz(true, d))
+		t.emit(div | d<<16 | 0<<5 | hT2)
+		t.emit(0x9b008000 | d<<16 | 0<<10 | hT2<<5 | hA) // MSUB: the remainder
+		t.mov(true, 0, hT2)
+		t.mov(true, 2, hA)
+		return true
+	}
+	// The dividend of 64 bits, divided as such: the quotient has to fit
+	// in 32.
+	t.mov(false, hT0, 0)
+	t.rrs(opORR, true, hT0, hT0, 2, 32)
+	if signedOp {
+		t.sbfx(true, hT1, d, 0, 32)
+	} else {
+		t.mov(false, hT1, d)
+	}
+	step(t.cbz(true, hT1))
+	t.emit(div | hT1<<16 | hT0<<5 | hT2)
+	if signedOp {
+		t.sbfx(true, hA, hT2, 0, 32)
+		t.rrr(opEOR, true, hA, hA, hT2)
+	} else {
+		t.lsr(true, hA, hT2, 32)
+	}
+	step(t.cbnz(true, hA))
+	t.emit(0x9b008000 | hT1<<16 | hT0<<10 | hT2<<5 | hA)
+	t.mov(false, 0, hT2)
+	t.mov(false, 2, hA)
+	return true
+}
+
+// bit translates BT, BTS, BTR and BTC of a register, or of memory with a
+// constant for the bit.
+func (t *translator) bit(i *x.Inst, n int) bool {
+	if n != 4 && n != 8 {
+		return false
+	}
+	wide := n == 8
+	w := uint64(8 * n)
+	_, mem := i.Args[0].(x.Mem)
+	imm, constant := i.Args[1].(x.Imm)
+	if mem && !constant {
+		return false
+	}
+	p, a, ok := t.open(i.Args[0], n, i.Op != x.BT, hT0)
+	if !ok {
+		return false
+	}
+	d := p.result()
+	var k uint32
+	var op, opi uint32
+	switch i.Op {
+	case x.BTS:
+		op, opi = opORR, opORRi
+	case x.BTR:
+		op, opi = opBIC, opANDi
+	case x.BTC:
+		op, opi = opEOR, opEORi
+	}
+	if constant {
+		k = uint32(uint64(imm) & (w - 1))
+		// The flag first: the result may go where the operand is.
+		if !p.mem {
+			t.flagBit(flagC, a, k)
+		}
+		if i.Op != x.BT {
+			m := uint64(1) << k
+			if i.Op == x.BTR {
+				m = ^m
+			}
+			t.logic(opi, op&^(1<<21), wide, d, a, m, hA)
+			if p.mem {
+				t.put(p, d)
+			}
+		}
+		if p.mem {
+			t.flagBit(flagC, a, k)
+		}
+		t.carry = true
+		return true
+	}
+	b, ok := t.value(i.Args[1], n, hT1)
+	if !ok {
+		return false
+	}
+	t.shiftv(1, wide, hC, a, b)
+	if i.Op != x.BT {
+		t.movImm(hT2, 1)
+		t.shiftv(0, wide, hT2, hT2, b)
+		t.rrr(op, wide, d, a, hT2)
+	}
+	t.flagBit(flagC, hC, 0)
+	t.carry = true
+	return true
+}
+
+// scan translates BSF, BSR, TZCNT, LZCNT and POPCNT of four and eight bytes.
+func (t *translator) scan(i *x.Inst, n int) bool {
+	g, w, _, ok := gpr(i.Args[0].(x.Reg))
+	if !ok || w != n || n != 4 && n != 8 {
+		return false
+	}
+	a, ok := t.value(i.Args[1], n, hT0)
+	if !ok {
+		return false
+	}
+	wide := n == 8
+	sf := sfBit(wide)
+	top := uint32(bits.TrailingZeros(uint(8 * n))) // the bit that a count of all bits has
+	rbit := func(d, s uint32) { t.emit(sf | 0x5ac00000 | s<<5 | d) }
+	clz := func(d, s uint32) { t.emit(sf | 0x5ac01000 | s<<5 | d) }
+	switch i.Op {
+	case x.POPCNT:
+		if wide {
+			t.emit(0x9e670000 | a<<5 | vT0) // FMOV D, X
+		} else {
+			t.emit(0x1e270000 | a<<5 | vT0) // FMOV S, W
+		}
+		t.emit(0x0e205800 | vT0<<5 | vT0) // CNT
+		t.emit(0x0e31b800 | vT0<<5 | vT0) // ADDV
+		t.emit(0x1e260000 | vT0<<5 | g)   // FMOV W, S
+		// Zero or not, and every other flag clear.
+		t.rrr(opANDS, false, zr, g, g)
+		t.movImm(hPF, 1)
+		t.movImm(hAF, 1)
+		t.carry = true
+	case x.TZCNT, x.LZCNT:
+		if i.Op == x.TZCNT {
+			rbit(hT2, a)
+			clz(hT2, hT2)
+		} else {
+			clz(hT2, a)
+		}
+		// Zero if the count is; the carry if the operand was.
+		t.rrr(opANDS, false, zr, hT2, hT2)
+		t.flagBit(flagC, hT2, top)
+		t.carry = true
+		t.mov(false, g, hT2)
+	default:
+		// BSF and BSR: zero says that the operand was, and then the
+		// register stays as it is.
+		if i.Op == x.BSF {
+			rbit(hT2, a)
+			clz(hT2, hT2)
+			t.mov(true, hT1, hT2)
+		} else {
+			clz(hT2, a)
+			t.logic(opEORi, opEOR, true, hT1, hT2, uint64(8*n-1), hA)
+		}
+		t.flagBit(flagZ, hT2, top)
+		none := t.tbnz(hT2, top)
+		t.mov(false, g, hT1)
+		t.bind(none)
+	}
+	return true
+}
+
+// exchange translates XCHG, XADD and CMPXCHG.
+func (t *translator) exchange(i *x.Inst, n int) bool {
 	if n != 1 && n != 2 && n != 4 && n != 8 {
 		return false
 	}
 	dst, src := i.Args[0], i.Args[1]
-	writes := i.Op != x.CMP && i.Op != x.TEST
-	if writes {
-		if !a.updateOperand(i, n) {
-			return false
-		}
-	} else if !a.operand(i, dst, n, lhs) {
+	if _, mem := src.(x.Mem); mem {
+		// XCHG has its memory operand on either side.
+		dst, src = src, dst
+	}
+	sg, sw, shigh, ok := gpr(src.(x.Reg))
+	if !ok || sw != n {
 		return false
 	}
-	incDec := i.Op == x.INC || i.Op == x.DEC
-	if i.Op == x.NEG {
-		a.rr(0xaa000000, rhs, 31, lhs)
-		a.imm(lhs, 0)
-	} else if incDec {
-		a.imm(rhs, 1)
-	} else if !a.operand(i, src, n, rhs) {
-		return false
-	}
-	sf := uint32(n/8) << 31
-	// Align narrow operands to bit 31 so ARM carry, sign and overflow
-	// describe the guest width. Keep the originals for auxiliary carry.
-	l, r := uint32(lhs), uint32(rhs)
-	shift := uint32(0)
-	if n < 4 {
-		shift = uint32(32 - 8*n)
-		lsl := uint32(0x53000000) | (32-shift)<<16 | (31-shift)<<10
-		a.emit(lsl | lhs<<5 | tmp)
-		a.emit(lsl | rhs<<5 | aux)
-		l, r = tmp, aux
-	}
-	sub := i.Op == x.SBB || i.Op == x.NEG || i.Op == x.SUB || i.Op == x.CMP || i.Op == x.DEC
-	logical := false
+	sp := place{reg: sg, n: n, high: shigh}
 	switch i.Op {
-	case x.ADC, x.SBB:
-		if n < 4 {
+	case x.XCHG:
+		p, a, ok := t.open(dst, n, true, hT0)
+		if !ok {
 			return false
 		}
-		a.loadFlags()
-		a.bits(tmp, flagsReg, 0, 1)
-		if sub {
-			a.rr(0xeb000000, 31, 31, tmp) // CMP XZR,CF: ARM C is !borrow
-			a.rr(sf|0x7a000000, result, lhs, rhs)
-		} else {
-			a.emit(0xf100041f | tmp<<5) // CMP CF,#1
-			a.rr(sf|0x3a000000, result, lhs, rhs)
+		b := sg
+		if shigh {
+			t.ubfx(false, hT1, sg, 8, 8)
+			b = hT1
 		}
-	case x.ADD, x.INC:
-		a.rr(sf|0x2b000000, result, l, r) // ADDS
-	case x.SUB, x.DEC, x.CMP, x.NEG:
-		a.rr(sf|0x6b000000, result, l, r) // SUBS
-	default:
-		logical = true
-		op := uint32(0x0a000000)
-		switch i.Op {
-		case x.OR:
-			op = 0x2a000000
-		case x.XOR:
-			op = 0x4a000000
+		if !p.mem {
+			t.mov(true, hT0, a)
+			a = hT0
 		}
-		a.rr(sf|op, result, l, r)
-		a.rr(sf|0x6a000000, 31, result, result) // TST
+		t.put(p, b)
+		t.put(sp, a)
+	case x.XADD:
+		p, a, ok := t.open(dst, n, true, hT0)
+		if !ok {
+			return false
+		}
+		b := sg
+		if shigh {
+			t.ubfx(false, hT1, sg, 8, 8)
+			b = hT1
+		}
+		t.compute(n, false, hT2, a, b)
+		t.mov(true, hPF, hT2)
+		t.put(sp, a)
+		t.put(p, hT2)
+	case x.CMPXCHG:
+		p, a, ok := t.open(dst, n, true, hT0)
+		if !ok {
+			return false
+		}
+		b := sg
+		if shigh {
+			t.ubfx(false, hT1, sg, 8, 8)
+			b = hT1
+		}
+		// The accumulator compared with the operand: the operand takes
+		// the source if they are equal, and the accumulator the operand
+		// if not.
+		t.compute(n, true, hPF, 0, a)
+		differ := t.bcond(cNE)
+		t.put(p, b)
+		same := t.b()
+		t.bind(differ)
+		t.put(place{reg: 0, n: n}, a)
+		t.bind(same)
 	}
-	if shift != 0 {
-		a.bits(result, result, shift, uint32(n*8))
-	}
-	if writes && !a.writeBack(dst, n) {
-		return false
-	}
-	a.loadFlags()
-	if !incDec {
-		cc := uint32(2) // CS
-		if sub {
-			cc = 3
-		} // CC: x86 CF is a borrow on subtraction
-		a.cset(tmp, cc)
-		a.insert(flagsReg, tmp, 0, 1)
-	}
-	a.cset(tmp, 0)
-	a.insert(flagsReg, tmp, 6, 1)
-	a.cset(tmp, 4)
-	a.insert(flagsReg, tmp, 7, 1)
-	a.cset(tmp, 6)
-	a.insert(flagsReg, tmp, 11, 1)
-	if logical {
-		a.insert(flagsReg, 31, 4, 1)
-	} else {
-		a.rr(0xca000000, tmp, lhs, rhs)
-		a.rr(0xca000000, tmp, tmp, result)
-		a.bits(tmp, tmp, 4, 1)
-		a.insert(flagsReg, tmp, 4, 1)
-	}
-	a.parity()
-	a.saveFlags()
 	return true
 }
 
-func (a *armAsm) stack(i *x.Inst) bool {
+// stack translates PUSH, POP and LEAVE of eight bytes.
+func (t *translator) stack(i *x.Inst) bool {
 	if i.DataSize == 16 {
 		return false
 	}
-	push := i.Op == x.PUSH || i.Op == x.CALL
-	if push && !a.operand(i, i.Args[0], 8, lhs) {
+	const sp, bp = 4, 5
+	switch i.Op {
+	case x.PUSH:
+		v := uint32(zr)
+		switch a := i.Args[0].(type) {
+		case x.Imm:
+			if a != 0 {
+				t.movImm(hT0, uint64(a))
+				v = hT0
+			}
+		case x.Reg:
+			g, w, _, ok := gpr(a)
+			if !ok || w != 8 {
+				return false
+			}
+			v = g
+		case x.Mem:
+			if _, v0, ok := t.open(a, 8, false, hT0); !ok {
+				return false
+			} else {
+				v = v0
+			}
+		default:
+			return false
+		}
+		t.addImm(true, hA, sp, -8, hA)
+		t.lookupStack(hA, 8, true)
+		t.storex(8, v, hB, hOff)
+		t.addImm(true, sp, sp, -8, hA)
+	case x.POP:
+		switch a := i.Args[0].(type) {
+		case x.Reg:
+			g, w, _, ok := gpr(a)
+			if !ok || w != 8 {
+				return false
+			}
+			t.lookupStack(sp, 8, false)
+			t.loadx(8, g, hB, hOff)
+			if g != sp {
+				t.addImm(true, sp, sp, 8, hA)
+			}
+		case x.Mem:
+			// To memory, at an address that counts the stack pointer
+			// as it is after the pop.
+			t.lookupStack(sp, 8, false)
+			t.loadx(8, hT0, hB, hOff)
+			if a.Base == x.RSP || a.Base == x.ESP {
+				a.Disp += 8
+			}
+			va, ok := t.ea(a)
+			if !ok {
+				return false
+			}
+			t.lookup(va, 8, true, false)
+			t.storex(8, hT0, hB, hOff)
+			t.addImm(true, sp, sp, 8, hA)
+		default:
+			return false
+		}
+	case x.LEAVE:
+		t.lookup(bp, 8, false, false)
+		t.loadx(8, hT0, hB, hOff)
+		t.addImm(true, sp, bp, 8, hA)
+		t.mov(true, bp, hT0)
+	}
+	return true
+}
+
+// within turns the guest address in register g into the host's, in d, for
+// RCX elements of 1<<scale bytes that are all in one page: a page that is
+// not in the table is looked for, and a run that leaves its page is the
+// interpreter's.
+func (t *translator) within(g, d, scale uint32, write bool) {
+	t.looked = true
+	t.ubfx(true, hB, g, 12, tlbBits)
+	t.rrs(opADD, true, hB, hSt, hB, 5)
+	tag := tlbOff
+	if write {
+		tag += 8
+	}
+	t.load(8, hOff, hB, tag)
+	t.rrr(opEOR, true, hOff, hOff, g)
+	t.lsr(true, hC, hOff, 12)
+	t.late = append(t.late, late{kind: lateMiss, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, resume: t.resume,
+		va: g, size: 1, write: write, carry: t.carry})
+	// Where the last byte is: the count is a page of elements at most.
+	t.rrs(opADD, true, hC, hOff, 1, scale)
+	t.addImm(true, hC, hC, -1, hC)
+	t.lsr(true, hC, hC, 12)
+	t.late = append(t.late, late{kind: lateStep, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, carry: t.carry})
+	t.load(8, hB, hB, tlbOff+16)
+	t.rrr(opADD, true, d, hB, hOff)
+}
+
+// rep translates STOS, MOVS and LODS of one element, and a repeated STOS or
+// MOVS that stays in the pages it starts in, as a loop over the host's
+// addresses. The direction flag is clear
+// whenever translated code runs. A count of zero, one that leaves a page,
+// and a page that is not in the table are the interpreter's, which counts
+// every part of such an instruction that it runs as one: so is this.
+func (t *translator) rep(i *x.Inst) bool {
+	size, move, load := 0, false, false
+	switch i.Op {
+	case x.STOSB:
+		size = 1
+	case x.STOSW:
+		size = 2
+	case x.STOSD:
+		size = 4
+	case x.STOSQ:
+		size = 8
+	case x.MOVSB:
+		size, move = 1, true
+	case x.MOVSW:
+		size, move = 2, true
+	case x.MOVSD:
+		size, move = 4, true
+	case x.MOVSQ:
+		size, move = 8, true
+	case x.LODSB:
+		size, load = 1, true
+	case x.LODSW:
+		size, load = 2, true
+	case x.LODSD:
+		size, load = 4, true
+	case x.LODSQ:
+		size, load = 8, true
+	}
+	repeated := false
+	for _, p := range i.Prefix {
+		if p&x.PrefixIgnored == 0 && (byte(p) == 0xf2 || byte(p) == 0xf3) {
+			repeated = true
+		}
+	}
+	if i.AddrSize != 64 || repeated && load {
 		return false
 	}
-	a.load(8, vaReg, 0, 4*8)
-	if push {
-		a.addConst(vaReg, vaReg, -8)
-		a.lookup(8, true)
-		value := uint32(lhs)
-		if i.Op == x.CALL {
-			a.imm(rhs, a.next)
-			value = rhs
-		}
-		a.store(8, value, hostReg, 0)
-		a.store(8, vaReg, 0, 4*8)
-		if i.Op == x.CALL {
-			a.pcReg(lhs)
-			a.terminal = true
-		}
-		return true
-	}
-	if i.Op == x.POP {
-		r, ok := i.Args[0].(x.Reg)
-		if !ok || armWidth(i, r) != 8 {
+	if move || load {
+		if m, ok := i.Args[1].(x.Mem); !ok || m.Segment == x.FS || m.Segment == x.GS {
 			return false
 		}
 	}
-	a.lookup(8, false)
-	a.load(8, lhs, hostReg, 0)
-	adjust := int64(8)
-	if imm, ok := i.Args[0].(x.Imm); ok {
-		adjust += int64(uint16(imm))
-	}
-	a.addConst(vaReg, vaReg, adjust)
-	a.store(8, vaReg, 0, 4*8)
-	if i.Op == x.RET {
-		a.pcReg(lhs)
-		a.terminal = true
+	const count, source, dest = 1, 6, 7
+	if !repeated {
+		// One element: from where RSI points, to where RDI points, or
+		// both, and the pointers past it.
+		v := uint32(0)
+		if move || load {
+			t.lookup(source, size, false, false)
+			t.loadx(size, hT0, hB, hOff)
+			v = hT0
+		}
+		if load {
+			t.put(place{reg: 0, n: size}, hT0)
+		} else {
+			t.lookup(dest, size, true, false)
+			t.storex(size, v, hB, hOff)
+			t.addImm(true, dest, dest, int64(size), hA)
+		}
+		if move || load {
+			t.addImm(true, source, source, int64(size), hA)
+		}
 		return true
 	}
-	return a.writeReg(i.Args[0].(x.Reg), lhs)
+	scale := uint32(bits.TrailingZeros(uint(size)))
+	// From one element to a page of them.
+	t.addImm(true, hT0, count, -1, hT0)
+	t.lsr(true, hT0, hT0, 12-scale)
+	t.late = append(t.late, late{kind: lateStep, at: t.cbnz(true, hT0), k: t.n, off: t.ti.off, carry: t.carry})
+	t.within(dest, hT1, scale, true)
+	if move {
+		t.within(source, hT2, scale, false)
+	}
+	t.mov(true, hT0, count)
+	loop := t.pos()
+	value := uint32(0)
+	if move {
+		t.emit(0x38400400 | sizeBits(size) | uint32(size)<<12 | hT2<<5 | hA) // load, and step
+		value = hA
+	}
+	t.emit(0x38000400 | sizeBits(size) | uint32(size)<<12 | hT1<<5 | value) // store, and step
+	t.addImm(true, hT0, hT0, -1, hT0)
+	t.to(t.cbnz(true, hT0), loop)
+	// The guest's registers, past what was filled or copied.
+	t.rrs(opADD, true, dest, dest, count, scale)
+	if move {
+		t.rrs(opADD, true, source, source, count, scale)
+	}
+	t.movImm(count, 0)
+	return true
+}
+
+// mxcsr translates STMXCSR and LDMXCSR. The task's frame has the register;
+// the host has the rounding of it in FPCR, and in FPSR the exceptions that
+// translated code raised since it was entered.
+func (t *translator) mxcsr(i *x.Inst) bool {
+	m, isMem := i.Args[0].(x.Mem)
+	if !isMem {
+		return false
+	}
+	t.fpOn = false // it may start again after a look at the table, from Go
+	t.fp()
+	va, ok := t.ea(m)
+	if !ok {
+		return false
+	}
+	const frame = 284 // of mxcsr in the register frame
+	if i.Op == x.STMXCSR {
+		t.lookup(va, 4, true, false)
+		t.load(8, hT1, hSt, 8*slotRegs)
+		t.load(4, hT0, hT1, frame)
+		// Invalid, division by zero, overflow, underflow and inexact
+		// are one bit further up in MXCSR, and denormal is its bit 1.
+		// What was raised before translated code last left for Go is in
+		// the state.
+		t.emit(0xd53b4420 | hA) // MRS hA, FPSR
+		t.load(8, hT2, hSt, 8*slotFPSR)
+		t.rrr(opORR, true, hA, hA, hT2)
+		t.logic(opANDi, opAND, false, hT2, hA, 1, hC)
+		t.rrr(opORR, false, hT0, hT0, hT2)
+		t.logic(opANDi, opAND, false, hT2, hA, 0x1e, hC)
+		t.rrs(opORR, false, hT0, hT0, hT2, 1)
+		t.ubfx(false, hT2, hA, 7, 1)
+		t.rrs(opORR, false, hT0, hT0, hT2, 1)
+		t.storex(4, hT0, hB, hOff)
+		return true
+	}
+	t.lookup(va, 4, false, false)
+	t.loadx(4, hT0, hB, hOff)
+	// Every exception masked, no denormals taken for zero and no results
+	// flushed to it, and no bit that the processor refuses: any other
+	// value is the interpreter's.
+	t.logic(opANDi, opAND, false, hT1, hT0, 0xffff9fc0, hC)
+	t.logic(opEORi, opEOR, false, hT1, hT1, 0x1f80, hC)
+	t.late = append(t.late, late{kind: lateStep, at: t.cbnz(false, hT1), k: t.n, off: t.ti.off, carry: t.carry})
+	t.load(8, hT1, hSt, 8*slotRegs)
+	t.store(4, hT0, hT1, frame)
+	// The rounding, whose two bits the host has the other way around, and
+	// the exceptions raised so far, which the new value replaces.
+	t.mrsFPCR(hA)
+	t.ubfx(false, hT1, hT0, 14, 1)
+	t.bfi(hA, hT1, 22, 1)
+	t.ubfx(false, hT1, hT0, 13, 1)
+	t.bfi(hA, hT1, 23, 1)
+	t.msrFPCR(hA)
+	t.store(8, hA, hSt, 8*slotFP)
+	t.emit(0xd51b443f) // MSR FPSR, XZR
+	t.store(8, zr, hSt, 8*slotFPSR)
+	return true
+}
+
+// probe continues at the guest pc in hA if the jump cache has its block.
+func (t *translator) probe() {
+	t.inverted()
+	t.ror(true, hB, hA, jcBits)
+	t.rrr(opADD, true, hB, hB, hA)
+	t.ubfx(true, hB, hB, 0, jcBits)
+	t.load(8, hC, hSt, 8*slotJC)
+	t.rrs(opADD, true, hB, hC, hB, 4)
+	t.pair(true, hC, hB, hB, 0) // minus the pc, and the block
+	t.rrr(opADD, true, hC, hC, hA)
+	miss := t.cbnz(true, hC)
+	t.br(hB)
+	t.bind(miss)
+	t.exit(exitDesc{kind: xJump, k: t.n})
+}
+
+// jump continues at a guest pc that is known now: target is from the start
+// of the block's page.
+func (t *translator) jump(target int64) {
+	t.inverted()
+	if target < 0 || target >= 1<<12 {
+		// Another page may be mapped differently by the time this runs,
+		// so the cache of the current mappings decides.
+		t.pcConst(hA, target)
+		t.probe()
+		return
+	}
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 {
+		at := t.pos()
+		t.jumpAbs(b.direct)
+		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})
+		return
+	}
+	t.late = append(t.late, late{kind: lateChain, at: t.b(), target: target})
+}
+
+// rel returns the displacement of a relative jump.
+func rel(i *x.Inst) (int64, bool) {
+	r, ok := i.Args[0].(x.Rel)
+	return int64(r), ok
+}
+
+// one translates an instruction. ok says that it did, end that the block
+// ends with it.
+func (t *translator) one(ti *tinst) (ok, end bool) {
+	t.ti = ti
+	t.resume = t.pos()
+	if t.looked {
+		// The instruction before may have started again from Go.
+		t.fpOn = false
+	}
+	t.looked, t.again, t.sp = false, false, false
+	i := &ti.inst
+	next := int64(ti.off + i.Len)
+	lock := false
+	for _, p := range i.Prefix {
+		if p == 0 {
+			break
+		}
+		if p&x.PrefixInvalid != 0 || p.IsVEX() || p.IsEVEX() {
+			return false, false
+		}
+		// One processor: every instruction is atomic already.
+		lock = lock || byte(p) == 0xf0
+	}
+	if lock {
+		if _, mem := i.Args[0].(x.Mem); !mem {
+			return false, false
+		}
+	}
+	dst, src := i.Args[0], i.Args[1]
+	n := widthOf(i, dst)
+	switch i.Op {
+	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW, x.CLD:
+		// CLD: translated code runs with the direction flag clear.
+		return true, false
+	case x.MOV:
+		return t.move(i), false
+	case x.MOVZX, x.MOVSX, x.MOVSXD:
+		return t.extend(i), false
+	case x.LEA:
+		m, isMem := src.(x.Mem)
+		g, w, _, isReg := gpr(dst.(x.Reg))
+		if !isMem || !isReg || w < 2 {
+			return false, false
+		}
+		d := g
+		if w == 2 {
+			d = hT2
+		}
+		if !t.eaInto(d, m) {
+			return false, false
+		}
+		switch w {
+		case 2:
+			t.bfi(g, hT2, 0, 16)
+		case 4:
+			t.mov(false, g, g)
+		}
+		return true, false
+	case x.ADD, x.ADC, x.SUB, x.SBB, x.CMP, x.INC, x.DEC, x.NEG, x.NOT, x.AND, x.OR, x.XOR, x.TEST:
+		return t.alu(i, n), false
+	case x.SHL, x.SHR, x.SAR, x.ROL, x.ROR:
+		return t.shift(i, n), false
+	case x.SHLD, x.SHRD:
+		return t.double(i, n), false
+	case x.MUL, x.IMUL:
+		return t.multiply(i, n), false
+	case x.DIV, x.IDIV:
+		return t.divide(i, n), false
+	case x.BT, x.BTS, x.BTR, x.BTC:
+		return t.bit(i, n), false
+	case x.BSF, x.BSR, x.TZCNT, x.LZCNT, x.POPCNT:
+		return t.scan(i, n), false
+	case x.XCHG, x.XADD, x.CMPXCHG:
+		return t.exchange(i, n), false
+	case x.BSWAP:
+		g, w, _, isReg := gpr(dst.(x.Reg))
+		if !isReg || w < 4 {
+			return false, false
+		}
+		if w == 8 {
+			t.emit(0xdac00c00 | g<<5 | g)
+		} else {
+			t.emit(0x5ac00800 | g<<5 | g)
+		}
+		return true, false
+	case x.CBW:
+		t.sbfx(false, hT0, 0, 0, 8)
+		t.bfi(0, hT0, 0, 16)
+		return true, false
+	case x.CWDE:
+		t.sbfx(false, 0, 0, 0, 16)
+		return true, false
+	case x.CDQE:
+		t.sbfx(true, 0, 0, 0, 32)
+		return true, false
+	case x.CWD:
+		t.sbfx(false, hT0, 0, 15, 1)
+		t.bfi(2, hT0, 0, 16)
+		return true, false
+	case x.CDQ:
+		t.asr(false, 2, 0, 31)
+		return true, false
+	case x.CQO:
+		t.asr(true, 2, 0, 63)
+		return true, false
+	case x.CLC, x.STC:
+		// A set host carry is the guest's set, or its clear one inverted.
+		t.movImm(hT0, 1)
+		t.flagBit(flagC, hT0, 0)
+		t.carry = i.Op == x.STC
+		return true, false
+	case x.CMC:
+		t.cfinv()
+		return true, false
+	case x.PUSH, x.POP, x.LEAVE:
+		return t.stack(i), false
+	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.LODSB, x.LODSW, x.LODSD, x.LODSQ:
+		return t.rep(i), false
+	case x.CLFLUSH:
+		// The line has to be one that the guest may read. What it
+		// flushes is the host's to keep.
+		m, isMem := dst.(x.Mem)
+		if !isMem {
+			return false, false
+		}
+		va, ok := t.ea(m)
+		if !ok {
+			return false, false
+		}
+		t.lookup(va, 1, false, false)
+		return true, false
+	case x.STMXCSR, x.LDMXCSR:
+		return t.mxcsr(i), false
+	case x.CALL:
+		if i.DataSize == 16 {
+			return false, false
+		}
+		const sp = 4
+		direct := false
+		var target int64
+		switch a := dst.(type) {
+		case x.Rel:
+			direct, target = true, next+int64(a)
+		case x.Reg:
+			g, w, _, isReg := gpr(a)
+			if !isReg || w != 8 {
+				return false, false
+			}
+			t.mov(true, hT1, g)
+		case x.Mem:
+			if _, v, ok := t.open(a, 8, false, hT1); !ok {
+				return false, false
+			} else if v != hT1 {
+				t.mov(true, hT1, v)
+			}
+		default:
+			return false, false
+		}
+		t.addImm(true, hA, sp, -8, hA)
+		t.lookupStack(hA, 8, true)
+		t.pcConst(hT0, next)
+		t.storex(8, hT0, hB, hOff)
+		t.addImm(true, sp, sp, -8, hA)
+		t.n++
+		if direct {
+			t.jump(target)
+		} else {
+			t.mov(true, hA, hT1)
+			t.probe()
+		}
+		return true, true
+	case x.RET:
+		if i.DataSize == 16 {
+			return false, false
+		}
+		const sp = 4
+		pop := int64(8)
+		if imm, ok := dst.(x.Imm); ok {
+			pop += int64(uint16(imm))
+		}
+		t.lookupStack(sp, 8, false)
+		t.loadx(8, hA, hB, hOff)
+		t.addImm(true, sp, sp, pop, hB)
+		t.n++
+		t.probe()
+		return true, true
+	case x.JMP:
+		switch a := dst.(type) {
+		case x.Rel:
+			t.n++
+			t.jump(next + int64(a))
+		case x.Reg:
+			g, w, _, isReg := gpr(a)
+			if !isReg || w != 8 {
+				return false, false
+			}
+			t.mov(true, hA, g)
+			t.n++
+			t.probe()
+		case x.Mem:
+			_, v, ok := t.open(a, 8, false, hT1)
+			if !ok {
+				return false, false
+			}
+			t.mov(true, hA, v)
+			t.n++
+			t.probe()
+		default:
+			return false, false
+		}
+		return true, true
+	case x.JRCXZ, x.JECXZ:
+		r, ok := rel(i)
+		if !ok {
+			return false, false
+		}
+		t.late = append(t.late, late{kind: lateTaken, at: t.cbz(i.Op == x.JRCXZ, 1), k: t.n + 1, target: next + r, carry: t.carry})
+		return true, false
+	}
+	if cc, isCond := ccOf(i.Op); isCond {
+		switch {
+		case i.Op >= x.SETA && i.Op <= x.SETS:
+			// The condition first: the look at the table keeps the
+			// flags but uses the scratch registers of this.
+			if c, plain := t.cond(cc); plain {
+				t.cset(hT2, c)
+			} else {
+				// Even parity sets the flag.
+				t.logic(opANDi, opAND, false, hT2, hA, 1, hB)
+				if cc == 10 {
+					t.logic(opEORi, opEOR, false, hT2, hT2, 1, hB)
+				}
+			}
+			if m, isMem := dst.(x.Mem); isMem {
+				va, ok := t.ea(m)
+				if !ok {
+					return false, false
+				}
+				t.lookup(va, 1, true, false)
+				t.storex(1, hT2, hB, hOff)
+				return true, false
+			}
+			g, w, high, isReg := gpr(dst.(x.Reg))
+			if !isReg || w != 1 {
+				return false, false
+			}
+			t.put(place{reg: g, n: 1, high: high}, hT2)
+			return true, false
+		case i.Op >= x.CMOVA && i.Op <= x.CMOVS:
+			g, w, _, isReg := gpr(dst.(x.Reg))
+			if !isReg || w < 2 {
+				return false, false
+			}
+			v, ok := t.value(src, w, hT1)
+			if !ok {
+				return false, false
+			}
+			c, plain := t.cond(cc)
+			if !plain {
+				// Bit 0 of hA says odd parity, which is the guest's
+				// flag clear.
+				var skip int
+				if cc == 10 {
+					skip = t.tbnz(hA, 0)
+				} else {
+					skip = t.tbz(hA, 0)
+				}
+				if w == 2 {
+					t.bfi(g, v, 0, 16)
+				} else {
+					t.mov(w == 8, g, v)
+				}
+				if w != 4 {
+					t.bind(skip)
+					return true, false
+				}
+				// A move that does not happen still clears the upper
+				// half.
+				done := t.b()
+				t.bind(skip)
+				t.mov(false, g, g)
+				t.bind(done)
+				return true, false
+			}
+			if w == 2 {
+				t.csel(false, hT2, v, g, c)
+				t.bfi(g, hT2, 0, 16)
+			} else {
+				t.csel(w == 8, g, v, g, c)
+			}
+			return true, false
+		default:
+			r, ok := rel(i)
+			if !ok {
+				return false, false
+			}
+			c, plain := t.cond(cc)
+			var at int
+			switch {
+			case plain:
+				at = t.bcond(c)
+			case cc == 10:
+				at = t.tbz(hA, 0)
+			default:
+				at = t.tbnz(hA, 0)
+			}
+			t.late = append(t.late, late{kind: lateTaken, at: at, k: t.n + 1, target: next + r, carry: t.carry})
+			return true, false
+		}
+	}
+	return t.vector(i), false
+}
+
+// translatable reports whether one may have a translation for the
+// instruction: it is what ends a block before the instruction, and what
+// counts the instructions that the interpreter runs in a row.
+func translatable(i *x.Inst) bool {
+	switch i.Op {
+	case x.SYSCALL, x.CPUID, x.RDTSC, x.RDTSCP, x.HLT, x.INT, x.UD1, x.UD2, x.STD, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ,
+		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ, x.RCL, x.RCR, x.LAHF, x.SAHF,
+		x.FXSAVE, x.FXRSTOR, x.FXSAVE64, x.FXRSTOR64, x.EMMS, x.XGETBV, x.CMPXCHG8B, x.CMPXCHG16B,
+		x.LOOP, x.LOOPE, x.LOOPNE, x.JCXZ:
+		return false
+	}
+	if i.Op >= x.FABS && i.Op <= x.FYL2XP1 {
+		return false
+	}
+	for _, p := range i.Prefix {
+		if p == 0 {
+			break
+		}
+		if p.IsVEX() || p.IsEVEX() {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeOne reads the instruction that starts code, which is at off of the
+// page that the guest has at base, if all of it is in code. Blocks overlap,
+// and decoding is most of what making one costs: the interpreter's cache of
+// decoded instructions, which goes by the address and the bytes, has the
+// ones that another block or the interpreter read before.
+func (e *engine) decodeOne(code []byte, off int, base uint64) (ti tinst, ok bool) {
+	if len(code) == 0 {
+		return ti, false
+	}
+	pc := base + uint64(off)
+	d := &e.c.cache[(pc^(pc>>12))%uint64(len(e.c.cache))]
+	if n := d.inst.Len; n > 0 && n <= len(code) && string(d.raw[:n]) == string(code[:n]) {
+		return tinst{off: off, inst: d.inst}, true
+	}
+	inst, err := e.c.decodeBytes(code)
+	if err != nil || inst.Op == 0 || inst.Len > len(code) {
+		return ti, false
+	}
+	for _, p := range inst.Prefix {
+		if p&x.PrefixInvalid != 0 {
+			return ti, false
+		}
+	}
+	d.inst = inst
+	copy(d.raw[:], code[:inst.Len])
+	return tinst{off: off, inst: inst}, true
+}
+
+// decodeBlock reads the instructions of a block from where the page has
+// off: as many as the translator takes, to the end of the page, the first
+// jump that always goes elsewhere, or maxBlock. The last one may end in the
+// page after, which the guest has at next.
+func (e *engine) decodeBlock(mem []byte, off int, next uint64) []tinst {
+	insts := e.insts[:0]
+	for len(insts) < maxBlock {
+		ti, ok := e.decodeOne(mem[min(off, 1<<12):], off, next-1<<12)
+		if !ok {
+			if ti, ok = e.decodeTail(mem, off, next); !ok {
+				break
+			}
+		}
+		if !translatable(&ti.inst) {
+			break
+		}
+		insts = append(insts, ti)
+		off += ti.inst.Len
+		if op := ti.inst.Op; op == x.CALL || op == x.RET || op == x.JMP || ti.tail != nil {
+			break
+		}
+	}
+	e.insts = insts
+	return insts
+}
+
+// decodeTail reads an instruction that starts at off of the page and ends
+// in the page that the guest has at next.
+func (e *engine) decodeTail(mem []byte, off int, next uint64) (ti tinst, ok bool) {
+	if off >= 1<<12 || off <= 1<<12-15 || next>>47 != 0 {
+		return ti, false
+	}
+	after := e.c.mem.UserPage(next, 2)
+	if after == nil {
+		return ti, false
+	}
+	code := make([]byte, 0, 30)
+	code = append(append(code, mem[off:]...), after[:15]...)
+	if ti, ok = e.decodeOne(code, off, next-1<<12); !ok || off+ti.inst.Len <= 1<<12 {
+		return ti, false
+	}
+	ti.tail = after[:off+ti.inst.Len-1<<12]
+	return ti, true
+}
+
+// ahead counts the instructions from off on that the interpreter runs in a
+// row, and says where the last of them ends. The first one counts whatever
+// it is.
+func (e *engine) ahead(mem []byte, off int, base uint64) (n, end int) {
+	for n, end = 0, off; n < 16 && end < 1<<12; n++ {
+		ti, ok := e.decodeOne(mem[end:], end, base)
+		if !ok || n > 0 && translatable(&ti.inst) {
+			break
+		}
+		end += ti.inst.Len
+	}
+	if n == 0 {
+		// One that does not decode here, or that the next page has the
+		// end of.
+		n, end = 1, min(off+15, 1<<12)
+	}
+	return n, end
+}
+
+// translate makes the block that starts at pc, whose code is in the
+// physical page mem.
+func (e *engine) translate(pc uint64, mem []byte, pg *page) *block {
+	if len(e.code)-e.pos < 64<<10 {
+		e.reset()
+		pg = nil
+		// The page has to be one that may run again.
+		e.xput(pc>>12, mem)
+	}
+	if pg == nil {
+		pg = e.notePage(mem)
+	}
+	off := int(pc & 0xfff)
+	b := &block{off: uint16(off), page: pg}
+	pg.insert(b)
+
+	insts := e.decodeBlock(mem, off, pc&^0xfff+1<<12)
+	for {
+		if len(insts) == 0 {
+			e.stats.Untranslated++
+			var end int
+			b.steps, end = e.ahead(mem, off, pc&^0xfff)
+			b.span = uint16(end - off)
+			return b
+		}
+		if t, ok := e.emit(b, insts, mem, pc&^0xfff); ok {
+			b.n = t.n
+			e.bytes = t.bytes(e.bytes[:0])
+			b.entry = e.install(e.bytes)
+			b.direct += b.entry
+			if last := &insts[len(insts)-1]; last.tail != nil {
+				e.depend(b, last.tail, pc&^0xfff+1<<12)
+			}
+			e.words = t.w[:0]
+			e.stats.Blocks++
+			e.stats.Insts += uint64(t.n)
+			e.stats.Bytes += uint64(4 * len(t.w))
+			return b
+		} else {
+			// An instruction that has no translation after all: the
+			// block ends before it.
+			insts = insts[:t.n]
+		}
+	}
+}
+
+// emit translates the instructions of a block. If one of them fails, the
+// translator's n says which.
+func (e *engine) emit(b *block, insts []tinst, mem []byte, base uint64) (*translator, bool) {
+	pg := b.page
+	t := &e.t
+	*t = translator{e: e, base: e.codeBase + uintptr(e.pos), pg: pg, late: t.late[:0], exits: t.exits[:0]}
+	t.w = e.words[:0]
+	mark := e.exits.n
+	links := len(pg.links)
+
+	// From another page: the pc is in hA.
+	t.addImm(true, hPg, hA, -int64(b.off), hB)
+	direct := t.pos()
+	t.load(4, hB, hIRQ, 0)
+	t.late = append(t.late, late{kind: lateIRQ, at: t.cbnz(false, hB), off: int(b.off)})
+	// The block is charged in full before it runs.
+	charge := t.pos()
+	t.addImm(true, hBud, hBud, -1, hB)
+	t.late = append(t.late, late{kind: lateBudget, at: t.tbnz(hBud, 63), off: int(b.off)})
+
+	ended := false
+	for i := 0; i < len(insts) && !ended; {
+		ok, end := t.one(&insts[i])
+		if !ok {
+			// Nothing of this attempt stays.
+			e.exits.n = mark
+			pg.links = pg.links[:links]
+			e.words = t.w[:0]
+			t.n = i
+			return t, false
+		}
+		if end {
+			ended = true
+			break
+		}
+		t.n++
+		i++
+	}
+	last := &insts[len(insts)-1]
+	next := last.off + last.inst.Len
+	end := next
+	if !ended {
+		if len(insts) < maxBlock && next < 1<<12 {
+			// The next instruction is the interpreter's, and those
+			// after it that ahead counts.
+			var steps int
+			steps, end = e.ahead(mem, next, base)
+			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: steps})
+		} else if _, ok := e.decodeOne(mem[min(next, 1<<12):], next, base); !ok && next < 1<<12 {
+			// One that the next page has the end of.
+			end = 1 << 12
+			t.exit(exitDesc{kind: xStep, pc: int64(next), k: t.n, steps: 1})
+		} else {
+			t.jump(int64(next))
+		}
+	}
+	b.span = uint16(min(end, 1<<12) - int(b.off))
+	t.w[charge] = t.w[charge]&^(0xfff<<10) | uint32(t.n)<<10
+
+	for i := 0; i < len(t.late); i++ {
+		l := t.late[i]
+		if !l.linked {
+			t.bind(l.at)
+		}
+		t.carry = l.carry
+		switch l.kind {
+		case lateChain:
+			// The jump itself is what gets patched later, to a block
+			// and back to here.
+			stub := t.base + uintptr(4*t.pos())
+			id := t.exit(exitDesc{kind: xChain, pc: l.target, site: t.base + uintptr(4*l.at), stub: stub, k: t.n})
+			if l.linked {
+				pg.links = append(pg.links, uint64(id))
+			}
+		case lateMiss:
+			if l.va != hA {
+				t.mov(true, hA, l.va)
+			}
+			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(4*l.resume), k: l.k,
+				size: l.size, write: l.write, align: l.align})
+		case lateStep:
+			t.exit(exitDesc{kind: xStep, pc: int64(l.off), k: l.k, steps: 1})
+		case lateFP:
+			// A call of the stub, and back to after the test.
+			t.call(e.fpOn)
+			t.to(t.b(), l.at+1)
+		case lateStack:
+			// The stub that looks in the table, and on with the path
+			// if that has the page. If not, or if the access ends in
+			// the next page, the engine sees to it.
+			if l.va != hA {
+				t.mov(true, hA, l.va)
+			}
+			if l.write {
+				t.call(e.stackWrite)
+			} else {
+				t.call(e.stackRead)
+			}
+			t.to(t.cbnz(true, hB), l.join)
+			out := t.pos()
+			t.exit(exitDesc{kind: xMiss, pc: int64(l.off), resume: t.base + uintptr(4*l.resume), k: l.k,
+				size: l.size, write: l.write})
+			switch {
+			case l.at2 < 0:
+			case l.va == hA:
+				t.to(l.at2, out)
+			default:
+				t.bind(l.at2)
+				t.mov(true, hA, l.va)
+				t.to(t.b(), out)
+			}
+		case lateIRQ:
+			t.exit(exitDesc{kind: xIRQ, pc: int64(l.off), k: t.n})
+		case lateBudget:
+			t.addImm(true, hBud, hBud, int64(t.n), hB)
+			t.exit(exitDesc{kind: xBudget, pc: int64(l.off), k: t.n})
+		case lateTaken:
+			if refund := t.n - l.k; refund != 0 {
+				t.addImm(true, hBud, hBud, int64(refund), hB)
+			}
+			t.jump(l.target)
+		}
+	}
+	if t.far {
+		// A block too long for its own branches: half of it, or none of
+		// it if it is one instruction.
+		e.exits.n = mark
+		pg.links = pg.links[:links]
+		e.words = t.w[:0]
+		t.n = len(insts) / 2
+		return t, false
+	}
+	for _, id := range t.exits {
+		d := e.exits.at(uint64(id))
+		d.refund = uint64(t.n - d.k)
+	}
+	b.direct = uintptr(4 * direct)
+	return t, true
 }

@@ -98,9 +98,14 @@ func (c *CPU) scalarFloat(op x.Op) bool {
 	switch op {
 	case x.CVTSI2SD, x.CVTSI2SS:
 		w := c.width(b)
-		v := float64(signed(c.read(b, w), w))
+		v := signed(c.read(b, w), w)
 		var out vector
-		setFloat(out[:], n, v)
+		if n == 4 {
+			// Rounded once: by way of a double it could be twice.
+			le.PutUint32(out[:], math.Float32bits(float32(v)))
+		} else {
+			le.PutUint64(out[:], math.Float64bits(float64(v)))
+		}
 		return c.putVector(a, out, n)
 	case x.CVTSS2SD, x.CVTSD2SS:
 		src, ok := c.getVector(b, n)
@@ -140,34 +145,64 @@ func (c *CPU) scalarFloat(op x.Op) bool {
 	if !ok {
 		return false
 	}
-	l, r := floating(dst[:], n), floating(src[:], n)
+	if !arithmetic(op, dst[:], src[:], n) {
+		return false
+	}
+	return c.putVector(a, dst, n)
+}
+
+// arithmetic computes one number of n bytes from the ones at d and s, as an
+// instruction of SSE does, and leaves it at d.
+func arithmetic(op x.Op, d, s []byte, n int) bool {
+	l, r := floating(d, n), floating(s, n)
 	var v float64
+	both := true
 	switch op {
-	case x.ADDSD, x.ADDSS:
+	case x.ADDSD, x.ADDSS, x.ADDPD, x.ADDPS:
 		v = l + r
-	case x.SUBSD, x.SUBSS:
+	case x.SUBSD, x.SUBSS, x.SUBPD, x.SUBPS:
 		v = l - r
-	case x.MULSD, x.MULSS:
+	case x.MULSD, x.MULSS, x.MULPD, x.MULPS:
 		v = l * r
-	case x.DIVSD, x.DIVSS:
+	case x.DIVSD, x.DIVSS, x.DIVPD, x.DIVPS:
 		v = l / r
-	case x.SQRTSD, x.SQRTSS:
-		v = math.Sqrt(r)
-	case x.MINSD, x.MINSS:
-		v = r
-		if l < r {
-			v = l
+	case x.SQRTSD, x.SQRTSS, x.SQRTPD, x.SQRTPS:
+		v, both = math.Sqrt(r), false
+	case x.MINSD, x.MINSS, x.MINPD, x.MINPS:
+		// The second operand as it is, unless the first is less: also
+		// if one of them is a NaN, or both are zero.
+		if !(l < r) {
+			copy(d[:n], s[:n])
 		}
-	case x.MAXSD, x.MAXSS:
-		v = r
-		if l > r {
-			v = l
+		return true
+	case x.MAXSD, x.MAXSS, x.MAXPD, x.MAXPS:
+		if !(l > r) {
+			copy(d[:n], s[:n])
 		}
+		return true
 	default:
 		return false
 	}
-	setFloat(dst[:], n, v)
-	return c.putVector(a, dst, n)
+	// Which NaN is the result is the processor's rule, not IEEE 754's, and
+	// the host's differs: the first operand that is one, made quiet, or
+	// the negative one that stands for an invalid operation.
+	quiet, invalid := uint64(1)<<51, uint64(0xfff8000000000000)
+	nan := func(u uint64) bool { return u<<1 > 0xffe0000000000000 }
+	if n == 4 {
+		quiet, invalid = 1<<22, 0xffc00000
+		nan = func(u uint64) bool { return uint32(u)<<1 > 0xff000000 }
+	}
+	switch lb, rb := lane(d, n), lane(s, n); {
+	case both && nan(lb):
+		setLane(d, n, lb|quiet)
+	case nan(rb):
+		setLane(d, n, rb|quiet)
+	case math.IsNaN(v):
+		setLane(d, n, invalid)
+	default:
+		setFloat(d, n, v)
+	}
+	return true
 }
 
 func (c *CPU) round(v float64) float64 {

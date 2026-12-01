@@ -13,8 +13,8 @@ type Stats struct {
 	Loosened, Changed    uint64
 	Finds, Compares      uint64
 	Flushes, FullFlushes uint64
+	Turns                uint64            // accesses left to the interpreter because two pages took turns at one place of the table
 	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access
 	Steps                map[string]uint64 // instructions left to the interpreter, by name
 	Code, Translating    time.Duration
-	Pure                 time.Duration
 }

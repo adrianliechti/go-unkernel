@@ -55,6 +55,7 @@ type decoded struct {
 
 type CPU struct {
 	eng                            *engine
+	memo                           *[1 << 14]decoded // instructions by their first bytes: see decodeBytes
 	NativeInstructions             uint64
 	ram                            []byte
 	mem                            Memory
@@ -229,7 +230,7 @@ func (c *CPU) fetch() *decoded {
 		var window [15]byte
 		n := copy(window[:], data)
 		look, _ := decode(window[:])
-		if look.Len > n || inst.Op == 0 && err == nil || err == x.ErrTruncated {
+		if look.Len > n || inst.Op == 0 && err == nil || err == x.ErrTruncated || vexStart(data) {
 			p := c.page(pc+uint64(n), 2)
 			if p == nil {
 				return nil
@@ -255,6 +256,46 @@ func (c *CPU) fetch() *decoded {
 	d.inst = inst
 	copy(d.raw[:], data[:inst.Len])
 	return d
+}
+
+// decodeBytes is decode for a translator, which decodes far more code than
+// runs often: x86asm takes longer over an instruction than the translator
+// does to translate it, and half of all instructions in a program are ones
+// that it has, byte for byte, somewhere else too. What an instruction
+// decodes to depends on its bytes alone, so one that was decoded before is
+// found again by its first four bytes and compared in full.
+func (c *CPU) decodeBytes(b []byte) (x.Inst, error) {
+	if len(b) < 15 {
+		// Near the end of a page, where what is missing may matter.
+		return decode(b)
+	}
+	if c.memo == nil {
+		c.memo = new([1 << 14]decoded)
+	}
+	d := &c.memo[le.Uint32(b)*0x9e3779b1>>18]
+	if n := d.inst.Len; n > 0 && string(d.raw[:n]) == string(b[:n]) {
+		return d.inst, nil
+	}
+	inst, err := decode(b)
+	if err == nil && inst.Op != 0 && inst.Len > 0 && inst.Len <= 15 {
+		d.inst = inst
+		copy(d.raw[:], b[:inst.Len])
+	}
+	return inst, err
+}
+
+// vexStart reports whether b is the start of an instruction with a VEX or
+// EVEX prefix, or only legacy prefixes: what such an instruction is, the
+// bytes after them say, and zeros in their place say nothing.
+func vexStart(b []byte) bool {
+	for _, v := range b {
+		switch v {
+		case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3:
+			continue
+		}
+		return v == 0xc4 || v == 0xc5 || v == 0x62
+	}
+	return true
 }
 
 func decode(b []byte) (x.Inst, error) {
@@ -286,7 +327,7 @@ func decode(b []byte) (x.Inst, error) {
 		break
 	}
 	if !matched {
-		inst, err = x.Decode(b, 64)
+		inst, err = decodeChecked(b)
 	}
 	// x86asm represents ModRM disp32 as an unsigned word. Long mode
 	// sign-extends it. The A0..A3 moffs encodings have a full address.
@@ -299,6 +340,19 @@ func decode(b []byte) (x.Inst, error) {
 		}
 	}
 	return inst, err
+}
+
+// decodeChecked is x86asm's decoder, which indexes past the end of a VEX
+// instruction that it has only the first bytes of: at the end of a page
+// that is an instruction which goes on in the next one, not a reason for
+// the host to stop.
+func decodeChecked(b []byte) (inst x.Inst, err error) {
+	defer func() {
+		if recover() != nil {
+			inst, err = x.Inst{}, x.ErrTruncated
+		}
+	}()
+	return x.Decode(b, 64)
 }
 
 // Preflight both pages before exposing any part of a store.

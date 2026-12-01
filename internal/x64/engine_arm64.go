@@ -1,439 +1,275 @@
 package x64
 
 import (
-	"bytes"
-	"os"
-	"strconv"
-	"time"
+	"math/bits"
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
 )
 
-const maxBlock = 32
-const armTLBBits = 12
-const armJumpBits = 18
+// What the engine (engine.go) needs of an AArch64 host.
+//
+// Translated code has the guest's general registers in X0 to X15 and its
+// XMM registers in V0 to V15. The guest's flags are the host's: N is SF, Z
+// is ZF, V is OF, and C is CF inverted, which is what a comparison leaves
+// on AArch64, so that every condition of the guest's is one of the host's.
+// Inside a block the translator knows where C is CF as it is instead (after
+// an addition, say) and inverts it before anything that needs the other
+// sense. PF and AF, which AArch64 does not have, are kept as what they are
+// computed from: the last result in hPF, and in hAF a value whose bit 4,
+// xored with that of hPF, is the carry out of the low four bits.
 
-type armPage struct {
-	base uint64
-	host *byte
+// codeSize is how much host code the engine keeps: less than a branch
+// reaches, so that every block can jump straight to every other.
+const codeSize = 120 << 20
+
+// maxCode is the most that ROOMETTE_NATIVE_CODE may ask for: a branch
+// reaches 128 MiB.
+const maxCode = 127 << 20
+
+// Slots of state.slot, which translated code reaches through hSt.
+const (
+	slotBudget = iota // instructions left, signed
+	slotIRQ           // host address of the pending-interrupt word (or of a zero)
+	slotPage          // the guest address of the page whose code is running
+	slotInfo          // which exit was taken
+	slotRegs          // host address of the task's register frame
+	slotResume        // host address the entry stub jumps to
+	slotNZCV          // the host's flags
+	slotPF
+	slotAF
+	slotHostFP // the host's FPCR while the guest's is in its place
+	slotFP     // the guest's rounding, as FPCR has it
+	slotFPSR   // what translated code raised of floating-point exceptions
+	slotFPOn   // FPCR is the guest's, and FPSR has only the guest's exceptions
+	// The page that the guest's stack was last written in, as the number
+	// of the guest's page and the host's address of it: what the stack
+	// pointer leads to is looked for here first (lookupStack). noStack is
+	// the number while there is none, which no page has.
+	slotStack
+	slotStackHost
+	slotFS
+	slotGS
+	slotA    // hA as an exit left it: a guest pc, or the address of an access
+	slotLR   // where the entry stub returns to
+	slotJC   // host address of the jump cache
+	slotZero // stays zero
+	nSlots   = 32
+
+	tlbOff = nSlots * 8
+)
+
+// What the processor has beyond ARMv8.0, which decides how translated code
+// does a few things:
+//
+// hostFlagM: the instructions that set single flags (CFINV, RMIF). Without
+// them the flags go through a general register.
+//
+// hostFlagM2: AXFLAG, which makes of a floating-point comparison's flags
+// what x86-64 has for it.
+//
+// hostAFP: the two bits of FPCR that make floating point behave as it does
+// on x86-64. AH gives its NaNs (the default one negative, of two operands
+// the first) and its minimum and maximum; NEP makes an instruction on one
+// number leave the rest of its destination as it was. Without them a
+// result that is a NaN is the interpreter's to compute.
+var hostFlagM, hostFlagM2, hostAFP = hostFeatures()
+
+func hostOK() bool { return true }
+
+const noStack = 1 << 52
+
+// unstack forgets the stack's page: something may have changed what it is,
+// or it may no longer be written to without the engine's hearing of it.
+func (e *engine) unstack() { e.st.slot[slotStack] = noStack }
+
+// emptyTag is the tag of entry i of the table while it has no page: the
+// address of a page whose place in the table is another. Translated code
+// adds the size of an access to what the tag leaves of its address, without
+// a look at whether the sum wraps around to a small number (see lookup).
+// With an address that has this entry it cannot: the bits that pick the
+// entry would have to differ from the tag's in every place. They are the
+// same as the tag's for a page's own tag; and of the empty tags, zero has
+// them all different only for the last entry, which is why that one, too,
+// has the tag of the second page.
+func emptyTag(i uint64) uint64 {
+	if i == 0 || i == tlbSize-1 {
+		return 1 << 12
+	}
+	return 0
 }
 
-type armJump struct {
-	pc, epoch uint64
-	entry     uintptr
-	_         uint64
-}
-
-type armState struct {
-	miss     uint64
-	left     uint64
-	irq      *uint32
-	zero     uint32
-	dispatch uintptr
-	epoch    uint64
-	jumps    *[1 << armJumpBits]armJump
-	pages    [1 << armTLBBits][2]armPage
-}
-
-type armAccess struct {
-	pc      uint64
-	resume  int // offset in host code of the restartable guest instruction
-	retired int
-	width   int
-	write   bool
-	align   bool
-}
-
-type armBlock struct {
-	phys   *byte
-	step   string
-	raw    []byte
-	entry  uintptr
-	count  int
-	access []armAccess
-}
-
-type engine struct {
-	usedPages []uint16
-	failed    bool
-	isa       uint64
-	c         *CPU
-	code      []byte
-	used      int
-	blocks    map[uint64]*armBlock
-	state     *armState
-	timed     bool
-	stats     Stats
-	stubSize  int
-	codePages map[*byte]bool
-
-	// The address space that the page table and the links describe, and
-	// the guest pages, by a hash of their number, that a block was linked
-	// for in this epoch.
-	base, pgd uint64
-	ran       [1 << 10]uint64
-	pageUsed  [1 << armTLBBits]bool
-}
-
-func armRanBit(vpn uint64) (word, bit uint64) {
-	h := (vpn ^ vpn>>16) & (1<<16 - 1)
-	return h >> 6, 1 << (h & 63)
-}
-
-// newEpoch revokes every link: each block is checked again before it runs.
-func (e *engine) newEpoch() {
-	e.state.epoch++
-	clear(e.ran[:])
-}
-
-//go:noescape
-func enterARM(entry uintptr, frame *registers, state *armState) uint64
-
-func newEngine(c *CPU) *engine {
-	if os.Getenv("ROOMETTE_X64_NATIVE") == "0" {
-		return nil
-	}
-	return &engine{c: c}
-}
-
-func (e *engine) ready() bool {
-	if e.code != nil || e.failed {
-		return e.code != nil
-	}
-	size := 96 << 20
-	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
-		size = mib << 20
-	}
-	code, err := jitmem.Map(size)
-	if err != nil {
-		e.failed = true
-		return false
-	}
-	e.code = code
-	e.blocks = make(map[uint64]*armBlock)
-	e.codePages = make(map[*byte]bool)
-	e.stats.Resets = 1
-	e.isa = e.c.isa
-	e.state = new(armState)
-	e.state.jumps = new([1 << armJumpBits]armJump)
-	e.dispatcher()
-	return true
-}
-
-func (e *engine) close() {
-	if e.code != nil {
-		jitmem.Unmap(e.code)
-	}
-}
-func (e *engine) usable(r *registers) bool {
-	return e.code != nil && r.compat == 0 && r.flags&0x100 == 0
-}
-
-// Linked blocks have had their bytes checked since the last kernel handoff.
-// Revoke links before granting a write to a page with code, through any
-// alias. A store into the current block exits to the interpreter first.
-func (e *engine) stored(page []byte) bool {
-	if len(page) == 0 || !e.codePages[&page[0]] {
-		return false
-	}
-	e.state.epoch++
-	delete(e.codePages, &page[0])
-	return true
-}
-
-func (e *engine) clearPages() {
-	for _, index := range e.usedPages {
-		e.state.pages[index] = [2]armPage{}
-		e.pageUsed[index] = false
-	}
-	e.usedPages = e.usedPages[:0]
-}
-
-// space says which address space the task that runs next has. The tables
-// describe one at a time, and stay as they are while it is the same one:
-// the kernel flushes what it changes.
-func (e *engine) space(base, pgd uint64) {
-	if !e.ready() {
-		return
-	}
-	same := e.base == base && e.pgd == pgd && e.state.epoch != 0
-	if e.c.isa != e.isa {
-		clear(e.blocks)
-		clear(e.codePages)
-		e.used = e.stubSize
-		e.isa = e.c.isa
-		e.stats.Resets++
-		same = false
-	}
-	if same {
-		return
-	}
-	e.base, e.pgd = base, pgd
-	e.clearPages()
-	e.newEpoch()
-}
-
-// flush drops what is known of the mappings in [start, end), or of all if
-// end is 0. A few pages lose their own entries; links are revoked only if
-// code ran from one of them.
-func (e *engine) flush(start, end uint64) {
-	if e.code == nil {
-		return
-	}
-	e.stats.Flushes++
-	first, last := start>>12, (end-1)>>12
-	if end == 0 || end <= start || last-first >= 16 {
-		e.stats.FullFlushes++
-		e.clearPages()
-		e.newEpoch()
-		return
-	}
-	code := false
-	for vpn := first; vpn <= last; vpn++ {
-		slot := &e.state.pages[vpn&(1<<armTLBBits-1)]
-		for i := range slot {
-			if slot[i].host != nil && slot[i].base == vpn<<12 {
-				slot[i] = armPage{}
-			}
-		}
-		word, bit := armRanBit(vpn)
-		code = code || e.ran[word]&bit != 0
-	}
-	if code {
-		e.newEpoch()
-	}
-}
-
-func (e *engine) link(pc uint64, page []byte, b *armBlock) {
-	host := &page[0]
-	b.phys = host
-	if !e.codePages[host] {
-		e.codePages[host] = true
-		for _, i := range e.usedPages {
-			w := &e.state.pages[i][1]
-			if w.host == host {
-				*w = armPage{}
-			}
-		}
-	}
-	word, bit := armRanBit(pc >> 12)
-	e.ran[word] |= bit
-	e.state.jumps[(pc^(pc>>16))&((1<<armJumpBits)-1)] = armJump{pc: pc, epoch: e.state.epoch, entry: b.entry}
-	e.stats.Links++
-}
-
-func (e *engine) run(left *uint64, irq *uint32) uint64 {
-	if e.timed {
-		start := time.Now()
-		defer func() { e.stats.Code += time.Since(start) }()
-	}
-	c := e.c
-	pc := c.r.rip
-	if pc>>47 != 0 {
-		return 1
-	}
-	page := c.mem.UserPage(pc, 2)
-	if page == nil {
-		return 1
-	}
-	data := page[pc&4095:]
-	e.stats.Finds++
-	b := e.blocks[pc]
-	if b != nil {
-		e.stats.Compares++
-	}
-	if b == nil || !bytes.HasPrefix(data, b.raw) {
-		if b != nil {
-			e.stats.Changed++
-			e.stats.Drops++
-		}
-		b = e.translate(pc, data)
-	}
-	if b.count == 0 {
-		e.stats.Why[0]++
-		if e.stats.Steps != nil && b.step != "" {
-			e.stats.Steps[b.step]++
-		}
-		return 1
-	}
-	e.link(pc, page, b)
-	e.state.left = *left
-	if irq == nil {
-		irq = &e.state.zero
-	}
-	e.state.irq = irq
-	entry := b.entry
-
-	var steps uint64
-	for {
-		e.stats.Enters++
-		t0 := time.Now()
-		miss := enterARM(entry, c.r, e.state)
-		e.stats.Pure += time.Since(t0)
-		if miss == 0 {
-			break
-		}
-		if miss == armBudgetExit {
-			steps = e.state.left
-			e.stats.Why[1]++
-			break
-		}
-		e.stats.Misses++
-		b = e.blocks[c.r.rip]
-		a := b.access[miss-1]
-		va := e.state.miss
-		access := uint32(0)
-		if a.write {
-			access = 1
-		}
-		if va>>47 == 0 && int(va&4095)+a.width <= 4096 && (!a.align || va&15 == 0) {
-			p := c.mem.UserPage(va, access)
-			if a.write && p != nil {
-				e.stored(p)
-			}
-			if p != nil && (!a.write || b.phys != &p[0]) {
-				index := va >> 12 & ((1 << armTLBBits) - 1)
-				slot := &e.state.pages[index]
-				if !e.pageUsed[index] {
-					e.pageUsed[index] = true
-					e.usedPages = append(e.usedPages, uint16(index))
-				}
-				slot[access] = armPage{va &^ 4095, &p[0]}
-				e.stats.Fills++
-				entry = b.entry + uintptr(a.resume)
-				continue
-			}
-		}
-		// The interpreter delivers faults and handles cross-page accesses
-		// and self-modifying stores from the precise architectural state.
-		c.r.rip = a.pc
-		e.state.left += uint64(b.count - a.retired)
-		steps = 1
-		e.stats.Why[3]++
-		break
-	}
-	n := *left - e.state.left
-	*left = e.state.left
-	c.count += n
-	c.NativeInstructions += n
-	return steps
-}
-
-func (e *engine) translate(pc uint64, data []byte) *armBlock {
-	if e.timed {
-		start := time.Now()
-		defer func() { e.stats.Translating += time.Since(start) }()
-	}
-	a := armAsm{isa: e.isa}
-	b := new(armBlock)
-	// Each linked entry charges its block before any guest state changes.
-	a.emit(0xf1000000 | 13<<5 | tmp) // SUBS Xtmp, X13, #count
-	a.emit(0x54000003)               // B.LO budget
-	a.emit(0xaa0003ed | tmp<<16)     // MOV X13, Xtmp
-	at := 0
-	for b.count < maxBlock && at < len(data) {
-		i, err := decode(data[at:])
-		if err != nil || i.Op == 0 || i.Len < 1 || at+i.Len > len(data) {
-			break
-		}
-		start, misses := len(a.words), len(a.misses)
-		a.next = pc + uint64(at+i.Len)
-		a.start = armAccess{pc: pc + uint64(at), resume: start * 4, retired: b.count}
-		if !a.instruction(&i) {
-			a.words, a.misses = a.words[:start], a.misses[:misses]
-			break
-		}
-		at += i.Len
-		b.count++
-		if a.terminal {
-			break
-		}
-	}
-	if b.count == 0 {
-		// This also caches a page-straddling or undecodable first instruction.
-		a.words = nil
-		if e.stats.Steps != nil {
-			i, _ := decode(data)
-			b.step = i.Op.String()
-		}
-		b.raw = bytes.Clone(data[:min(15, len(data))])
-		e.stats.Untranslated++
-	} else {
-		b.raw = bytes.Clone(data[:at])
-		if !a.terminal {
-			a.pcConst(pc + uint64(at))
-		}
-		a.emit(0xd61f0000 | 15<<5) // BR dispatcher
-		a.words[0] |= uint32(b.count) << 10
-		a.words[1] |= uint32(len(a.words)-1) << 5
-		a.exit(armBudgetExit)
-		for j, m := range a.misses {
-			for _, branch := range m.branches {
-				a.words[branch] |= uint32(len(a.words)-branch) << 5
-			}
-			a.store(8, vaReg, 1, int(unsafe.Offsetof(armState{}.miss)))
-			a.exit(uint64(j + 1))
-			b.access = append(b.access, m.access)
-		}
-	}
-	n := 4 * len(a.words)
-	if e.used+n > len(e.code) || len(e.blocks) >= 1<<17 {
-		clear(e.blocks)
-		clear(e.codePages)
-		e.state.epoch++
-		e.used = e.stubSize
-		e.stats.Resets++
-	}
-	if n > 0 {
-		b.entry = e.install(a.words)
-		e.stats.Blocks++
-		e.stats.Bytes += uint64(n)
-		e.stats.Insts += uint64(b.count)
-	}
-	e.blocks[pc] = b
-	return b
-}
-
-const armBudgetExit = 255
-
-func (e *engine) install(words []uint32) uintptr {
-	n := 4 * len(words)
-	dst := e.code[e.used : e.used+n]
-	p := unsafe.Pointer(&dst[0])
+// patch makes the branch at site go to target.
+func (e *engine) patch(site, target uintptr) {
+	i := int(site - e.codeBase)
 	jitmem.BeginWrite()
-	copy(unsafe.Slice((*uint32)(p), len(words)), words)
-	jitmem.EndWrite(p, n)
-	e.used += n
-	return uintptr(p)
+	le.PutUint32(e.code[i:], 0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
+	jitmem.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }
 
-// R13 carries the remaining budget and R14 the IRQ pointer across blocks.
-// Each destination was resolved for execute in the current epoch.
-func (e *engine) dispatcher() {
-	var a armAsm
-	a.load(4, tmp, 14, 0)
-	a.emit(0x35000000 | tmp) // CBNZ pending, out
-	a.load(8, lhs, 0, int(unsafe.Offsetof(registers{}.rip)))
-	a.rr(0xca404000, tmp, lhs, lhs) // EOR tmp, pc, pc, LSR #16
-	a.bits(tmp, tmp, 0, armJumpBits)
-	a.load(8, rhs, 1, int(unsafe.Offsetof(armState{}.jumps)))
-	a.rr(0x8b001400, rhs, rhs, tmp) // ADD entry, table, index, LSL #5
-	a.load(8, tmp, rhs, 0)
-	a.rr(0xeb000000, 31, tmp, lhs)
-	pcMiss := len(a.words)
-	a.emit(0x54000001)
-	a.load(8, tmp, rhs, 8)
-	a.load(8, aux, 1, int(unsafe.Offsetof(armState{}.epoch)))
-	a.rr(0xeb000000, 31, tmp, aux)
-	stale := len(a.words)
-	a.emit(0x54000001)
-	a.load(8, tmp, rhs, 16)
-	a.emit(0xd61f0000 | tmp<<5)
-	for _, at := range []int{1, pcMiss, stale} {
-		a.words[at] |= uint32(len(a.words)-at) << 5
+// emitStubs makes the code that enters and leaves translated code. On the
+// way in the guest's registers come from the frame, and on the way out
+// they go back.
+func (e *engine) emitStubs() {
+	var a asm
+	slot := func(s int) int { return 8 * s }
+	a.mov(true, hSt, 0)
+	a.store(8, 30, hSt, slot(slotLR))
+	a.load(8, hB, hSt, slot(slotRegs))
+	for i := range uint32(16) {
+		a.loadq(i, hB, frameXMM+32*int(i))
 	}
-	a.exit(0)
-	e.state.dispatch = e.install(a.words)
-	e.stubSize = e.used
+	a.load(8, hA, hSt, slot(slotNZCV))
+	a.msrNZCV(hA)
+	a.load(8, hPF, hSt, slot(slotPF))
+	a.load(8, hAF, hSt, slot(slotAF))
+	a.load(8, hBud, hSt, slot(slotBudget))
+	a.load(8, hPg, hSt, slot(slotPage))
+	a.load(8, hIRQ, hSt, slot(slotIRQ))
+	for g := uint32(0); g < 16; g += 2 {
+		a.pair(true, g, g+1, hB, frameGPR+8*int(g))
+	}
+	a.load(8, hA, hSt, slot(slotA))
+	a.load(8, hB, hSt, slot(slotResume))
+	a.br(hB)
+
+	// Out: the exit is in hB, and hA has a pc or an address for it.
+	exit := a.pos()
+	a.store(8, hB, hSt, slot(slotInfo))
+	a.store(8, hA, hSt, slot(slotA))
+	a.load(8, hB, hSt, slot(slotRegs))
+	for g := uint32(0); g < 16; g += 2 {
+		a.pair(false, g, g+1, hB, frameGPR+8*int(g))
+	}
+	for i := range uint32(16) {
+		a.storeq(i, hB, frameXMM+32*int(i))
+	}
+	a.mrsNZCV(hA)
+	a.store(8, hA, hSt, slot(slotNZCV))
+	a.store(8, hPF, hSt, slot(slotPF))
+	a.store(8, hAF, hSt, slot(slotAF))
+	a.store(8, hBud, hSt, slot(slotBudget))
+	a.store(8, hPg, hSt, slot(slotPage))
+	// The host's control of floating point again, if the guest's took its
+	// place, and what the guest raised kept for save.
+	a.load(8, hA, hSt, slot(slotFPOn))
+	off := a.cbz(true, hA)
+	a.emit(0xd53b4420 | hA) // MRS hA, FPSR
+	a.load(8, hB, hSt, slot(slotFPSR))
+	a.rrr(opORR, true, hA, hA, hB)
+	a.store(8, hA, hSt, slot(slotFPSR))
+	a.load(8, hA, hSt, slot(slotHostFP))
+	a.msrFPCR(hA)
+	a.store(8, zr, hSt, slot(slotFPOn))
+	a.bind(off)
+	a.load(8, 30, hSt, slot(slotLR))
+	a.emit(0xd65f03c0) // RET
+
+	// The guest's control of floating point in place of the host's: code
+	// that computes with floating point calls this where it finds that the
+	// host's is still there. Writing FPCR costs as much as everything else
+	// on the way in and out together, and most code never needs it.
+	fp := a.pos()
+	a.mrsFPCR(hA)
+	a.store(8, hA, hSt, slot(slotHostFP))
+	a.load(8, hA, hSt, slot(slotFP))
+	a.msrFPCR(hA)
+	a.emit(0xd51b443f) // MSR FPSR, XZR
+	a.movImm(hA, 1)
+	a.store(8, hA, hSt, slot(slotFPOn))
+	a.emit(0xd65f03c0) // RET
+	// The stack's page from the table, for an address in hA that is not
+	// in the page which the state remembers: the host's address of the
+	// page in hB, or zero if the table does not have it. A page that may
+	// be written to is the one to remember from now on. These use hC.
+	var helpers [2]int
+	for write := range 2 {
+		helpers[write] = a.pos()
+		a.ubfx(true, hB, hA, 12, tlbBits)
+		a.rrs(opADD, true, hB, hSt, hB, 5)
+		a.load(8, hC, hB, tlbOff+8*write)
+		a.rrr(opEOR, true, hC, hC, hA)
+		a.lsr(true, hC, hC, 12)
+		miss := a.cbnz(true, hC)
+		keep := -1
+		if write == 0 {
+			a.load(8, hC, hB, tlbOff+8)
+			a.rrr(opEOR, true, hC, hC, hA)
+			a.lsr(true, hC, hC, 12)
+		}
+		a.load(8, hB, hB, tlbOff+16)
+		if write == 0 {
+			keep = a.cbnz(true, hC)
+		}
+		a.lsr(true, hC, hA, 12)
+		a.pair(false, hC, hB, hSt, slot(slotStack))
+		if keep >= 0 {
+			a.bind(keep)
+		}
+		a.emit(0xd65f03c0) // RET
+		a.bind(miss)
+		a.movImm(hB, 0)
+		a.emit(0xd65f03c0)
+	}
+	e.entry = e.install(a.bytes(nil))
+	e.exitCommon = e.entry + uintptr(4*exit)
+	e.fpOn = e.entry + uintptr(4*fp)
+	e.stackRead, e.stackWrite = e.entry+uintptr(4*helpers[0]), e.entry+uintptr(4*helpers[1])
+	e.st.slot[slotStack] = noStack
+	e.stubs = e.pos
+	e.st.slot[slotJC] = uint64(uintptr(unsafe.Pointer(&e.st.jc[0])))
+}
+
+// missAt says which access exit d left for: its place in the table and the
+// guest address, which translated code leaves in hA.
+func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
+	va = e.st.slot[slotA]
+	return va >> 12 & (tlbSize - 1), va, true
+}
+
+// hostUsable reports whether translated code can run with the task's
+// control of floating point: not with denormals taken for zero or results
+// flushed to it, which AArch64 does otherwise than x86-64.
+func hostUsable(r *registers) bool { return r.mxcsr&(1<<15|1<<6) == 0 }
+
+// load gives the state what translated code has there of the task's
+// registers, and save gives the task what it left there. last is the exit
+// that translated code took last, if it ran.
+func (e *engine) load(r *registers) {
+	st := e.st
+	f := r.flags
+	// C is the guest's carry inverted.
+	st.slot[slotNZCV] = f&sf<<24 | f&zf<<24 | (^f&cf)<<29 | f&of<<17
+	parity := uint64(1)
+	if f&pf != 0 {
+		parity = 0
+	}
+	st.slot[slotPF] = parity
+	st.slot[slotAF] = parity ^ f&af
+	// Rounding: x86-64 has down as 1 and up as 2, AArch64 the other way.
+	rc := uint64(r.mxcsr >> 13 & 3)
+	st.slot[slotFP] = (rc>>1 | rc&1<<1) << 22
+	if hostAFP {
+		st.slot[slotFP] |= 1<<1 | 1<<2 // AH and NEP
+	}
+	st.slot[slotFPSR], st.slot[slotFPOn] = 0, 0
+}
+
+func (e *engine) save(r *registers, last *exitDesc) {
+	st := e.st
+	nzcv := st.slot[slotNZCV]
+	carry := ^nzcv >> 29 & 1
+	if last != nil && last.carry {
+		carry ^= 1
+	}
+	parity := st.slot[slotPF]
+	f := carry | nzcv>>24&(sf|zf) | nzcv>>17&of | (parity^st.slot[slotAF])&af
+	if bits.OnesCount8(uint8(parity))&1 == 0 {
+		f |= pf
+	}
+	r.flags = r.flags&^arithmeticFlags | f
+	// The exceptions that the host raised, as MXCSR has them: invalid,
+	// denormal, division by zero, overflow, underflow, inexact.
+	fpsr := uint32(st.slot[slotFPSR])
+	r.mxcsr |= fpsr&1 | fpsr>>7&1<<1 | fpsr>>1&1<<2 | fpsr>>2&1<<3 | fpsr>>3&1<<4 | fpsr>>4&1<<5
 }
