@@ -17,7 +17,7 @@ _Static_assert(offsetof(struct kw_x64_regs, rip) == 128 &&
                offsetof(struct kw_x64_regs, ymm) == 448 &&
                sizeof(struct kw_x64_regs) == 992, "incompatible x86 frame");
 
-#define IMPORT(name) __attribute__((import_module("unkernel"), import_name(#name)))
+#define IMPORT(name) __attribute__((import_module("roomette"), import_name(#name)))
 IMPORT(cpu_run) uint32_t cpu_run(struct kw_cpu *, struct kw_regs *);
 IMPORT(cpu_flush) void cpu_flush(struct kw_cpu *, uint64_t, uint64_t);
 IMPORT(cpu_clear) void cpu_clear(struct kw_cpu *);

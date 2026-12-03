@@ -63,7 +63,7 @@ diff --git a/sound/drivers/Kconfig b/sound/drivers/Kconfig
  	  Say Y only if you really know what you do.
  
 +config SND_KWSND
-+	tristate "unkernel host audio"
++	tristate "Roomette host audio"
 +	depends on WASM
 +	select SND_PCM
 +	help
@@ -180,15 +180,15 @@ new file mode 100644
 +/* A late tick hands over this much at least, however short the tick. */
 +#define KWSND_BURST_MIN_NS	(15 * NSEC_PER_MSEC)
 +
-+/* Host imports, module "unkernel". None of them suspends. */
++/* Host imports, module "roomette". None of them suspends. */
 +/* < 0: no audio. Else the host's preferred rate in Hz (0: no preference). */
 +long wasm_driver_sound_init(void)
-+	__unkernel_import(wasm_driver_sound_init);
++	__roomette_import(wasm_driver_sound_init);
 +void wasm_driver_sound_event(u32 event, u32 rate, u32 channels, u32 format)
-+	__unkernel_import(wasm_driver_sound_event);
++	__roomette_import(wasm_driver_sound_event);
 +/* Copy @bytes of PCM at @buf; returns the frames the host now has queued. */
 +long wasm_driver_sound_write(const void *buf, long bytes)
-+	__unkernel_import(wasm_driver_sound_write);
++	__roomette_import(wasm_driver_sound_write);
 +
 +struct kwsnd_stream {
 +	struct snd_pcm_substream *substream;
@@ -530,18 +530,18 @@ new file mode 100644
 +	if (err)
 +		return err;
 +	strscpy(card->driver, "kwsnd");
-+	strscpy(card->shortname, "unkernel audio");
++	strscpy(card->shortname, "Roomette audio");
 +	/* Programs may pick any rate; this is the one the host plays natively. */
 +	if (pref)
 +		snprintf(card->longname, sizeof(card->longname),
-+			 "unkernel host audio, %ld Hz preferred", pref);
++			 "Roomette host audio, %ld Hz preferred", pref);
 +	else
-+		strscpy(card->longname, "unkernel host audio");
++		strscpy(card->longname, "Roomette host audio");
 +
 +	err = snd_pcm_new(card, "kwsnd", 0, 1, 0, &pcm);
 +	if (err)
 +		goto err_free;
-+	strscpy(pcm->name, "unkernel host audio");
++	strscpy(pcm->name, "Roomette host audio");
 +	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &kwsnd_ops);
 +	/* No preallocation: allocated at hw_params, up to the maximum. */
 +	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_CONTINUOUS, NULL,

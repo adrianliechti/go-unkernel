@@ -37,7 +37,7 @@ diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
  	  will be called bonding.
  
 +config KWNET
-+	bool "unkernel host network device"
++	bool "Roomette host network device"
 +	depends on WASM
 +	default y
 +	help
@@ -92,19 +92,19 @@ new file mode 100644
 +#include <asm/irq.h>
 +#include <asm/wasm.h>
 +
-+/* Host imports, module "unkernel" (js/core/kernel.ts). */
++/* Host imports, module "roomette" (js/core/kernel.ts). */
 +/* Returns < 0 when the host has no network; fills the MAC address. */
 +long wasm_driver_net_init(u8 *mac)
-+	__unkernel_import(wasm_driver_net_init);
++	__roomette_import(wasm_driver_net_init);
 +/* Hand one frame to the host (copied before returning). */
 +long wasm_driver_net_send(const void *buf, size_t len)
-+	__unkernel_import(wasm_driver_net_send);
++	__roomette_import(wasm_driver_net_send);
 +/* Length of the next queued frame, 0 if none. */
 +long wasm_driver_net_rx_len(void)
-+	__unkernel_import(wasm_driver_net_rx_len);
++	__roomette_import(wasm_driver_net_rx_len);
 +/* Copy the next frame into @buf (at most @max bytes) and dequeue it. */
 +long wasm_driver_net_recv(void *buf, size_t max)
-+	__unkernel_import(wasm_driver_net_recv);
++	__roomette_import(wasm_driver_net_recv);
 +
 +#define KWNET_MAX_FRAME	(ETH_HLEN + 65535)
 +

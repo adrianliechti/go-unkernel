@@ -50,7 +50,7 @@ diff --git a/drivers/input/Kconfig b/drivers/input/Kconfig
  	  module will be called evdev.
  
 +config INPUT_KWINPUT
-+	bool "unkernel host keyboard and mouse"
++	bool "Roomette host keyboard and mouse"
 +	depends on WASM
 +	help
 +	  A keyboard, a relative mouse and an absolute pointer (a tablet,
@@ -137,16 +137,16 @@ new file mode 100644
 +#define KWINPUT_ABS_MAX		32767
 +#define KWINPUT_BATCH		64
 +
-+/* Host imports, module "unkernel". None of them suspends. */
++/* Host imports, module "roomette". None of them suspends. */
 +/* < 0: no input devices (the host has no display). */
 +long wasm_driver_input_init(void)
-+	__unkernel_import(wasm_driver_input_init);
++	__roomette_import(wasm_driver_input_init);
 +/* Move up to @max queued events into @buf; returns how many. */
 +long wasm_driver_input_read(struct kwinput_event *buf, long max)
-+	__unkernel_import(wasm_driver_input_read);
++	__roomette_import(wasm_driver_input_read);
 +/* Which devices some program has open: bit KWINPUT_KEYBOARD, _MOUSE, _TABLET. */
 +void wasm_driver_input_state(u32 open_mask)
-+	__unkernel_import(wasm_driver_input_state);
++	__roomette_import(wasm_driver_input_state);
 +
 +static struct input_dev *kwinput_dev[KWINPUT_NDEV];
 +static struct kwinput_event kwinput_buf[KWINPUT_BATCH];

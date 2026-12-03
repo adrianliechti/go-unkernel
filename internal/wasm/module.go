@@ -1,5 +1,5 @@
 // Package wasm reads WebAssembly modules and compiles them to the host's
-// machine code. It covers what a kernel built by unkernel uses: the first
+// machine code. It covers what Roomette's kernel uses: the first
 // version of the format with mutable globals, sign extension, saturating
 // conversions, bulk memory, several results and one table of functions. It
 // has no SIMD, threads, tail calls or exceptions.

@@ -212,7 +212,7 @@ func Seed(f *os.File, template []byte) error {
 
 // DataDiskTemplate returns the sparse ext4 template that Seed writes to a data disk.
 func DataDiskTemplate(kernel []byte) ([]byte, error) {
-	return Section(kernel, "unkernel.datadisk")
+	return Section(kernel, "roomette.datadisk")
 }
 
 // Append a newc archive containing the builder init. Linux accepts
