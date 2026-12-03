@@ -246,7 +246,7 @@ The Debian example downloads its root file system image from an unkernel release
 
 ## License
 
-Roomette does not yet declare a project-wide license for its own code. Some parts carry licenses of their own:
+Roomette's own code is licensed under the [MIT License](LICENSE). Files with their own SPDX header keep that license:
 
 - **Go host.** The AArch64 interpreter files whose headers say they are adapted from unkernel, and `internal/x64/segment.go`, are GPL-2.0-or-later. They compile into every Roomette host binary, so distributing such a binary brings the combined executable under the GPL, including its source requirements. [GPL version 2](bundle/LICENSE)
 - **Embedded kernel.** Linux is GPL-2.0-only with the Linux syscall exception. The CPU adapter, boot scripts and boot utilities are GPL-2.0-or-later. The initramfs includes BusyBox (GPL version 2), and the static boot utility links musl (MIT) and LLVM compiler-rt (Apache-2.0 WITH LLVM-exception).
