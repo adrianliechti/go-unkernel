@@ -6,13 +6,13 @@ Several files are adapted from [unkernel](https://github.com/pithings/unkernel),
 
 ## The Go host
 
-- **AArch64 interpreter** — the files in [`internal/a64`](../internal/a64) with a GPL-2.0-or-later header. Some adapt instruction semantics from unkernel's emulator; Copyright (C) 2026 Pooya Parsa.
-- **x86-64 segment descriptors** — [`internal/x64/segment.go`](../internal/x64/segment.go), GPL-2.0-or-later, adapted from unkernel; Copyright (C) 2026 Jeremy Su.
+The host's own code is MIT, the AArch64 interpreter and the x86-64 segment descriptors included.
+
 - **Go modules** keep their own licenses: [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock) and [gVisor](https://github.com/google/gvisor) (Apache-2.0), the `golang.org/x` modules (BSD-3-Clause), [logrus](https://github.com/sirupsen/logrus) (MIT) and the rest listed in [go.mod](../go.mod).
 
-These GPL files compile into every host binary, so a distributed binary is under the GPL as a whole. [GPL version 2](LICENSE)
-
 ## The kernel bundle (`roomette.wasm`)
+
+The GPL parts below are under [GPL version 2](LICENSE), or a later version where their header allows it.
 
 - **Linux** 7.3, GPL-2.0-only with the Linux syscall exception: the stable tag from kernel.org with Roomette's [patch series](../tools/kernel/patches/linux/series). The `arch/wasm` port grew from linux-wasm and was developed further in unkernel by Pooya Parsa, Jeremy Su and contributors; each patch keeps its author. [Linux licensing rules](https://docs.kernel.org/process/license-rules.html)
 - **CPU ABI and adapter** — [`kw_emu.h`](../tools/kernel/include/kw_emu.h), from unkernel, and [`cpu.c`](../tools/kernel/cpu.c), both GPL-2.0-or-later.
