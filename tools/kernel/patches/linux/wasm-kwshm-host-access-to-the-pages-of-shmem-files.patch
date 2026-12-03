@@ -53,7 +53,7 @@ diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/
                                                                         <mailto:linux-hyperv@vger.kernel.org>
  0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
                                                                         <mailto:pasha.tatashin@soleen.com>
-+0xBB  00-0F  uapi/linux/kwshm.h                                        unkernel host shmem access
++0xBB  00-0F  uapi/linux/kwshm.h                                        Roomette host shmem access
  0xC0  00-0F  linux/usb/iowarrior.h
  0xCA  00-0F  uapi/misc/cxl.h                                           Dead since 6.15
  0xCA  10-2F  uapi/misc/ocxl.h
@@ -65,7 +65,7 @@ diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
  source "drivers/misc/uacce/Kconfig"
  source "drivers/misc/pvpanic/Kconfig"
 +config KWSHM
-+	bool "unkernel host access to shmem files"
++	bool "Roomette host access to shmem files"
 +	depends on WASM && SHMEM && MEMFD_CREATE
 +	help
 +	  Lets the JavaScript host of a unkernel instance read and write
@@ -195,13 +195,13 @@ new file mode 100644
 +	char name[NAME_MAX + 1];	/* OPEN, CREATE: one component, NUL-terminated */
 +};
 +
-+/* Host imports, module "unkernel" (js/core/shm.ts). None of them suspends. */
++/* Host imports, module "roomette" (js/core/shm.ts). None of them suspends. */
 +/* Offer the device; @req_size is sizeof(struct kwshm_req). < 0: none. */
 +int wasm_driver_shm_init(u32 req_size)
-+	__unkernel_import(wasm_driver_shm_init);
++	__roomette_import(wasm_driver_shm_init);
 +/* Copy the next queued request into @buf (at most @max bytes) and dequeue it; 0: none. */
 +u32 wasm_driver_shm_request(void *buf, u32 max)
-+	__unkernel_import(wasm_driver_shm_request);
++	__roomette_import(wasm_driver_shm_request);
 +/*
 + * Export @id now covers @size bytes in @npages pages, whose linear
 + * addresses are @pages (copied during the call); @gen counts its page
@@ -209,13 +209,13 @@ new file mode 100644
 + */
 +void wasm_driver_shm_attach(u32 id, u32 flags, u32 gen, u64 size,
 +			    const u32 *pages, u32 npages)
-+	__unkernel_import(wasm_driver_shm_attach);
++	__roomette_import(wasm_driver_shm_attach);
 +/* Export @id is gone: the host must drop its pages before returning. */
 +void wasm_driver_shm_detach(u32 id)
-+	__unkernel_import(wasm_driver_shm_detach);
++	__roomette_import(wasm_driver_shm_detach);
 +/* The answer to request @tag: >= 0 as the op says, or -errno. */
 +void wasm_driver_shm_reply(u32 tag, int result)
-+	__unkernel_import(wasm_driver_shm_reply);
++	__roomette_import(wasm_driver_shm_reply);
 +
 +/* Pinned folios covering @size bytes of a file. */
 +struct kwshm_pins {

@@ -53,7 +53,7 @@ diff --git a/net/vmw_vsock/Kconfig b/net/vmw_vsock/Kconfig
  	  will be called vsock_loopback. If unsure, say N.
  
 +config KWVSOCK
-+	tristate "unkernel host transport for Virtual Sockets"
++	tristate "Roomette host transport for Virtual Sockets"
 +	depends on VSOCKETS && WASM
 +	select VIRTIO_VSOCKETS_COMMON
 +	help
@@ -151,35 +151,35 @@ new file mode 100644
 +/* Packets taken per run of the receive work item before it yields. */
 +#define KWVSOCK_RX_BATCH	64
 +
-+/* Host imports, module "unkernel" (js/core/vsock.ts). None of them suspends. */
++/* Host imports, module "roomette" (js/core/vsock.ts). None of them suspends. */
 +/*
 + * Offer the device: the guest's CID and the largest packet (header and
 + * payload) the guest takes. < 0: the host has no vsock device.
 + */
 +int wasm_driver_vsock_init(u32 guest_cid, u32 rx_max)
-+	__unkernel_import(wasm_driver_vsock_init);
++	__roomette_import(wasm_driver_vsock_init);
 +/*
 + * One packet to the host: the 44-byte header at @hdr, @len payload bytes at
 + * @data. The host copies both during the call. 0: taken; -EAGAIN: not now,
 + * the host raises WASM_IRQ_VSOCK once it takes packets again.
 + */
 +int wasm_driver_vsock_send(const void *hdr, const void *data, u32 len)
-+	__unkernel_import(wasm_driver_vsock_send);
++	__roomette_import(wasm_driver_vsock_send);
 +/* Size (header and payload) of the next queued packet, 0 if none. */
 +u32 wasm_driver_vsock_rx_len(void)
-+	__unkernel_import(wasm_driver_vsock_rx_len);
++	__roomette_import(wasm_driver_vsock_rx_len);
 +/*
 + * Copy the next packet into @buf (at most @max bytes) and dequeue it;
 + * returns its size. @buf NULL drops it.
 + */
 +int wasm_driver_vsock_recv(void *buf, u32 max)
-+	__unkernel_import(wasm_driver_vsock_recv);
++	__roomette_import(wasm_driver_vsock_recv);
 +/*
 + * After a snapshot restore: does the new host have this established
 + * connection (the guest's port, the host's port)? 1: keep it; 0: reset it.
 + */
 +int wasm_driver_vsock_keep(u32 guest_port, u32 host_port)
-+	__unkernel_import(wasm_driver_vsock_keep);
++	__roomette_import(wasm_driver_vsock_keep);
 +
 +struct kwvsock {
 +	struct sk_buff_head tx_queue;	/* packets the host has not taken yet */

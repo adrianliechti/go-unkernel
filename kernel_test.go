@@ -23,7 +23,7 @@ func TestBundleUsesHostCPU(t *testing.T) {
 	}
 	for _, name := range []string{"cpu_run", "cpu_x64_run"} {
 		if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
-			return i.Module == "unkernel" && i.Name == name && i.Kind == wasm.KindFunc
+			return i.Module == "roomette" && i.Name == name && i.Kind == wasm.KindFunc
 		}) {
 			t.Fatalf("missing guest CPU import %s", name)
 		}

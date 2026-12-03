@@ -173,11 +173,11 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("roomette: %w", err)
 	}
 	if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
-		return i.Module == "unkernel" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
+		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
 	}) {
 		return errors.New("kernel is missing the host CPU import")
 	}
-	initrd, err := Section(c.Kernel, "unkernel.initrd")
+	initrd, err := Section(c.Kernel, "roomette.initrd")
 	if err != nil {
 		return err
 	}
@@ -305,10 +305,10 @@ func Run(parent context.Context, c Config) error {
 	}
 	defer tier.close()
 	imports := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
-		if module != "unkernel" && module != "wasi_snapshot_preview1" {
+		if module != "roomette" && module != "wasi_snapshot_preview1" {
 			return nil
 		}
-		if module == "unkernel" {
+		if module == "roomette" {
 			switch name {
 			case "cpu_run":
 				return adapt(ft, func(s []uint64) { s[0] = tier.run(uint32(s[0]), uint32(s[1])) })

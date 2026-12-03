@@ -1,11 +1,11 @@
 package a64
 
-// The instructions of ARMv8.1 to ARMv8.6 that interpreter_v86.go and
-// pauth.go run, on an x86-64 host: the ones that code runs often. Pointer
-// authentication's code is always zero here, so an instruction of it leaves
-// a pointer whose bits 55 to 48 are zero as it is, and that is all that
-// translated code looks at; the reference makes the rest. RDM and DotProd
-// are the reference's.
+// The instructions of ARMv8.1 to ARMv8.6 that the interpreter (cpu.go and
+// the exec files, with pauth.go) runs, on an x86-64 host: the ones that
+// code runs often. Pointer authentication's code is always zero here, so an
+// instruction of it leaves a pointer whose bits 55 to 48 are zero as it is,
+// and that is all that translated code looks at; the reference makes the
+// rest. RDM and DotProd are the reference's.
 
 // v86 translates the instructions of the extensions. done says that inst is
 // one of them, or one that the reference has to run; ok and end are then

@@ -12,7 +12,7 @@ err := roomette.Run(ctx, roomette.Config{
 
 ## Install
 
-Roomette requires Go 1.26 or later.
+Roomette requires Go 1.27.4 or later.
 
 ```sh
 go get github.com/adrianliechti/roomette
@@ -114,7 +114,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 ## Disks
 
-The Debian example pins its `debian.erofs` image and SHA-256 in [examples/debian/main.go](examples/debian/main.go), downloads and verifies it on first use, and attaches it read-only as the first disk.
+The Debian example uses the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)). It downloads the image from mola's main branch on first use and attaches it read-only as the first disk.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
@@ -236,19 +236,16 @@ go run ./examples/amd64 /tmp/amd64-asm -V
 
 ## Acknowledgements
 
-Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which showed that Linux could boot as WebAssembly and run unmodified ARM64 programs. Thank you to Pooya Parsa and the unkernel contributors. Roomette's Linux port grew from theirs: many of the patches in [tools/kernel/patches/linux](tools/kernel/patches/linux), the boot scripts and utilities, and parts of the AArch64 interpreter's instruction semantics come from unkernel and keep their authors' notices.
+Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which showed that Linux could boot as WebAssembly and run unmodified ARM64 programs. Thank you to Pooya Parsa and the unkernel contributors. Roomette's Linux port grew from theirs: many of the patches in [tools/kernel/patches/linux](tools/kernel/patches/linux) come from unkernel and keep their authors' notices. Roomette's boot scripts and AArch64 interpreter began from unkernel's and have since been rewritten.
 
-Thank you to Jeremy Su and Pooya Parsa for their x86-64 user-mode work in unkernel ([PR #100](https://github.com/pithings/unkernel/pull/100)). Roomette's mixed-architecture Linux patches and register ABI start from it, and its segment-descriptor handling draws on Jeremy's implementation.
+Thank you to Jeremy Su and Pooya Parsa for their x86-64 user-mode work in unkernel ([PR #100](https://github.com/pithings/unkernel/pull/100)). Roomette's mixed-architecture Linux patches and register ABI start from it, and its segment-descriptor handling began from Jeremy's implementation.
 
 Thank you to Joel Severin for [linux-wasm](https://github.com/joelseverin/linux-wasm), the original Linux port to WebAssembly and its linker work, on which all of this builds.
 
-The Debian example downloads its root file system image from an unkernel release.
-
 ## License
 
-Roomette's own code is licensed under the [MIT License](LICENSE). Files with their own SPDX header keep that license:
+Roomette's own code is licensed under the [MIT License](LICENSE), the whole Go host included. Files with their own SPDX header keep that license:
 
-- **Go host.** The AArch64 interpreter files in `internal/a64` with a GPL-2.0-or-later header, and `internal/x64/segment.go`. They compile into every host binary, so a distributed binary is under the GPL as a whole, including its source requirements. [GPL version 2](bundle/LICENSE)
-- **Embedded kernel.** Linux is GPL-2.0-only with the Linux syscall exception. The CPU adapter, boot scripts and boot utilities are GPL-2.0-or-later. The initramfs includes BusyBox (GPL version 2), and the static boot utility links musl (MIT) and LLVM compiler-rt (Apache-2.0 WITH LLVM-exception).
+- **Embedded kernel.** Linux is GPL-2.0-only with the Linux syscall exception, and the CPU adapter is GPL-2.0-or-later. The initramfs includes BusyBox (GPL version 2); its boot scripts and `kwbox` are Roomette's own. [GPL version 2](bundle/LICENSE)
 
 [Third-party notices](bundle/THIRD-PARTY.md)

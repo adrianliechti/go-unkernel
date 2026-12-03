@@ -44,7 +44,7 @@ diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
  	  If unsure, say N.
  
 +config BLK_DEV_KWBLK
-+	bool "unkernel host-backed block devices"
++	bool "Roomette host-backed block devices"
 +	depends on WASM
 +	help
 +	  Block devices whose I/O is served by the JavaScript host of a
@@ -157,13 +157,13 @@ new file mode 100644
 +	struct kwblk_seg segs[KWBLK_MAX_SEGS];	/* 32 */
 +} __packed;
 +
-+/* Host imports, module "unkernel" (js/core/block.ts). */
++/* Host imports, module "roomette" (js/core/block.ts). */
 +int wasm_driver_block_info(u32 dev, struct kwblk_info *info)
-+	__unkernel_import(wasm_driver_block_info);
++	__roomette_import(wasm_driver_block_info);
 +int wasm_driver_block_submit(struct kwblk_req *req)
-+	__unkernel_import(wasm_driver_block_submit);
++	__roomette_import(wasm_driver_block_submit);
 +struct kwblk_req *wasm_driver_block_reap(void)
-+	__unkernel_import(wasm_driver_block_reap);
++	__roomette_import(wasm_driver_block_reap);
 +
 +struct kwblk_dev {
 +	u32 index;

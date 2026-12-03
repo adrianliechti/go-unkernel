@@ -16,9 +16,9 @@ const module = new WebAssembly.Module(kernel);
 const parts = [kernel];
 const files = [
     ["roomette.guest_arches", Buffer.from("arm64 amd64")],
-    ["unkernel.initrd", readFileSync("base.cpio")],
-    ["unkernel.cmdline", Buffer.from("console=hvc0 rdinit=/init")],
-    ["unkernel.datadisk", readFileSync("datadisk.gz")],
+    ["roomette.initrd", readFileSync("base.cpio")],
+    ["roomette.cmdline", Buffer.from("console=hvc0 rdinit=/init")],
+    ["roomette.datadisk", readFileSync("datadisk.gz")],
 ];
 for (const [name, data] of files) {
     if (!data.length || WebAssembly.Module.customSections(module, name).length) {

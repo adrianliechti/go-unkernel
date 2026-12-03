@@ -1,35 +1,25 @@
 #!/run/kw-lower/bin/busybox sh
-# SPDX-License-Identifier: GPL-2.0-or-later
-# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-# Mount the distro's runtime filesystems and set the hostname and device
-# permissions before its init starts services. The initramfs has already
-# mounted /dev, /proc, /sys, /run, /tmp and /data.
-
+# What a distro's services expect before its init starts them: cgroups,
+# ptys, shared memory, the /dev/fd links, /run/lock, binfmt_misc and the
+# hostname (roomette, unless /etc/hostname names another). /init has mounted
+# /dev, /proc, /sys, /run, /tmp and /data.
 PATH=/run/kw-lower/bin
-m() { mountpoint -q "$2" || mount -t "$1" ${3:+-o "$3"} "$1" "$2"; }
-m cgroup2 /sys/fs/cgroup nosuid,nodev,noexec
+need() { mountpoint -q "$2" || mount -t "$1" -o "$3" "$1" "$2"; }
+need cgroup2 /sys/fs/cgroup nosuid,nodev,noexec
 mkdir -p /dev/pts /dev/shm
-m devpts /dev/pts gid=5,mode=620,ptmxmode=666
-m tmpfs /dev/shm nosuid,nodev,mode=1777
+need devpts /dev/pts gid=5,mode=620,ptmxmode=666
+need tmpfs /dev/shm nosuid,nodev,mode=1777
 [ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
-for f in 0:stdin 1:stdout 2:stderr; do [ -e /dev/${f#*:} ] || ln -s /proc/self/fd/${f%:*} /dev/${f#*:}; done
+[ -e /dev/stdin ] || ln -s /proc/self/fd/0 /dev/stdin
+[ -e /dev/stdout ] || ln -s /proc/self/fd/1 /dev/stdout
+[ -e /dev/stderr ] || ln -s /proc/self/fd/2 /dev/stderr
 mkdir -p -m 1777 /run/lock
-h=
-IFS= read -r h 2>/dev/null < /etc/hostname
-case $h in '' | localhost | localhost.*) h=roomette ;; esac
-hostname "$h"
+b=/proc/sys/fs/binfmt_misc
+[ ! -d $b ] || mountpoint -q $b || mount -t binfmt_misc binfmt_misc $b 2>/dev/null
+host=
+IFS= read -r host 2>/dev/null < /etc/hostname
+case $host in '' | localhost | localhost.*) host=roomette ;; esac
+hostname "$host"
 echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
-d=/proc/sys/fs/binfmt_misc
-if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&
-	[ -x /usr/lib/kw/kwwasi ] && [ ! -e $d/wasi ]; then
-	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:P' > $d/register
-fi
-dev() {
-	g=$1 m=$2
-	shift 2
-	for f; do [ -e "$f" ] && chgrp "$g" "$f" 2>/dev/null && chmod "$m" "$f"; done
-}
-dev input 660 /dev/input/event* /dev/input/mice /dev/input/mouse* /dev/input/js*
-dev audio 660 /dev/dsp* /dev/audio* /dev/mixer* /dev/snd/*
 [ ! -e /dev/fuse ] || chmod 666 /dev/fuse
 exit 0

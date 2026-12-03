@@ -2,18 +2,17 @@
 // shell command in it as root.
 //
 //	go run ./examples/debian
-//	go run ./examples/debian apt-get install -y jq
+//	go run ./examples/debian 'apt-get update && apt-get install -y jq'
 //	go run ./examples/debian 'jq --version && uname -a'
 //
-// The first run downloads debian.erofs (about 80 MB) to the user cache
-// directory, which also keeps the compiled kernel. Changes to the root file
-// system persist there on a data disk.
+// The first run downloads the Debian image of mola
+// (github.com/adrianliechti/mola, about 40 MB) to the user cache directory,
+// which also keeps the compiled kernel. Changes to the root file system
+// persist there on a data disk.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -124,16 +123,16 @@ func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 	return roomette.Disk{File: f, Size: info.Size(), ReadOnly: readOnly}, nil
 }
 
-// This example pins its optional root disk independently of the kernel.
+// debianImage returns the debian.erofs that mola builds for Roomette, which
+// the first run downloads from mola's main branch. Delete the file to fetch
+// the current one.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	const tag = "v0.2.0-261128-df6d726"
-	const digest = "220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9"
-	path := filepath.Join(dir, tag, "debian.erofs")
+	path := filepath.Join(dir, "debian.erofs")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
-	fmt.Fprintln(os.Stderr, "Downloading Debian for", tag)
-	url := "https://github.com/pithings/unkernel/releases/download/" + tag + "/debian.erofs"
+	fmt.Fprintln(os.Stderr, "Downloading Debian from mola")
+	const url = "https://raw.githubusercontent.com/adrianliechti/mola/main/shell/assets/debian.erofs"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -146,15 +145,9 @@ func debianImage(ctx context.Context, dir string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download %s: %s", url, resp.Status)
 	}
-	hash := sha256.New()
 	return path, createFile(path, func(f *os.File) error {
-		if _, err := io.Copy(io.MultiWriter(f, hash), resp.Body); err != nil {
-			return err
-		}
-		if hex.EncodeToString(hash.Sum(nil)) != digest {
-			return fmt.Errorf("debian.erofs does not match the SHA-256 pinned for %s", tag)
-		}
-		return nil
+		_, err := io.Copy(f, resp.Body)
+		return err
 	})
 }
 

@@ -5,11 +5,11 @@
 | Input | Where Roomette maintains it |
 | --- | --- |
 | Linux stable 7.3.7, based on `c75c928bb4af01748aa107d9fb254e7ac79c49a9` | The [Dockerfile](Dockerfile) fetches the pristine commit from kernel.org. [The Linux patch series](patches/linux/series) adds the Wasm architecture port, scheduling and memory changes, and guest devices. [roomette_defconfig](roomette_defconfig) selects the drivers. |
-| LLVM 22.1.8 | The [three linker patches](patches/llvm) provide the linker-script features used by Linux. Clang targets Wasm for the kernel and AArch64 for the boot utilities. Binaryen 133 lowers the kernel's memory and table indices to 32 bits. |
+| LLVM 22.1.8 | The [three linker patches](patches/llvm) provide the linker-script features used by Linux. Clang targets Wasm for the kernel and AArch64 for the boot utility. Binaryen 133 lowers the kernel's memory and table indices to 32 bits. |
 | Guest CPU | [The ABI header](include/kw_emu.h) defines the kernel register and event frames. [The C adapter](cpu.c) calls the Go host. Linux Kbuild names the archive input `KWEMU`. Roomette links `libcpu.a` there. |
 | Boot filesystem and writable disk | [The initramfs recipe](guest/initramfs.sh) installs BusyBox, the ARM64 `kwbox` utility, and [the boot scripts](guest/base). [The disk recipe](datadisk.sh) creates a checked, reproducible ext4 template. [The bundle writer](bundle.mjs) appends both to the linked Wasm. |
 
-The Dockerfile and [download script](fetch-tools.sh) contain the source revisions and target package digests. The compilation, linking, filesystem creation and packaging stages run with `--network=none`. The graphics driver group is disabled because Roomette exposes a serial console, block devices and Ethernet. The ARM64 boot utility links statically with musl and LLVM compiler-rt.
+The Dockerfile and [download script](fetch-tools.sh) contain the source revisions and target package digests. The compilation, linking, filesystem creation and packaging stages run with `--network=none`. The graphics driver group is disabled because Roomette exposes a serial console, block devices and Ethernet. The ARM64 boot utility, `kwbox`, uses no C library: clang and ld.lld build it alone.
 
 ## Updating Linux
 

@@ -169,6 +169,10 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kSSE, size: 4, store: true}, x.MOVD)
 	set(opInfo{kind: kSSE, size: 8, store: true}, x.MOVQ)
 	set(opInfo{kind: kGX, size: 2, store: true}, x.PEXTRW)
+	if !hostDotAsInterpreter {
+		delete(m, x.DPPS)
+		delete(m, x.DPPD)
+	}
 	return m
 }()
 

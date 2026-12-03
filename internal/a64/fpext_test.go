@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/arch/arm64/arm64asm"
 )
 
 // fpExtensionSpace lists instruction words of the encoding groups that the
@@ -234,6 +236,62 @@ func fpValue(r *rand.Rand, size int, kind byte) uint64 {
 	return uint64(r.IntN(2))*f.sign | exp<<f.frac | r.Uint64()&mask(f.frac)
 }
 
+// decodeVector decodes an instruction of floating point or AdvSIMD as
+// x/arch does, or as decodeExtension does where x/arch decodes nothing: its
+// mnemonic and its operands, of which fpInputs looks at the V registers and
+// the size of their elements.
+func decodeVector(i uint32) vectorOp {
+	inst, err := decodeInstruction(i)
+	if err != nil {
+		return decodeExtension(i)
+	}
+	v := vectorOp{word: i, name: inst.Op.String()}
+	for k, arg := range inst.Args {
+		if arg == nil {
+			break
+		}
+		v.args[k] = argOperand(arg)
+	}
+	return v
+}
+
+// argOperand is an operand of x/arch: a register, with the size of its
+// elements, or else an immediate, whose value the tests do not need.
+func argOperand(arg arm64asm.Arg) operand {
+	switch a := arg.(type) {
+	case arm64asm.Reg:
+		// x/arch numbers W0 to WZR, X0 to XZR, then B, H, S, D and Q0 to 31.
+		switch {
+		case a <= arm64asm.WZR:
+			return operand{kind: 'x', reg: uint32(a-arm64asm.W0) & 31, size: 4, count: 1}
+		case a <= arm64asm.XZR:
+			return operand{kind: 'x', reg: uint32(a-arm64asm.X0) & 31, size: 8, count: 1}
+		}
+		for k, first := range []arm64asm.Reg{arm64asm.B0, arm64asm.H0, arm64asm.S0, arm64asm.D0, arm64asm.Q0} {
+			if a >= first && a < first+32 {
+				return operand{kind: 'v', reg: uint32(a - first), size: 1 << k, count: 1}
+			}
+		}
+	case arm64asm.RegisterWithArrangement, arm64asm.RegisterWithArrangementAndIndex:
+		// V<n>.<count><size>, or V<n>.<size>[<index>], perhaps in a list.
+		text := strings.TrimPrefix(arg.String(), "{")
+		reg, shape, _ := strings.Cut(text, ".")
+		n, _ := strconv.Atoi(reg[1:])
+		o := operand{kind: 'v', reg: uint32(n), count: 1}
+		digits := len(shape) - len(strings.TrimLeft(shape, "0123456789"))
+		if digits != 0 {
+			o.count, _ = strconv.Atoi(shape[:digits])
+		}
+		o.size = 1 << strings.IndexByte("BHSDQ", shape[digits])
+		if _, lane, ok := strings.Cut(shape, "["); ok {
+			o.kind = 'l'
+			o.index, _ = strconv.Atoi(strings.TrimSuffix(lane, "]"))
+		}
+		return o
+	}
+	return operand{kind: 'i', count: 1}
+}
+
 // fpInputs says what kind of value each register of a form holds.
 func fpInputs(v vectorOp) (kinds map[uint32][2]int) {
 	kinds = map[uint32][2]int{}
@@ -309,7 +367,9 @@ func TestFPExtensions(t *testing.T) {
 					continue
 				}
 				for lane := 0; lane < 16; lane += kind[0] {
-					writeLane(regs[regV+16*int(reg)+lane:][:kind[0]], fpValue(r, kind[0], byte(kind[1])))
+					var b [8]byte
+					le.PutUint64(b[:], fpValue(r, kind[0], byte(kind[1])))
+					copy(regs[regV+16*int(reg)+lane:][:kind[0]], b[:])
 				}
 			}
 			// RMode, FZ, DN, AHP, FZ16 and FEAT_AFP's FIZ, AH and NEP.

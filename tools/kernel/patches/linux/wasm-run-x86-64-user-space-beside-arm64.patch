@@ -2152,7 +2152,7 @@ new file mode 100644
 +	seq_puts(m, "vendor_id\t: GenuineIntel\n");
 +	seq_puts(m, "cpu family\t: 6\n");
 +	seq_puts(m, "model\t\t: 167\n");
-+	seq_puts(m, "model name\t: unkernel x86-64-v3 CPU\n");
++	seq_puts(m, "model name\t: Roomette x86-64-v3 CPU\n");
 +	seq_puts(m, "stepping\t: 1\n");
 +	seq_puts(m, "cpu MHz\t\t: 3000.000\n");
 +	seq_puts(m, "cache size\t: 16384 KB\n");

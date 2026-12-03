@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 const wasm = new WebAssembly.Module(readFileSync(process.argv[2]));
 const imports = WebAssembly.Module.imports(wasm);
 for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa"]) {
-    if (!imports.some(i => i.module === "unkernel" && i.name === name && i.kind === "function")) {
+    if (!imports.some(i => i.module === "roomette" && i.name === name && i.kind === "function")) {
         throw new Error(`missing Go host import ${name}`);
     }
 }
@@ -18,7 +18,7 @@ if (imports.some(i => i.name.startsWith("wasm_driver_fb_") || i.name.startsWith(
 if (WebAssembly.Module.customSections(wasm, ".modinfo").length) {
     throw new Error("unstripped built-in module metadata in the boot image");
 }
-for (const name of ["unkernel.initrd", "unkernel.datadisk", "unkernel.cmdline"]) {
+for (const name of ["roomette.initrd", "roomette.datadisk", "roomette.cmdline"]) {
     const sections = WebAssembly.Module.customSections(wasm, name);
     if (sections.length !== 1 || !sections[0].byteLength) throw new Error(`missing ${name}`);
 }
