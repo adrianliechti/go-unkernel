@@ -83,6 +83,9 @@ func hostOK() bool { return true }
 
 const noStack = 1 << 52
 
+// keptFlags is for an x86-64 host's exits, which may keep the flags aside.
+func (e *engine) keptFlags(*exitDesc) {}
+
 // unstack forgets the stack's page: something may have changed what it is,
 // or it may no longer be written to without the engine's hearing of it.
 func (e *engine) unstack() { e.st.slot[slotStack] = noStack }

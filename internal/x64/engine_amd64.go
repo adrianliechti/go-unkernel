@@ -32,6 +32,9 @@ const (
 	slotA   // hA as an exit left it: a guest pc, or what remains of an address
 	slotB   // hB
 	slotAux // the target of a call while its return address is pushed
+	// The guest's flags as PUSHFQ leaves them, while the host's are not
+	// all the guest's: translator.fs.
+	slotKeep
 	// The host's addresses of the bytes of the groups (groups.go) that
 	// are open.
 	slotGroup
@@ -189,6 +192,15 @@ func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 		tag = t.wtag
 	}
 	return i, st.slot[slotA] ^ tag, true
+}
+
+// keptFlags gives the guest the flags that translated code kept in
+// slotKeep, for an exit taken while the host's flags were not theirs.
+func (e *engine) keptFlags(d *exitDesc) {
+	if d.kept {
+		f := e.st.slot[slotKeep]
+		e.st.slot[slotFlags] = (f&0xd5|2)<<8 | f>>11&1
+	}
 }
 
 // load gives the state what translated code has there of the task's

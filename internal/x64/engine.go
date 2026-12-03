@@ -162,6 +162,9 @@ type exitDesc struct {
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
 	// not inverted as it is kept between blocks.
 	carry bool
+	// On an x86-64 host: the guest's flags are in slotKeep, and the host's
+	// may have been changed by the translator's own code.
+	kept bool
 }
 
 // An exitTable holds the exits of every block. It grows by whole chunks, so
@@ -1035,6 +1038,7 @@ run:
 			e.stats.Enters++
 			enter(e.entry, rst)
 			d := e.exits.at(st.slot[slotInfo])
+			e.keptFlags(d)
 			last = d
 			if d.kind != xMiss {
 				switch pc = e.pcOf(d); d.kind {
