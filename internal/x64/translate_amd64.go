@@ -22,20 +22,24 @@ type tinst struct {
 // A late stub is code that the block's straight path jumps to: it is
 // emitted after the path.
 type late struct {
-	kind    uint8
-	at      int   // the offset of the jump on the path that leads here
-	k       int   // the block's instructions retired before the stub runs
-	target  int64 // lateTaken, lateChain: where to, from the start of the page
-	off     int   // else: the instruction
-	resume  int   // lateMiss: where the instruction's code starts
-	first   int   // lateRun, lateGroup: the first instruction; lateRun: how many it has,
-	count   int   // and where the block's path goes on after it
-	cont    int
-	size    uint8
-	write   bool
-	align   bool
-	wrapped bool // RAX holds the flags, and hC holds RAX
-	linked  bool // lateChain: the jump already goes to the target's block
+	kind   uint8
+	at     int   // the offset of the jump on the path that leads here
+	k      int   // the block's instructions retired before the stub runs
+	target int64 // lateTaken, lateChain: where to, from the start of the page
+	off    int   // else: the instruction
+	resume int   // lateMiss: where the instruction's code starts
+	first  int   // lateRun, lateGroup: the first instruction; lateRun: how many it has,
+	count  int   // and where the block's path goes on after it
+	cont   int
+	size   uint8
+	write  bool
+	align  bool
+	// lateMiss: hA holds the address less the tag plus size-1, and RCX is
+	// in hC (or, with rcxSlot, in slotRCX): lookup. Else hA holds the
+	// address xored with the tag.
+	lookup, rcxSlot bool
+	wrapped         bool // RAX holds the flags, and hC holds RAX
+	linked          bool // lateChain: the jump already goes to the target's block
 	// Where the guest's flags are on the way here: translator.valid and
 	// translator.whole.
 	valid uint8
@@ -128,22 +132,13 @@ func (t *translator) clobber() {
 	t.valid = 0
 }
 
-// ready makes slotKeep whole where the host's flags are not all the
-// guest's, before code that may exit. It uses hB and, wrapped, leaves
-// the host's flags as they were.
-func (t *translator) ready() {
-	if t.valid != fAll && !t.whole {
-		t.keep()
-	}
-}
-
 // restore makes the host's flags the guest's again: for an instruction that
 // may or may not set them, which leaves the host's as they are otherwise.
 func (t *translator) restore() {
 	if t.valid == fAll {
 		return
 	}
-	t.ready()
+	t.keep()
 	t.ins(0, false, 6, slot(slotKeep), 0xff) // push
 	t.raw(0x9d)                              // popfq
 	t.valid = fAll
@@ -223,7 +218,7 @@ func groupAccess(ti *tinst) access {
 
 // exit emits the way out to the engine through exit d.
 func (t *translator) exit(d exitDesc) int {
-	d.kept = t.valid != fAll
+	d.kept, d.valid = t.valid != fAll, t.valid
 	id := t.e.exits.add(d)
 	t.exits = append(t.exits, id)
 	t.movImm(false, slot(slotInfo), int32(id))
@@ -296,18 +291,22 @@ func (t *translator) unwrap() {
 }
 
 // check turns the guest address in hA into the host's, for an access of
-// size bytes. It uses hB, and changes the flags unless something reads them
-// later: then RAX keeps them meanwhile.
+// size bytes. It uses hB. Where the flags are needed after it, or an
+// instruction may leave them alone, it looks without changing them
+// (lookup), or for an aligned access keeps them in RAX meanwhile. Where
+// they are dead it compares, which changes them, after keeping the guest's
+// in slotKeep (clobber): once for all of a stretch of dead flags.
 func (t *translator) check(ti *tinst, size int, write, align bool) {
-	// An instruction that may leave the flags alone needs the guest's
-	// in the host's after this, dead or not.
-	wrap := (ti.live != 0 || sometimes(ti)) && !t.held
+	needed := ti.live != 0 || sometimes(ti)
+	if needed && !align && !t.held {
+		t.lookup(ti, size, write)
+		return
+	}
+	wrap := needed && !t.held
 	if wrap {
 		t.wrap()
 	}
-	if wrap || t.held {
-		t.ready()
-	} else {
+	if !wrap && !t.held {
 		t.clobber()
 	}
 	t.mov(true, hB, xr(hA))
@@ -334,6 +333,69 @@ func (t *translator) check(ti *tinst, size int, write, align bool) {
 	t.alu(aluAdd, true, hA, xmi(hSt, hB, 0, tlbOff+16))
 	if wrap {
 		t.unwrap()
+	}
+}
+
+// lookup turns the guest address in hA into the host's, for an access of
+// size bytes, and changes no flag. The entry is the one of bits 12 to
+// 11+tlbBits of the address; with tag the address of the entry's page,
+// v = address - tag + size-1 is below 4096 exactly when the access is in
+// that page (emptyTag says why no other address comes out small), and
+// JRCXZ, which reads no flag, tests v>>12. It uses hB, and hC or, where
+// hC is taken, slotRCX for the guest's RCX meanwhile.
+func (t *translator) lookup(ti *tinst, size int, write bool) {
+	tag := int32(tlbOff)
+	if write {
+		tag += 8
+	}
+	inSlot := t.held
+	if inSlot {
+		t.movTo(true, slot(slotRCX), hRCX)
+	} else {
+		t.mov(true, hC, xr(hRCX))
+	}
+	t.rorx(hB, hA, 12+tlbBits) // the bits of the entry's place on top
+	t.movImm32(hRCX, 64-tlbBits)
+	t.shiftx(3, hB, hB, hRCX)
+	t.lea(true, hB, xmi(noReg, hB, 3, 0)) // a quarter of the entry's offset
+	t.mov(true, hRCX, xmi(hSt, hB, 2, tag))
+	t.ins(0, true, 2, xr(hRCX), 0xf7) // not: v is the address plus this plus size
+	t.lea(true, hA, xmi(hA, hRCX, 0, int32(size)))
+	t.movImm32(hRCX, 12)
+	t.shiftx(3, hRCX, hA, hRCX)
+	hit := t.jrcxz()
+	miss := t.jmp()
+	t.bind8(hit)
+	if inSlot {
+		t.mov(true, hRCX, slot(slotRCX))
+	} else {
+		t.mov(true, hRCX, xr(hC))
+	}
+	t.addLate(late{kind: lateMiss, at: miss, k: t.n, off: ti.off, resume: t.resume,
+		size: uint8(size), write: write, lookup: true, rcxSlot: inSlot, wrapped: t.held})
+	t.mov(true, hB, xmi(hSt, hB, 2, tlbOff+16))
+	t.lea(true, hA, xmi(hA, hB, 0, int32(1-size)))
+}
+
+// fromLookup gives the guest its RCX again on the way off a look that
+// missed, and with va the address in hA.
+func (t *translator) fromLookup(l *late, va bool) {
+	if !l.lookup {
+		return
+	}
+	if va {
+		tag := int32(tlbOff)
+		if l.write {
+			tag += 8
+		}
+		t.mov(true, hRCX, xmi(hSt, hB, 2, tag))
+		t.lea(true, hA, xmi(hA, hRCX, 0, 1-int32(l.size)))
+		t.lea(true, hB, xmi(noReg, hB, 2, 0)) // the entry's offset, for the engine
+	}
+	if l.rcxSlot {
+		t.mov(true, hRCX, slot(slotRCX))
+	} else {
+		t.mov(true, hRCX, xr(hC))
 	}
 }
 
@@ -915,7 +977,6 @@ func (t *translator) rep(ti *tinst) {
 		t.addLate(late{kind: lateStep, at: t.jcc(cc), k: t.n, off: ti.off, wrapped: true})
 	}
 	t.wrap()
-	t.ready()
 	// From one element to a page of them.
 	t.lea(true, hB, xm(hRCX, -1))
 	t.aluImm(aluCmp, true, xr(hB), int32(1<<12/size))
@@ -979,7 +1040,6 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 		// that the processor refuses: any other is the interpreter's.
 		t.ea(ti)
 		t.wrap()
-		t.ready()
 		t.held = true
 		t.check(ti, 4, false, false)
 		t.held = false
@@ -1267,6 +1327,16 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 				pg.links = append(pg.links, uint64(id))
 			}
 		case lateMiss:
+			// The engine takes the address from hA.
+			if l.lookup {
+				t.fromLookup(&l, true)
+			} else {
+				tag := int32(tlbOff)
+				if l.write {
+					tag += 8
+				}
+				t.alu(aluXor, true, hA, xmi(hSt, hB, 0, tag))
+			}
 			if l.wrapped {
 				t.unwrap()
 			}
@@ -1275,6 +1345,7 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 		case lateRun:
 			// Each instruction of the run by itself, and then on with
 			// the block's path, unless the run ends the block.
+			t.fromLookup(&l, false)
 			if l.wrapped {
 				t.unwrap()
 			}
@@ -1289,6 +1360,7 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 				le.PutUint32(t.b[at:], uint32(l.cont-at-4))
 			}
 		case lateGroup:
+			t.fromLookup(&l, false)
 			if l.wrapped {
 				t.unwrap()
 			}

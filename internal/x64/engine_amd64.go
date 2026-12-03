@@ -35,6 +35,7 @@ const (
 	// The guest's flags as PUSHFQ leaves them, while the host's are not
 	// all the guest's: translator.fs.
 	slotKeep
+	slotRCX // the guest's RCX during a look at the table that keeps hC
 	// The host's addresses of the bytes of the groups (groups.go) that
 	// are open.
 	slotGroup
@@ -60,10 +61,15 @@ var homeSlot = func() (m [16]opnd) {
 }()
 
 // emptyTag is the tag of entry i of the table while it has no page: the
-// address of a page whose place in the table is another.
+// address of a page whose place in the table is another. The look that
+// leaves the flags alone (lookup) subtracts the tag from an address and
+// adds the access's size less one: what is below 4096 is a hit. Only an
+// address in the tag's page or just below it can come out that small,
+// which with this entry's place takes a tag of the next place: so the empty
+// tag of the first and the last entry is the third page's.
 func emptyTag(i uint64) uint64 {
-	if i == 0 {
-		return 1 << 12
+	if i == 0 || i == tlbSize-1 {
+		return 2 << 12
 	}
 	return 0
 }
@@ -178,29 +184,38 @@ func (e *engine) unstack() {}
 func hostUsable(r *registers) bool { return SupportedISA&isaAVX == 0 || r.xcr0&6 == 6 }
 
 // missAt says which access exit d left for: its place in the table and the
-// guest address. Translated code leaves the place in hB and, in hA, the
-// address xored with the tag that did not match.
+// guest address. Translated code leaves the place in hB and the address in
+// hA.
 func (e *engine) missAt(d *exitDesc) (i, va uint64, ok bool) {
 	st := e.st
 	i = st.slot[slotB] >> 5
 	if i >= tlbSize {
 		return 0, 0, false
 	}
-	t := &st.tlb[i]
-	tag := t.rtag
-	if d.write {
-		tag = t.wtag
-	}
-	return i, st.slot[slotA] ^ tag, true
+	return i, st.slot[slotA], true
 }
 
 // keptFlags gives the guest the flags that translated code kept in
-// slotKeep, for an exit taken while the host's flags were not theirs.
+// slotKeep, for an exit taken while the host's flags were not all theirs:
+// those of d.valid from the host's, the others from slotKeep.
 func (e *engine) keptFlags(d *exitDesc) {
-	if d.kept {
-		f := e.st.slot[slotKeep]
-		e.st.slot[slotFlags] = (f&0xd5|2)<<8 | f>>11&1
+	if !d.kept {
+		return
 	}
+	// slotFlags is as LAHF and SETO leave the flags: AH has SF, ZF, AF, PF
+	// and CF where RFLAGS has them, AL has OF.
+	var m uint64
+	for _, f := range [...]struct {
+		flag uint8
+		bit  uint64
+	}{{fC, 1 << 8}, {fP, 1 << 10}, {fA, 1 << 12}, {fZ, 1 << 14}, {fS, 1 << 15}, {fO, 1}} {
+		if d.valid&f.flag != 0 {
+			m |= f.bit
+		}
+	}
+	k := e.st.slot[slotKeep]
+	kept := (k&0xd5|2)<<8 | k>>11&1
+	e.st.slot[slotFlags] = e.st.slot[slotFlags]&m | kept&^m
 }
 
 // load gives the state what translated code has there of the task's

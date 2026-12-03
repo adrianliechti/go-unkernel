@@ -162,9 +162,10 @@ type exitDesc struct {
 	// On an AArch64 host: the host's carry flag is the guest's as it is,
 	// not inverted as it is kept between blocks.
 	carry bool
-	// On an x86-64 host: the guest's flags are in slotKeep, and the host's
-	// may have been changed by the translator's own code.
-	kept bool
+	// On an x86-64 host: of the guest's flags, valid (fC, fP, ...) are the
+	// host's and the others are in slotKeep, where kept says that any are.
+	kept  bool
+	valid uint8
 }
 
 // An exitTable holds the exits of every block. It grows by whole chunks, so
