@@ -114,7 +114,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 ## Disks
 
-The Debian example pins its `debian.erofs` image and SHA-256 in [examples/debian/main.go](examples/debian/main.go), downloads and verifies it on first use, and attaches it read-only as the first disk.
+The Debian example pins the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds, and its SHA-256, in [examples/debian/main.go](examples/debian/main.go). It downloads and verifies the image on first use, and attaches it read-only as the first disk.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
@@ -241,8 +241,6 @@ Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which
 Thank you to Jeremy Su and Pooya Parsa for their x86-64 user-mode work in unkernel ([PR #100](https://github.com/pithings/unkernel/pull/100)). Roomette's mixed-architecture Linux patches and register ABI start from it, and its segment-descriptor handling began from Jeremy's implementation.
 
 Thank you to Joel Severin for [linux-wasm](https://github.com/joelseverin/linux-wasm), the original Linux port to WebAssembly and its linker work, on which all of this builds.
-
-The Debian example downloads its root file system image from an unkernel release.
 
 ## License
 

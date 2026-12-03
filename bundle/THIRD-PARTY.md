@@ -24,7 +24,3 @@ The initramfs's `/init`, the scripts under `/usr/lib/kw/`, `kw-overlay` and `kwb
 ## Build tools
 
 These run during the kernel build and do not end up in the bundle: LLVM with Roomette's [wasm-ld patches](../tools/kernel/patches/llvm) (Apache-2.0 WITH LLVM-exception), Binaryen (Apache-2.0), and the Kbuild toolchain shim [`llvm-wrapper.py`](../tools/kernel/llvm-wrapper.py), adapted from linux-wasm (GPL-2.0-only).
-
-## Optional downloads
-
-The Debian example downloads `debian.erofs` from an [unkernel release](https://github.com/pithings/unkernel/releases). Its packages keep their own licenses, in `/usr/share/doc/*/copyright` in the guest; the files unkernel adds are listed in `/usr/share/licenses/unkernel`.

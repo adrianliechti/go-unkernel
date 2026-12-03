@@ -2,12 +2,13 @@
 // shell command in it as root.
 //
 //	go run ./examples/debian
-//	go run ./examples/debian apt-get install -y jq
+//	go run ./examples/debian 'apt-get update && apt-get install -y jq'
 //	go run ./examples/debian 'jq --version && uname -a'
 //
-// The first run downloads debian.erofs (about 80 MB) to the user cache
-// directory, which also keeps the compiled kernel. Changes to the root file
-// system persist there on a data disk.
+// The first run downloads the Debian image of mola
+// (github.com/adrianliechti/mola, about 40 MB) to the user cache directory,
+// which also keeps the compiled kernel. Changes to the root file system
+// persist there on a data disk.
 package main
 
 import (
@@ -124,16 +125,18 @@ func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 	return roomette.Disk{File: f, Size: info.Size(), ReadOnly: readOnly}, nil
 }
 
-// This example pins its optional root disk independently of the kernel.
+// This example pins its optional root disk independently of the kernel: the
+// debian.erofs that mola builds for Roomette, at a commit of mola.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	const tag = "v0.2.0-261128-df6d726"
-	const digest = "220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9"
+	const commit = "872f21da6b6ec1b80e5a841038e0f00a6fe26e91"
+	const digest = "8c2f45d821f607d92ce8967e9b4b36d09ec0825ae81ac56ad2de7bcdb80c551b"
+	tag := "mola-" + commit[:12]
 	path := filepath.Join(dir, tag, "debian.erofs")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
 	fmt.Fprintln(os.Stderr, "Downloading Debian for", tag)
-	url := "https://github.com/pithings/unkernel/releases/download/" + tag + "/debian.erofs"
+	url := "https://raw.githubusercontent.com/adrianliechti/mola/" + commit + "/shell/assets/debian.erofs"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
