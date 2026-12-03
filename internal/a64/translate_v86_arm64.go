@@ -1,7 +1,7 @@
 package a64
 
-// The instructions of ARMv8.1 to ARMv8.6 that interpreter_v86.go and
-// pauth.go run, on an AArch64 host.
+// The instructions of ARMv8.1 to ARMv8.6 that the interpreter (cpu.go and
+// the exec files, with pauth.go) runs, on an AArch64 host.
 //
 // What computes on registers alone and the processor has is copied: RDM,
 // DotProd and the flag instructions. Pointer authentication is never: the

@@ -10,24 +10,24 @@ import (
 	"testing"
 )
 
-// A vec is a V register: its bytes from the lowest up.
-type vec [16]byte
+// A v128 is a V register: its bytes from the lowest up.
+type v128 [16]byte
 
-func halves(lo, hi uint64) (v vec) {
+func halves(lo, hi uint64) (v v128) {
 	binary.LittleEndian.PutUint64(v[:], lo)
 	binary.LittleEndian.PutUint64(v[8:], hi)
 	return
 }
 
-func (v vec) lo() uint64     { return binary.LittleEndian.Uint64(v[:]) }
-func (v vec) hi() uint64     { return binary.LittleEndian.Uint64(v[8:]) }
-func (v vec) s(i int) uint32 { return binary.LittleEndian.Uint32(v[4*i:]) }
-func (v vec) h(i int) uint16 { return binary.LittleEndian.Uint16(v[2*i:]) }
-func (v vec) low() vec       { return halves(v.lo(), 0) }
-func words(s ...uint32) vec {
+func (v v128) lo() uint64     { return binary.LittleEndian.Uint64(v[:]) }
+func (v v128) hi() uint64     { return binary.LittleEndian.Uint64(v[8:]) }
+func (v v128) s(i int) uint32 { return binary.LittleEndian.Uint32(v[4*i:]) }
+func (v v128) h(i int) uint16 { return binary.LittleEndian.Uint16(v[2*i:]) }
+func (v v128) low() v128      { return halves(v.lo(), 0) }
+func words(s ...uint32) v128 {
 	return halves(uint64(s[1])<<32|uint64(s[0]), uint64(s[3])<<32|uint64(s[2]))
 }
-func ror(x uint64, n int) uint64 { return bits.RotateLeft64(x, -n) }
+func ror64(x uint64, n int) uint64 { return bits.RotateLeft64(x, -n) }
 
 // TestVectorInstructions runs, one after the other, the AdvSIMD, SHA-512,
 // SHA-3 and checksum instructions that an x86-64 host has to work out, and
@@ -40,15 +40,15 @@ func TestVectorInstructions(t *testing.T) {
 	a := halves(^n.lo(), 0x7700ff0012345678)                 // v3: its low half shares no bit with v1's
 	x1, x2 := uint64(0xa1b2c3d4e5f60718), uint64(0x9d8c7b6a) // x2 is the checksum so far
 
-	big := func(x uint64, r1, r2, r3 int) uint64 { return ror(x, r1) ^ ror(x, r2) ^ ror(x, r3) }
-	small := func(x uint64, r1, r2, shift int) uint64 { return ror(x, r1) ^ ror(x, r2) ^ x>>shift }
-	crc := func(table *crc32.Table, bytes int) vec {
+	big := func(x uint64, r1, r2, r3 int) uint64 { return ror64(x, r1) ^ ror64(x, r2) ^ ror64(x, r3) }
+	small := func(x uint64, r1, r2, shift int) uint64 { return ror64(x, r1) ^ ror64(x, r2) ^ x>>shift }
+	crc := func(table *crc32.Table, bytes int) v128 {
 		var data [8]byte
 		binary.LittleEndian.PutUint64(data[:], x1)
 		return halves(uint64(^crc32.Update(^uint32(x2), table, data[:bytes])), 0)
 	}
 	castagnoli := crc32.MakeTable(crc32.Castagnoli)
-	bytewise := func(f func(i int) byte) (v vec) {
+	bytewise := func(f func(i int) byte) (v v128) {
 		for i := range v {
 			v[i] = f(i)
 		}
@@ -59,7 +59,7 @@ func TestVectorInstructions(t *testing.T) {
 	type test struct {
 		name string
 		inst uint32
-		want vec
+		want v128
 	}
 	const rn, rm, ra = 1 << 5, 2 << 16, 3 << 10
 	const sum = 1<<16 | 2<<5 // w0 from the checksum in w2 and x1
@@ -83,7 +83,7 @@ func TestVectorInstructions(t *testing.T) {
 			words(d.s(0)+n.s(0)*m.s(1), d.s(1)+n.s(1)*m.s(1), d.s(2)+n.s(2)*m.s(1), d.s(3)+n.s(3)*m.s(1))},
 		{"mls v0.2s, v1.2s, v2.s[2]", 0x2f804000 | rm | 1<<11 | rn,
 			words(d.s(0)-n.s(0)*m.s(2), d.s(1)-n.s(1)*m.s(2), 0, 0)},
-		{"mul v0.8h, v1.8h, v2.h[5]", 0x4f408000 | 1<<20 | rm | 1<<11 | rn, func() (v vec) {
+		{"mul v0.8h, v1.8h, v2.h[5]", 0x4f408000 | 1<<20 | rm | 1<<11 | rn, func() (v v128) {
 			for i := range 8 {
 				binary.LittleEndian.PutUint16(v[2*i:], n.h(i)*m.h(5))
 			}
@@ -135,13 +135,13 @@ func TestVectorInstructions(t *testing.T) {
 				halves(d.lo()+small(d.hi(), 1, 8, 7), d.hi()+small(n.lo(), 1, 8, 7))},
 			test{"eor3 v0.16b, v1.16b, v2.16b, v3.16b", 0xce000000 | rm | ra | rn, halves(n.lo()^m.lo()^a.lo(), n.hi()^m.hi()^a.hi())},
 			test{"bcax v0.16b, v1.16b, v2.16b, v3.16b", 0xce200000 | rm | ra | rn, halves(n.lo()^m.lo()&^a.lo(), n.hi()^m.hi()&^a.hi())},
-			test{"rax1 v0.2d, v1.2d, v2.2d", 0xce608c00 | rm | rn, halves(n.lo()^ror(m.lo(), 63), n.hi()^ror(m.hi(), 63))},
-			test{"xar v0.2d, v1.2d, v2.2d, #17", 0xce800000 | rm | 17<<10 | rn, halves(ror(n.lo()^m.lo(), 17), ror(n.hi()^m.hi(), 17))},
+			test{"rax1 v0.2d, v1.2d, v2.2d", 0xce608c00 | rm | rn, halves(n.lo()^ror64(m.lo(), 63), n.hi()^ror64(m.hi(), 63))},
+			test{"xar v0.2d, v1.2d, v2.2d, #17", 0xce800000 | rm | 17<<10 | rn, halves(ror64(n.lo()^m.lo(), 17), ror64(n.hi()^m.hi(), 17))},
 		)
 	}
 
 	mc := newMachine(t)
-	for i, v := range []vec{d, n, m, a, d, halves(math.Float64bits(2.5), 0), halves(math.Float64bits(-2.75), 0)} {
+	for i, v := range []v128{d, n, m, a, d, halves(math.Float64bits(2.5), 0), halves(math.Float64bits(-2.75), 0)} {
 		copy(mc.ram[testRegs+regV+16*i:], v[:])
 	}
 	mc.setReg(1, x1)
@@ -159,7 +159,7 @@ func TestVectorInstructions(t *testing.T) {
 	mc.run(append(code, svc)...)
 	results := mc.ram[mc.phys(dataVA):]
 	for i, c := range tests {
-		if got := vec(results[16*i:][:16]); got != c.want {
+		if got := v128(results[16*i:][:16]); got != c.want {
 			t.Errorf("%s: %x, want %x", c.name, got, c.want)
 		}
 	}

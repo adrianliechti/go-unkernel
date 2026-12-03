@@ -39,7 +39,7 @@ func TestInterpreterEvents(t *testing.T) {
 			le.PutUint64(frame[regPC:], tc.pc)
 			le.PutUint64(c[cpuBudget:], tc.budget)
 			le.PutUint64(c[cpuICount:], 17)
-			le.PutUint32(m.ram[irq:], uint32(bool64(tc.pending)))
+			le.PutUint32(m.ram[irq:], uint32(bit(tc.pending)))
 			event := ref.Run(testCPU, testRegs, tc.budget)
 			if event != tc.event || le.Uint32(c[40:]) != uint32(tc.event) || le.Uint32(c[44:]) != uint32(tc.access) || le.Uint64(c[48:]) != tc.addr {
 				t.Fatalf("event %d, details %x", event, c[40:64])
