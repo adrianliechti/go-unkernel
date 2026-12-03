@@ -236,7 +236,7 @@ go run ./examples/amd64 /tmp/amd64-asm -V
 
 ## Acknowledgements
 
-Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which showed that Linux could boot as WebAssembly and run unmodified ARM64 programs. Thank you to Pooya Parsa and the unkernel contributors. Roomette's Linux port grew from theirs: many of the patches in [tools/kernel/patches/linux](tools/kernel/patches/linux) and the boot scripts and utilities come from unkernel and keep their authors' notices. Roomette's AArch64 interpreter began from unkernel's emulator and has since been rewritten.
+Roomette was inspired by [unkernel](https://github.com/pithings/unkernel), which showed that Linux could boot as WebAssembly and run unmodified ARM64 programs. Thank you to Pooya Parsa and the unkernel contributors. Roomette's Linux port grew from theirs: many of the patches in [tools/kernel/patches/linux](tools/kernel/patches/linux) come from unkernel and keep their authors' notices. Roomette's boot scripts and AArch64 interpreter began from unkernel's and have since been rewritten.
 
 Thank you to Jeremy Su and Pooya Parsa for their x86-64 user-mode work in unkernel ([PR #100](https://github.com/pithings/unkernel/pull/100)). Roomette's mixed-architecture Linux patches and register ABI start from it, and its segment-descriptor handling began from Jeremy's implementation.
 
@@ -248,6 +248,6 @@ The Debian example downloads its root file system image from an unkernel release
 
 Roomette's own code is licensed under the [MIT License](LICENSE), the whole Go host included. Files with their own SPDX header keep that license:
 
-- **Embedded kernel.** Linux is GPL-2.0-only with the Linux syscall exception. The CPU adapter, boot scripts and boot utilities are GPL-2.0-or-later. The initramfs includes BusyBox (GPL version 2), and the static boot utility links musl (MIT) and LLVM compiler-rt (Apache-2.0 WITH LLVM-exception). [GPL version 2](bundle/LICENSE)
+- **Embedded kernel.** Linux is GPL-2.0-only with the Linux syscall exception, and the CPU adapter is GPL-2.0-or-later. The initramfs includes BusyBox (GPL version 2); its boot scripts and `kwbox` are Roomette's own. [GPL version 2](bundle/LICENSE)
 
 [Third-party notices](bundle/THIRD-PARTY.md)

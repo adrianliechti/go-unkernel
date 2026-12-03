@@ -17,12 +17,9 @@ The GPL parts below are under [GPL version 2](LICENSE), or a later version where
 - **Linux** 7.3, GPL-2.0-only with the Linux syscall exception: the stable tag from kernel.org with Roomette's [patch series](../tools/kernel/patches/linux/series). The `arch/wasm` port grew from linux-wasm and was developed further in unkernel by Pooya Parsa, Jeremy Su and contributors; each patch keeps its author. [Linux licensing rules](https://docs.kernel.org/process/license-rules.html)
 - **CPU ABI and adapter** — [`kw_emu.h`](../tools/kernel/include/kw_emu.h), from unkernel, and [`cpu.c`](../tools/kernel/cpu.c), both GPL-2.0-or-later.
 - **Kernel configuration** — [`roomette_defconfig`](../tools/kernel/roomette_defconfig), GPL-2.0-only, adapted from unkernel's `kw_defconfig`.
-- **Boot scripts and utilities** — `/init`, `kwbox`, `kw-overlay` and the scripts under `/usr/lib/kw/`, from [tools/kernel/guest](../tools/kernel/guest), GPL-2.0-or-later, adapted from unkernel; Copyright (C) 2026 Pooya Parsa. Their notice ships in the guest at `/usr/share/licenses/unkernel`.
 - **BusyBox** 1.37, GPL version 2: Alpine Linux's `busybox-static` package. [Alpine recipe and patches](https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox) · [busybox.net](https://busybox.net)
-- **musl**, MIT, statically linked into `kwbox`. [Copyright notice](../tools/kernel/guest/licenses/musl-COPYRIGHT)
-- **LLVM compiler-rt**, Apache-2.0 WITH LLVM-exception, statically linked into `kwbox`. [License](../tools/kernel/guest/licenses/compiler-rt-LICENSE.txt)
 
-The musl and compiler-rt notices also ship in the guest under `/usr/share/licenses/roomette/`.
+The initramfs's `/init`, the scripts under `/usr/lib/kw/`, `kw-overlay` and `kwbox` ([tools/kernel/guest](../tools/kernel/guest)) are Roomette's own, under MIT.
 
 ## Build tools
 
