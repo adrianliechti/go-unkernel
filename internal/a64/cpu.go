@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 import (
@@ -66,6 +64,10 @@ type tlbLine struct{ vpn, ppn, perms uint64 }
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	return &Interpreter{mmu: pageTables{ram: ram}, fast: fast, isa: SupportedISA, monitor: noPage}
 }
+
+// SetMirror makes ram a copy of memory elsewhere that m keeps current
+// (Mirror): in a browser, where the guest's memory is not Go's.
+func (s *Interpreter) SetMirror(m *Mirror) { s.mmu.mirror = m }
 
 // SetForeign names the function that hears of stores into pages which
 // another translator, of another instruction set, may have code from. Such a
@@ -139,12 +141,19 @@ const (
 // count, fills in the event and returns its kind.
 func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 	ram := s.mmu.ram
+	if m := s.mmu.mirror; m != nil {
+		m.Touch(uint64(cpu), 64, true)
+		m.Touch(uint64(frame), regsFrame, true)
+	}
 	c := ram[cpu:][:64]
 	s.r = (*registers)(unsafe.Pointer(&ram[frame:][:regsFrame][0]))
 	s.SetAddressSpace(le.Uint64(c[cpuPhysBase:]), le.Uint64(c[cpuPGD:]))
 	budget := le.Uint64(c[cpuBudget:])
 	s.count = le.Uint64(c[cpuICount:])
 	irq := le.Uint64(c[cpuIRQ:])
+	if irq != 0 && s.mmu.mirror != nil {
+		s.mmu.mirror.Touch(irq, 4, false)
+	}
 	left := min(budget, limit)
 	var n uint64
 	for {
@@ -229,6 +238,9 @@ func (s *Interpreter) UserPage(va uint64, access uint32) []byte {
 	}
 	page := s.mmu.pageBytes(line.ppn)
 	if access == accWrite {
+		if m := s.mmu.mirror; m != nil {
+			m.touch(s.mmu.physBase>>12+line.ppn, true)
+		}
 		if s.fast != nil {
 			if pg := s.fast.pages[line.ppn]; pg != nil {
 				s.fast.loosen(pg)

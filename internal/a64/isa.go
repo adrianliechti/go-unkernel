@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 // Optional features beyond ARMv8.0 with FP and AdvSIMD: the KW_ISA_* bits of

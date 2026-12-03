@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 // The floating-point extensions of ARMv8.2 to ARMv8.6 that x/arch does not

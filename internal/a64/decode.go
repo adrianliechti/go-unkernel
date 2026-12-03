@@ -1,5 +1,3 @@
-//go:build arm64 || amd64
-
 package a64
 
 // memOp describes a load or store that the translator handles.

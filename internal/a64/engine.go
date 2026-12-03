@@ -14,23 +14,6 @@ import (
 	"github.com/adrianliechti/roomette/internal/jitmem"
 )
 
-// Offsets in struct kw_cpu and struct kw_regs (kw_emu.h).
-const (
-	cpuPhysBase = 0
-	cpuPGD      = 8
-	cpuBudget   = 24
-	cpuICount   = 32
-
-	regSP     = 248
-	regPC     = 256
-	regNZCV   = 264
-	regFPCR   = 268
-	regFPSR   = 272
-	regPSTATE = 276
-	regTPIDR  = 280
-	regV      = 288
-)
-
 // fpcrMask is what of the guest's FPCR reaches the host's: the rounding
 // mode, flush to zero (FZ, and FZ16 for half precision), default NaN, the
 // alternative half precision and FEAT_AFP's FIZ, AH and NEP. No trap is
@@ -88,8 +71,6 @@ func slotOff(slot int) int64 { return -8 * int64(32-slot) }
 // A tlbEntry translates the guest page tag for reads and for writes: the
 // host address is the guest address plus add. An empty half has tag noPage.
 type tlbEntry struct{ rtag, radd, wtag, wadd uint64 }
-
-const noPage = ^uint64(0)
 
 // noTag says whether tag, in the table entry that guest page vpn has, is
 // that of no page: noPage, or the zero of an entry that nothing was put in
@@ -248,18 +229,6 @@ const (
 	xStep          // the instruction at pc is the reference's
 	xEvent         // the kernel gets event inst, with pc as the guest's
 	xICache        // the guest invalidated the instruction cache at the address in slotAux; continue at pc
-)
-
-// Events of kw_run (enum kw_event_kind) that the engine reports itself, and
-// where struct kw_cpu keeps the last event's details.
-const (
-	evBudget  = 0
-	evSyscall = 1
-	evFault   = 2
-	cpuEvent  = 40
-
-	accessRead  = 0
-	accessWrite = 1
 )
 
 type exitDesc struct {
@@ -484,73 +453,6 @@ func (e *Engine) Flush(start, end uint64) {
 	}
 }
 
-// Both guest execution paths walk the same Linux-owned four-level tables.
-type pageTables struct {
-	ram           []byte
-	physBase, pgd uint64
-}
-
-func (e *pageTables) u64(addr uint64) uint64 { return binary.LittleEndian.Uint64(e.ram[addr:]) }
-
-const (
-	pteV = 1 << iota
-	pteR
-	pteW
-	pteX
-	pteU
-	pteG
-	pteA
-	pteD
-)
-
-// walk translates a guest address for an access that the page tables allow
-// as they are. Whatever it refuses, the reference decides.
-func (e *pageTables) walk(va uint64, need uint64) (ppn uint64, ok bool) {
-	ppn, how := e.walkHow(va, need)
-	return ppn, how == walkOK
-}
-
-// How a walk ended.
-const (
-	walkOK    = iota
-	walkFault // no page, or one that does not allow the access: a page fault, plainly
-	walkOdd   // anything else, which the reference judges
-)
-
-// walkHow is walk, and says of an address that it does not translate
-// whether that is the page fault that the kernel expects to mend: an entry
-// that is not valid, or a page without what the access needs.
-func (e *pageTables) walkHow(va uint64, need uint64) (ppn uint64, how int) {
-	if va>>48 != 0 || len(e.ram) < 4096 {
-		return 0, walkOdd
-	}
-	table := e.pgd
-	for level := 3; ; level-- {
-		at := e.physBase + table + (va>>(12+9*uint(level))&511)*8
-		if at < e.physBase || at > uint64(len(e.ram))-8 {
-			return 0, walkOdd
-		}
-		pte := e.u64(at)
-		if pte&pteV == 0 {
-			return 0, walkFault
-		}
-		ppn = pte >> 10 & (1<<44 - 1)
-		if level == 0 {
-			switch {
-			case e.physBase > uint64(len(e.ram))-4096 || ppn<<12 > uint64(len(e.ram))-4096-e.physBase:
-				return 0, walkOdd
-			case pte&need != need || pte&(pteR|pteW) == pteW:
-				return 0, walkFault
-			}
-			return ppn, walkOK
-		}
-		if pte&(pteR|pteW|pteX) != 0 {
-			return 0, walkOdd
-		}
-		table = ppn << 12
-	}
-}
-
 // exec translates the page of a guest pc. fresh says that the mapping was
 // read now, so that the page's blocks have to be compared with its contents
 // before they run.
@@ -580,10 +482,6 @@ func (e *Engine) xput(vpn, ppn uint64) {
 		e.ranUsed = append(e.ranUsed, uint16(word))
 	}
 	e.ran[word] |= bit
-}
-
-func (e *pageTables) pageBytes(ppn uint64) []byte {
-	return e.ram[e.physBase+ppn<<12:][:1<<12]
 }
 
 // notePage starts to track a physical page as code. Guest stores must not
@@ -856,19 +754,6 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	}
 	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.physBase+ppn<<12-vpn<<12
 	return true
-}
-
-// exclKey is what the monitor holds for size bytes at va.
-func exclKey(va uint64, size uint8) uint64 {
-	switch size {
-	case 2:
-		return va | 1<<60
-	case 4:
-		return va | 1<<61
-	case 8:
-		return va | 3<<60
-	}
-	return va
 }
 
 // Run executes guest code from regs until an instruction is the reference's

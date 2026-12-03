@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
@@ -304,9 +305,38 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest CPU: %w", err)
 	}
 	defer tier.close()
+	var mt *mirrorTier
+	if os.Getenv("ROOMETTE_MIRROR") == "1" {
+		mt = newMirrorTier(mem)
+	}
 	imports := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
 		if module != "roomette" && module != "wasi_snapshot_preview1" {
 			return nil
+		}
+		if module == "roomette" && mt != nil && strings.HasPrefix(name, "cpu_") {
+			g := mt.cpu
+			return adapt(ft, func(s []uint64) {
+				mt.call(func() {
+					switch name {
+					case "cpu_run":
+						s[0] = uint64(g.Run(uint32(s[0]), uint32(s[1])))
+					case "cpu_x64_run":
+						s[0] = uint64(g.RunX64(uint32(s[0]), uint32(s[1])))
+					case "cpu_x64_isa_supported":
+						s[0] = g.X64ISA()
+					case "cpu_x64_set_isa":
+						s[0] = g.SetX64ISA(s[1])
+					case "cpu_x64_load_segment":
+						s[0] = g.LoadSegment(uint32(s[0]), uint32(s[1]), uint32(s[2]))
+					case "cpu_flush":
+						g.Flush(s[1], s[2])
+					case "cpu_clear":
+						g.Clear()
+					case "cpu_set_isa":
+						s[0] = g.SetISA(s[1])
+					}
+				})
+			})
 		}
 		if module == "roomette" {
 			switch name {

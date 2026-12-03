@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 // Floating point, scalar and AdvSIMD, on the arithmetic of softfloat.go.
