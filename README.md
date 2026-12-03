@@ -12,7 +12,7 @@ err := roomette.Run(ctx, roomette.Config{
 
 ## Install
 
-Roomette requires Go 1.26 or later.
+Roomette requires Go 1.27.4 or later.
 
 ```sh
 go get github.com/adrianliechti/roomette
