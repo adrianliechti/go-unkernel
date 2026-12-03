@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Roomette in the browser</title>
+<style>
+  body { background: #101214; color: #d8dadc; font: 14px/1.35 ui-monospace, Menlo, Consolas, monospace; margin: 0; }
+  header { padding: .6em 1em; background: #1b1e21; color: #9aa0a6; }
+  #screen { margin: 0; padding: 1em; white-space: pre-wrap; word-break: break-all; min-height: 80vh; outline: none; }
+  #screen::after { content: "\2588"; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+<header>Linux on Roomette, in this page: the kernel runs on the browser's WebAssembly engine, the guest's ARM64 code on Go compiled to WebAssembly. <span id="status">Starting…</span></header>
+<pre id="screen" tabindex="0"></pre>
+<script src="main.js"></script>
+</html>
