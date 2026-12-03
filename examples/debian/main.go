@@ -13,8 +13,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -125,18 +123,16 @@ func openDisk(path string, readOnly bool) (roomette.Disk, error) {
 	return roomette.Disk{File: f, Size: info.Size(), ReadOnly: readOnly}, nil
 }
 
-// This example pins its optional root disk independently of the kernel: the
-// debian.erofs that mola builds for Roomette, at a commit of mola.
+// debianImage returns the debian.erofs that mola builds for Roomette, which
+// the first run downloads from mola's main branch. Delete the file to fetch
+// the current one.
 func debianImage(ctx context.Context, dir string) (string, error) {
-	const commit = "872f21da6b6ec1b80e5a841038e0f00a6fe26e91"
-	const digest = "8c2f45d821f607d92ce8967e9b4b36d09ec0825ae81ac56ad2de7bcdb80c551b"
-	tag := "mola-" + commit[:12]
-	path := filepath.Join(dir, tag, "debian.erofs")
+	path := filepath.Join(dir, "debian.erofs")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
-	fmt.Fprintln(os.Stderr, "Downloading Debian for", tag)
-	url := "https://raw.githubusercontent.com/adrianliechti/mola/" + commit + "/shell/assets/debian.erofs"
+	fmt.Fprintln(os.Stderr, "Downloading Debian from mola")
+	const url = "https://raw.githubusercontent.com/adrianliechti/mola/main/shell/assets/debian.erofs"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
@@ -149,15 +145,9 @@ func debianImage(ctx context.Context, dir string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download %s: %s", url, resp.Status)
 	}
-	hash := sha256.New()
 	return path, createFile(path, func(f *os.File) error {
-		if _, err := io.Copy(io.MultiWriter(f, hash), resp.Body); err != nil {
-			return err
-		}
-		if hex.EncodeToString(hash.Sum(nil)) != digest {
-			return fmt.Errorf("debian.erofs does not match the SHA-256 pinned for %s", tag)
-		}
-		return nil
+		_, err := io.Copy(f, resp.Body)
+		return err
 	})
 }
 

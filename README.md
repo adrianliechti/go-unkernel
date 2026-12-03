@@ -114,7 +114,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 ## Disks
 
-The Debian example pins the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds, and its SHA-256, in [examples/debian/main.go](examples/debian/main.go). It downloads and verifies the image on first use, and attaches it read-only as the first disk.
+The Debian example uses the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)). It downloads the image from mola's main branch on first use and attaches it read-only as the first disk.
 
 The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
