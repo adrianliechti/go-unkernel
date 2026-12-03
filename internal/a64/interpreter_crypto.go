@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// SHA instruction semantics adapted from unkernel, Copyright (C) 2026 Pooya Parsa.
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
 //go:build amd64 || arm64
 
 package a64

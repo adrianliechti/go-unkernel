@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Copyright (C) 2026 Pooya Parsa
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # /etc/profile.d/kw-path.sh (the kw layer, every distro): /run/kw/bin first
 # on PATH, for the commands the host provides (links to kwcmd, there only
 # while the host has commands), then ~/.local/bin,

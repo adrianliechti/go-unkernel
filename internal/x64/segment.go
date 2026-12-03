@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Linux user segment descriptors adapted from unkernel, Copyright (C) 2026 Jeremy Su.
+// Copyright (C) 2026 Jeremy Su
+
 package x64
 
 func (c *CPU) LoadSegment(frame, seg, selector uint32) uint64 {

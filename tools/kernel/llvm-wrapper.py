@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-# Kbuild toolchain shim for the wasm kernel (unkernel). Derived from
-# linux-wasm's tools/fake-llvm/llvm-wrapper.py (joelseverin/linux-wasm, whose
-# own code is GPL-2.0-only). Differences: single
-# instance + JSPI, so no shared memory or atomics; quiet unless
-# LLVM_WRAPPER_VERBOSE is set.
+# Kbuild toolchain shim for the Wasm kernel, adapted from Joel Severin's
+# linux-wasm (tools/fake-llvm/llvm-wrapper.py). Differences: one instance and
+# JSPI, so no shared memory or atomics; quiet unless LLVM_WRAPPER_VERBOSE is set.
 import sys
 import os
 from pathlib import Path
