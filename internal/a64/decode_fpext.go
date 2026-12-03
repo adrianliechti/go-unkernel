@@ -40,27 +40,6 @@ func halfImm(imm8 uint32) uint64 {
 	return sign<<15 | (b6^1)<<14 | b6*3<<12 | low<<6
 }
 
-// The names of the forms that decodeExtension picks by a field. They are
-// tables of the package, not of the function, and pick takes the place of
-// an array of two: Go 1.26 on arm64 can give a local array's stack slot to
-// a temporary of the call that reads an element of it, before the read
-// (its merging of stack slots, cmd/compile -d=mergelocals).
-var (
-	fp16OneSource   = [16]string{0: "FMOV", 1: "FABS", 2: "FNEG", 3: "FSQRT", 8: "FRINTN", 9: "FRINTP", 10: "FRINTM", 11: "FRINTZ", 12: "FRINTA", 14: "FRINTX", 15: "FRINTI"}
-	fp16TwoSource   = [...]string{"FMUL", "FDIV", "FADD", "FSUB", "FMAX", "FMIN", "FMAXNM", "FMINNM", "FNMUL"}
-	fp16ThreeSource = [...]string{"FMADD", "FMSUB", "FNMADD", "FNMSUB"}
-	frintScalar     = [...]string{"FRINT32Z", "FRINT32X", "FRINT64Z", "FRINT64X"}
-	frintVector     = [...]string{"FRINT32Z", "FRINT64Z", "FRINT32X", "FRINT64X"}
-)
-
-// pick is a when k is 0 and b when it is 1.
-func pick(k uint32, a, b string) string {
-	if k == 0 {
-		return a
-	}
-	return b
-}
-
 // decodeExtension decodes an instruction of the extensions, and gives one
 // without a name for any other word, allocated or not.
 func decodeExtension(i uint32) (v vectorOp) {
@@ -82,8 +61,9 @@ func decodeExtension(i uint32) (v vectorOp) {
 	switch {
 	// Scalar floating point of half precision: ftype 11.
 	case i&0xffe07c00 == 0x1ee04000: // one source
-		if c := i >> 15 & 0x3f; c < 16 && fp16OneSource[c] != "" {
-			return op(isaFP16, fp16OneSource[c], h(rd), h(rn))
+		names := [16]string{0: "FMOV", 1: "FABS", 2: "FNEG", 3: "FSQRT", 8: "FRINTN", 9: "FRINTP", 10: "FRINTM", 11: "FRINTZ", 12: "FRINTA", 14: "FRINTX", 15: "FRINTI"}
+		if c := i >> 15 & 0x3f; c < 16 && names[c] != "" {
+			return op(isaFP16, names[c], h(rd), h(rn))
 		}
 	case i&0xffe0fc07 == 0x1ee02000: // fcmp, fcmpe
 		name := "FCMP"
@@ -105,13 +85,15 @@ func decodeExtension(i uint32) (v vectorOp) {
 		}
 		return op(isaFP16, name, h(rn), h(rm))
 	case i&0xffe00c00 == 0x1ee00800: // two sources
-		if c := i >> 12 & 15; c < uint32(len(fp16TwoSource)) {
-			return op(isaFP16, fp16TwoSource[c], h(rd), h(rn), h(rm))
+		names := [...]string{"FMUL", "FDIV", "FADD", "FSUB", "FMAX", "FMIN", "FMAXNM", "FMINNM", "FNMUL"}
+		if c := i >> 12 & 15; c < uint32(len(names)) {
+			return op(isaFP16, names[c], h(rd), h(rn), h(rm))
 		}
 	case i&0xffe00c00 == 0x1ee00c00:
 		return op(isaFP16, "FCSEL", h(rd), h(rn), h(rm))
 	case i&0xffc00000 == 0x1fc00000: // three sources
-		return op(isaFP16, fp16ThreeSource[i>>20&2|i>>15&1], h(rd), h(rn), h(rm), h(i>>10&31))
+		names := [...]string{"FMADD", "FMSUB", "FNMADD", "FNMSUB"}
+		return op(isaFP16, names[i>>20&2|i>>15&1], h(rd), h(rn), h(rm), h(i>>10&31))
 	case i&0x7fe0fc00 == 0x1ee00000: // between half precision and a general register
 		sf := i >> 31
 		rmode, c := i>>19&3, i>>16&7
@@ -150,7 +132,8 @@ func decodeExtension(i uint32) (v vectorOp) {
 		return op(isaJSCVT, "FJCVTZS", generalReg(rd, 0), scalarV(rn, 8))
 	case i&0xffbe7c00 == 0x1e284000: // frint32z, frint32x, frint64z, frint64x
 		size := 4 << (i >> 22 & 1)
-		return op(isaFRINTTS, frintScalar[i>>15&3], scalarV(rd, size), scalarV(rn, size))
+		names := [...]string{"FRINT32Z", "FRINT32X", "FRINT64Z", "FRINT64X"}
+		return op(isaFRINTTS, names[i>>15&3], scalarV(rd, size), scalarV(rn, size))
 	case i&0xfffffc00 == 0x1e634000:
 		return op(isaBF16, "BFCVT", h(rd), scalarV(rn, 4))
 
@@ -202,18 +185,18 @@ func decodeExtension(i uint32) (v vectorOp) {
 		pair := operand{kind: 'v', reg: rn, size: 2, count: 2}
 		switch c, a := i>>12&31, i>>23&1; {
 		case c == 12:
-			return op(isaFP16, pick(a, "FMAXNMP", "FMINNMP"), h(rd), pair)
+			return op(isaFP16, [2]string{"FMAXNMP", "FMINNMP"}[a], h(rd), pair)
 		case c == 13 && a == 0:
 			return op(isaFP16, "FADDP", h(rd), pair)
 		case c == 15:
-			return op(isaFP16, pick(a, "FMAXP", "FMINP"), h(rd), pair)
+			return op(isaFP16, [2]string{"FMAXP", "FMINP"}[a], h(rd), pair)
 		}
 	case i&0xbf7e0c00 == 0x0e300800: // across the elements
 		switch c, a := i>>12&31, i>>23&1; c {
 		case 12:
-			return op(isaFP16, pick(a, "FMAXNMV", "FMINNMV"), h(rd), hv(rn))
+			return op(isaFP16, [2]string{"FMAXNMV", "FMINNMV"}[a], h(rd), hv(rn))
 		case 15:
-			return op(isaFP16, pick(a, "FMAXV", "FMINV"), h(rd), hv(rn))
+			return op(isaFP16, [2]string{"FMAXV", "FMINV"}[a], h(rd), hv(rn))
 		}
 	case i&0xdf000400 == 0x5f000000 && i>>22&3 == 0: // by an element, scalar
 		switch c := i >> 12 & 15; {
@@ -238,7 +221,7 @@ func decodeExtension(i uint32) (v vectorOp) {
 		case u == 0 && c == 15 && size == 1: // the index is that of a pair
 			return op(isaBF16, "BFDOT", lanesV(rd, 4, q), hv(rn), elemV(rm, 4, hb<<1|l))
 		case u == 0 && c == 15 && size == 3:
-			return op(isaBF16, pick(q, "BFMLALB", "BFMLALT"), lanesV(rd, 4, 1), lanesV(rn, 2, 1), elemV(rm&15, 2, hlm))
+			return op(isaBF16, [2]string{"BFMLALB", "BFMLALT"}[q], lanesV(rd, 4, 1), lanesV(rn, 2, 1), elemV(rm&15, 2, hlm))
 		}
 	case i&0xbff8fc00 == 0x0f00fc00: // fmov of a constant to every element
 		return op(isaFP16, "FMOV", hv(rd), immediate(halfImm(i>>16&7<<5|i>>5&31)))
@@ -251,9 +234,9 @@ func decodeExtension(i uint32) (v vectorOp) {
 		fbits := immediate(uint64(16 - i>>16&15))
 		switch i >> 11 & 31 {
 		case 0x1c:
-			return op(isaFP16, pick(u, "SCVTF", "UCVTF"), d, n, fbits)
+			return op(isaFP16, [2]string{"SCVTF", "UCVTF"}[u], d, n, fbits)
 		case 0x1f:
-			return op(isaFP16, pick(u, "FCVTZS", "FCVTZU"), d, n, fbits)
+			return op(isaFP16, [2]string{"FCVTZS", "FCVTZU"}[u], d, n, fbits)
 		}
 
 	// The other extensions of AdvSIMD.
@@ -274,17 +257,18 @@ func decodeExtension(i uint32) (v vectorOp) {
 		case u == 1 && size == 1 && c == 13 && q == 1:
 			return op(isaBF16, "BFMMLA", lanesV(rd, 4, 1), hv(rn), hv(rm))
 		case u == 1 && size == 3 && c == 15:
-			return op(isaBF16, pick(q, "BFMLALB", "BFMLALT"), lanesV(rd, 4, 1), lanesV(rn, 2, 1), lanesV(rm, 2, 1))
+			return op(isaBF16, [2]string{"BFMLALB", "BFMLALT"}[q], lanesV(rd, 4, 1), lanesV(rn, 2, 1), lanesV(rm, 2, 1))
 		}
 	case i&0xbf60fc00 == 0x0e20ec00: // fmlal, fmlsl
-		return op(isaFHM|isaFP16, pick(i>>23&1, "FMLAL", "FMLSL"), lanesV(rd, 4, q), hh(rn), hh(rm))
+		return op(isaFHM|isaFP16, [2]string{"FMLAL", "FMLSL"}[i>>23&1], lanesV(rd, 4, q), hh(rn), hh(rm))
 	case i&0xbf60fc00 == 0x2e20cc00: // fmlal2, fmlsl2
-		return op(isaFHM|isaFP16, pick(i>>23&1, "FMLAL2", "FMLSL2"), lanesV(rd, 4, q), hh(rn), hh(rm))
+		return op(isaFHM|isaFP16, [2]string{"FMLAL2", "FMLSL2"}[i>>23&1], lanesV(rd, 4, q), hh(rn), hh(rm))
 	case i&0xbffffc00 == 0x0ea16800:
-		return op(isaBF16, pick(q, "BFCVTN", "BFCVTN2"), lanesV(rd, 2, q), lanesV(rn, 4, 1))
+		return op(isaBF16, [2]string{"BFCVTN", "BFCVTN2"}[q], lanesV(rd, 2, q), lanesV(rn, 4, 1))
 	case i&0x9fbfec00 == 0x0e21e800 && !(i>>22&1 == 1 && q == 0): // frint32z and its kin
 		size := 4 << (i >> 22 & 1)
-		return op(isaFRINTTS, frintVector[u<<1|i>>12&1], lanesV(rd, size, q), lanesV(rn, size, q))
+		names := [...]string{"FRINT32Z", "FRINT64Z", "FRINT32X", "FRINT64X"}
+		return op(isaFRINTTS, names[u<<1|i>>12&1], lanesV(rd, size, q), lanesV(rn, size, q))
 	}
 	return vectorOp{word: i}
 }
