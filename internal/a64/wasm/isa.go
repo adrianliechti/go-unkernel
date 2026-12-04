@@ -7,7 +7,10 @@ import (
 
 // ISA is AArch64 for the JIT of internal/wasm: the translator to
 // WebAssembly and the interpreter for what it leaves.
-type ISA struct{ ref *a64.Interpreter }
+type ISA struct {
+	ref  *a64.Interpreter
+	feat wasm.Features
+}
 
 // NewISA makes the architecture for a JIT whose interpreter is ref. The
 // JIT has to hear of the interpreter's stores: written is called with the
@@ -29,8 +32,10 @@ var _ wasm.ISA = (*ISA)(nil)
 
 func (a *ISA) ExecPage(pc uint64) []byte { return a.ref.UserPage(pc, a64.AccExec) }
 
+func (a *ISA) SetFeatures(f wasm.Features) { a.feat = f }
+
 func (a *ISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
-	return translate(page, off, a.ref.ISA(), 0)
+	return translate(page, off, a.ref.ISA(), 0, a.feat)
 }
 
 func (a *ISA) Takes(page []byte, off uint64) bool { return translates(page, off, a.ref.ISA()) }

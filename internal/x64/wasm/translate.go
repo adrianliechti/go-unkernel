@@ -98,7 +98,7 @@ var xArch = func() *w.Arch {
 // translating allocates, which the collector of Go in WebAssembly feels.
 var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
 
-func newXwtr(cpu *x64.CPU, page []byte, off uint64) *xwtr {
+func newXwtr(cpu *x64.CPU, page []byte, off uint64, feat w.Features) *xwtr {
 	t := xwtrs.Get().(*xwtr)
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
@@ -106,8 +106,9 @@ func newXwtr(cpu *x64.CPU, page []byte, off uint64) *xwtr {
 	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
 	if t.em == nil {
-		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true}
+		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true, Sticky: t.sticky}
 	}
+	t.em.Fused = feat.FusedMulAdd
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fc, &t.fl, &t.fz, &t.va, &t.t0, &t.t1, &t.t2, &t.t3, &t.XPC, &t.XRefund} {
 		*l = t.Local(w.I64)
 	}
@@ -811,9 +812,10 @@ func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
 	return i.Op, i.Args[0], i.Args[1], t.width(i.Args[0])
 }
 
-// translate translates the block at offset off of page.
-func translate(cpu *x64.CPU, page []byte, off uint64) (f w.Func, n int, targets []uint64) {
-	t := newXwtr(cpu, page, off)
+// translate translates the block at offset off of page, for a host whose
+// WebAssembly does feat beyond what every block needs.
+func translate(cpu *x64.CPU, page []byte, off uint64, feat w.Features) (f w.Func, n int, targets []uint64) {
+	t := newXwtr(cpu, page, off, feat)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
@@ -822,7 +824,7 @@ func translate(cpu *x64.CPU, page []byte, off uint64) (f w.Func, n int, targets 
 	if t.SelfLoop && optLoops {
 		// Again, as a loop.
 		t.free()
-		t = newXwtr(cpu, page, off)
+		t = newXwtr(cpu, page, off, feat)
 		t.Loop = true
 		if t.body() != n {
 			panic("x64: a block translates to another length as a loop")

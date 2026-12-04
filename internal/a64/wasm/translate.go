@@ -77,6 +77,11 @@ type wtr struct {
 	end    int64 // the end of the bytes that the block was made from
 
 	half bool // the numbers of the instruction are of half precision (half.go)
+
+	feat w.Features // what the host's WebAssembly does beyond the rest
+	// exactFMA has fused multiply-adds made by arithmetic alone, where the
+	// host's are taken already (fmlaFused).
+	exactFMA bool
 }
 
 // wArch is AArch64 for a w.Block.
@@ -92,12 +97,12 @@ var wArch = func() *w.Arch {
 // translating allocates, which the collector of Go in WebAssembly feels.
 var wtrs = sync.Pool{New: func() any { return new(wtr) }}
 
-func newWtr(page []byte, off uint64, isa uint64, fill uint32) *wtr {
+func newWtr(page []byte, off uint64, isa uint64, fill uint32, feat w.Features) *wtr {
 	t := wtrs.Get().(*wtr)
 	t.Arch, t.Flags = wArch, t
 	t.Reset()
 	t.fk, t.fw, t.fdirty, t.half = 0, 0, false, false
-	t.page, t.off, t.i, t.fill, t.isa = page, off, 0, fill, isa
+	t.page, t.off, t.i, t.fill, t.isa, t.feat, t.exactFMA = page, off, 0, fill, isa, feat, false
 	t.addr, t.follow, t.end = append(t.addr[:0], int64(off)), -1, 0
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
 		*l = t.Local(w.I64)
@@ -1979,9 +1984,10 @@ func loadOp(el int, ext int) byte {
 
 // translate translates the block at offset off of page, and returns its
 // function, how many instructions it has (zero if not even the first could
-// be translated) and the offsets in the page that it branches to.
-func translate(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, n int, targets []uint64) {
-	t := newWtr(page, off, isa, fill)
+// be translated) and the offsets in the page that it branches to. feat are
+// what the host's WebAssembly does beyond what every block needs.
+func translate(page []byte, off uint64, isa uint64, fill uint32, feat w.Features) (f w.Func, n int, targets []uint64) {
+	t := newWtr(page, off, isa, fill, feat)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
@@ -1990,7 +1996,7 @@ func translate(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, n in
 	if t.SelfLoop && optLoops {
 		// Again, as a loop.
 		t.free()
-		t = newWtr(page, off, isa, fill)
+		t = newWtr(page, off, isa, fill, feat)
 		t.Loop = true
 		if t.body() != n {
 			panic("a64: a block translates to another length as a loop")
@@ -2011,7 +2017,7 @@ func SetOptions(loops, follow bool) { optLoops, optFollow = loops, follow }
 // translates says whether the translator takes the instruction at
 // offset off of page.
 func translates(page []byte, off uint64, isa uint64) bool {
-	t := newWtr(page, off, isa, 0)
+	t := newWtr(page, off, isa, 0, w.Features{})
 	t.C.Block(w.Void)
 	ok, _ := t.one(binary.LittleEndian.Uint32(page[off:]))
 	t.free()

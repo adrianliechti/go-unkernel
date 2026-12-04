@@ -12,6 +12,10 @@ import (
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
+// xtFeatures are the host's features of the blocks that the tests
+// translate without a host: all of them, so that every translation is made.
+var xtFeatures = wasm.Features{FusedMulAdd: true}
+
 // TestWasmTranslateAnyBytes translates blocks at every offset of pages of
 // random bytes: whatever it takes or leaves, the translator must not fail.
 // The blocks run in TestWasm* (GOOS=js).
@@ -23,7 +27,7 @@ func TestWasmTranslateAnyBytes(t *testing.T) {
 	for range 4 {
 		r.Read(page)
 		for off := range uint64(4096) {
-			if f, n, _ := translate(cpu, page, off); n > 0 {
+			if f, n, _ := translate(cpu, page, off, xtFeatures); n > 0 {
 				blocks++
 				_ = wasm.BlockModule([]wasm.Func{f}, 1)
 			}
@@ -69,10 +73,10 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			cpu := x64.New(nil, nil)
 			page := make([]byte, 4096)
 			copy(page, c.code)
-			translate(cpu, page, 0) // the decoder's memo
+			translate(cpu, page, 0, xtFeatures) // the decoder's memo
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, n, _ := translate(cpu, page, 0); n == 0 {
+				if _, n, _ := translate(cpu, page, 0, xtFeatures); n == 0 {
 					b.Fatal("not translated")
 				}
 			}
@@ -111,7 +115,7 @@ func TestWasmCoverage(t *testing.T) {
 			by[inst.Op.String()] = c
 		}
 		c.all++
-		if _, k, _ := translate(cpu, page, 0); k > 0 {
+		if _, k, _ := translate(cpu, page, 0, xtFeatures); k > 0 {
 			c.took++
 		} else {
 			c.example = append([]byte(nil), page[:inst.Len]...)

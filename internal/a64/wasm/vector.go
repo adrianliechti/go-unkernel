@@ -15,6 +15,9 @@ import (
 // lowHalf masks the low 64 bits of a vector.
 var lowHalf = [16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
+// highHalf masks the high 64 bits of a vector.
+var highHalf = [16]byte{8: 0xff, 9: 0xff, 10: 0xff, 11: 0xff, 12: 0xff, 13: 0xff, 14: 0xff, 15: 0xff}
+
 // bytes16 is a vector of the byte b.
 func bytes16(b byte) (v [16]byte) {
 	for k := range v {

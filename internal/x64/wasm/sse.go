@@ -368,6 +368,15 @@ func (t *xwtr) precision() {
 	c.Mem(w.I32Store, 0, 2, xrMXCSR)
 }
 
+// sticky pushes an i32 of whether MXCSR has Precision (PE) raised.
+func (t *xwtr) sticky() {
+	c := &t.C
+	c.LocalGet(xlRegs)
+	c.Mem(w.I32Load, 0, 2, xrMXCSR)
+	c.I32Const(1 << 5)
+	c.Op(w.I32And)
+}
+
 // fp is the emitter of floating point. It leaves the block for the
 // interpreter unless MXCSR masks every exception and rounds to nearest,
 // without FTZ or DAZ.

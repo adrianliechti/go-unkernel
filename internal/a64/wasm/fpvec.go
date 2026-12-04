@@ -224,6 +224,7 @@ func (t *wtr) fpSameOf(inst uint32, scalar, half bool) bool {
 	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	t.half = half
 	t.fbegin()
+	fused := !half && !scalar && (op == -2 || op == -3) && t.fmlaFused(k, q, n, d, op == -3, func() { t.vget(m) })
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		var x, y uint32
 		if pairwise {
@@ -246,6 +247,7 @@ func (t *wtr) fpSameOf(inst uint32, scalar, half bool) bool {
 	} else {
 		t.vput(d, q)
 	}
+	t.fmlaEnd(fused)
 	return true
 }
 
@@ -295,6 +297,11 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	n, d := a64.Rn(inst), a64.Rd(inst)
 	ops := map[uint32]int{0x01: -2, 0x05: -3, 0x09: a64.FMul, 0x19: a64.FMulX}
 	t.fbegin()
+	fused := !t.half && !scalar && (key == 0x01 || key == 0x05) && t.fmlaFused(k, q, n, d, key == 0x05, func() {
+		y := t.felem(k, m, index)
+		t.C.LocalGet(y)
+		t.C.SIMD(fsplat(k))
+	})
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		x, y := t.felem(k, n, e), t.felem(k, m, index)
 		var acc uint32
@@ -308,7 +315,96 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	} else {
 		t.vput(d, q)
 	}
+	t.fmlaEnd(fused)
 	return true
+}
+
+// fmlaFused starts FMLA, or FMLS if sub, of the vectors of format k in Vd,
+// Vn and the one that pushY pushes, where the host's relaxed multiply-adds
+// are fused: while FPSR has Inexact raised already, every element at once,
+// each rounded once, leaving for the interpreter unless every sum raises
+// nothing but Inexact (w.FusedLeast's rules). It says whether it did: the
+// code of the other case is then the caller's, in an Else that fmlaEnd
+// ends, and the elements' fused multiply-adds there are exact ones alone.
+func (t *wtr) fmlaFused(k wfp, q, n, d uint32, sub bool, pushY func()) bool {
+	if !t.feat.FusedMulAdd {
+		return false
+	}
+	c := &t.C
+	t.sticky()
+	c.If(w.Void)
+	x, y, acc, r := t.TmpV128(), t.TmpV128(), t.TmpV128(), t.TmpV128()
+	t.vget(n)
+	c.LocalSet(x)
+	pushY()
+	c.LocalSet(y)
+	t.vget(d)
+	c.LocalSet(acc)
+	cmp, sign, madd, all := uint32(0), uint32(0), uint32(w.F32x4RelaxedMadd), uint32(w.I32x4AllTrue)
+	if k.Dbl {
+		cmp, sign, madd, all = w.F64x2CmpDelta, w.F64x2Delta, w.F64x2RelaxedMadd, w.I64x2AllTrue
+	}
+	if sub {
+		madd++ // relaxed_nmadd: -(x*y) + acc
+	}
+	c.LocalGet(x)
+	c.LocalGet(y)
+	c.LocalGet(acc)
+	c.SIMD(madd)
+	c.LocalSet(r)
+	// Each element a finite sum of at least the bound, or an exact zero.
+	abs := func(cmpOp uint32, v float64) {
+		c.LocalGet(r)
+		c.SIMD(w.F32x4Abs + sign)
+		t.fconst(k, v)
+		c.SIMD(fsplat(k))
+		c.SIMD(cmpOp + cmp)
+	}
+	abs(w.F32x4Ge, w.FusedLeast(k))
+	abs(w.F32x4Lt, math.Inf(1))
+	c.SIMD(w.V128And)
+	zero := func(l uint32) {
+		c.LocalGet(l)
+		c.V128Const([16]byte{})
+		c.SIMD(w.F32x4Eq + cmp)
+	}
+	zero(r)
+	zero(acc)
+	c.SIMD(w.V128And)
+	zero(x)
+	zero(y)
+	c.SIMD(w.V128Or)
+	c.SIMD(w.V128And)
+	c.SIMD(w.V128Or)
+	if q == 0 {
+		// The high elements are not the instruction's.
+		c.V128Const(highHalf)
+		c.SIMD(w.V128Or)
+	}
+	c.SIMD(all)
+	c.Op(w.I32Eqz)
+	t.bail()
+	c.LocalGet(r)
+	t.vput(d, q)
+	c.Else()
+	t.exactFMA = true
+	return true
+}
+
+// fmlaEnd ends what fmlaFused started, if it did.
+func (t *wtr) fmlaEnd(fused bool) {
+	if fused {
+		t.exactFMA = false
+		t.C.End()
+	}
+}
+
+// fsplat is the splat of format k.
+func fsplat(k wfp) uint32 {
+	if k.Dbl {
+		return w.F64x2Splat
+	}
+	return w.F32x4Splat
 }
 
 // fpPairScalar translates FADDP, FMAXP, FMINP, FMAXNMP and FMINNMP of a
