@@ -167,7 +167,7 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
-**AArch64 in a browser** ([examples/browser](examples/browser)) translates blocks to WebAssembly modules that the browser compiles. They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module of its own dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreter, compiled to WebAssembly and working on a copy of the kernel's memory, sees only code that is cold, faults, and instructions without a translation: most floating point and AdvSIMD arithmetic. In headless Chrome a shell loop runs about 18 times as fast as on the interpreter alone.
+**In a browser** ([examples/browser](examples/browser)), [`internal/wasmjit`](internal/wasmjit) translates both architectures' blocks to WebAssembly modules that the browser compiles. They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and instructions without a translation: floating point, most vector arithmetic and x86 string instructions. In headless Chrome a shell loop and an x86-64 loop run about 20 times as fast as on the interpreters alone.
 
 Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
 
@@ -229,6 +229,15 @@ task cpu:test            # compare both guest CPUs with hardware references
 ```
 
 The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundle. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
+
+The translators to WebAssembly are tested in Node against the interpreters (the environment is cleared because Go's WebAssembly loader limits its size):
+
+```sh
+GOOS=js GOARCH=wasm go test -c -o /tmp/a64.test ./internal/a64
+cd internal/a64 && env -i PATH="$PATH" node "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" /tmp/a64.test -test.run Wasm
+```
+
+The same for `./internal/x64`, and `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright).
 
 To run an x86-64 program, for example the Go assembler built as a static x86-64-v2 executable:
 

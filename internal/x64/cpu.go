@@ -73,6 +73,9 @@ type CPU struct {
 	laneInst  x.Inst
 	collect   bool
 	collected uint32
+	// stop, if set, is asked at each branch taken whether Run should stop
+	// at its target.
+	stop func(pc uint64) bool
 }
 
 func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
@@ -184,9 +187,13 @@ func (c *CPU) Run(cpu, frame uint32) uint64 {
 		}
 		switch c.event {
 		case running, syscall, breakpoint:
+			taken := c.next != c.r.rip+uint64(d.inst.Len)
 			c.r.rip = c.next
 			c.count++
 			left--
+			if c.stop != nil && taken && c.event == running && c.stop(c.next) {
+				c.event = budget // as at the end of the budget
+			}
 		}
 	}
 	le.PutUint64(b[24:], left)

@@ -1,15 +1,16 @@
-package a64
+package wasmjit
 
 import w "github.com/adrianliechti/roomette/internal/wasmgen"
 
-// The runtime of translated code is a WebAssembly module of its own. It
+// The runtime of translated code is a WebAssembly module of its own, one
+// for each guest architecture (Runtime). It
 // imports the kernel's memory (memory 0), a memory of its own (memory 1)
 // and the table that holds the blocks' functions, and exports:
 //
 //	run(cpu, regs i32) i32    cpu_run as far as translated code goes: an
 //	                          event of kw_run, or for the host to go on
-//	                          from the pc in kw_regs (WasmJIT.Miss) one of
-//	                          runMiss, runStep and runShort
+//	                          from the pc in the registers (JIT.Miss) one
+//	                          of runMiss, runStep and runShort
 //	fill(va i64, size, write i32) i32
 //	                          puts the page of an access in the table, if
 //	                          the page tables allow it and it is in one page
@@ -18,7 +19,7 @@ import w "github.com/adrianliechti/roomette/internal/wasmgen"
 //	                          is page of the kernel's memory, whose blocks
 //	                          are good
 //	xclear()                  forgets those
-//	bput(key, index i32)      the block at key (hp<<10 | off>>2) is at index
+//	bput(key, index i32)      the block at key (hp<<12 | off) is at index
 //	flush(lo, hi, endLo, endHi i32)
 //	                          forgets the mappings of [start, end)
 //	protect(page i32)         stores to the page of the kernel's memory go
@@ -30,6 +31,66 @@ import w "github.com/adrianliechti/roomette/internal/wasmgen"
 // Its memory has the budget, the address space that the tables are for,
 // the table of pages, the jump cache and a bit for each page of the
 // kernel's memory that blocks were made from.
+// The parts of struct kw_cpu (kw_emu.h) that the runtime uses, and the
+// events of kw_run that it reports.
+const (
+	cpuPhysBase = 0
+	cpuPGD      = 8
+	cpuIRQ      = 16
+	cpuBudget   = 24
+	cpuICount   = 32
+	cpuEvent    = 40
+	cpuEvBytes  = 24
+
+	evBudget    = 0
+	evSyscall   = 1
+	evInterrupt = 6
+)
+
+// The bits of a page table entry, as Linux's arch/wasm has them, and what
+// an access needs of them.
+const (
+	pteV = 1 << iota
+	pteR
+	pteW
+	pteX
+	pteU
+	pteG
+	pteA
+	pteD
+
+	accRead  = 0
+	accWrite = 1
+	accExec  = 2
+)
+
+var accessPerms = [3]uint64{
+	accRead:  pteV | pteU | pteA | pteR,
+	accWrite: pteV | pteU | pteA | pteR | pteW | pteD,
+	accExec:  pteV | pteU | pteA | pteX,
+}
+
+// What translated code uses of the runtime's memory (memory 1): the budget
+// (i64, instructions left) and the exclusive monitor (i64), and the results
+// that a block's function returns.
+const (
+	BudgetAt  = wjBudget
+	MonitorAt = wjExcl
+
+	ResultContinue = wbContinue // the next pc is in the registers
+	ResultHost     = wbHost     // the host is to run the instruction at the pc
+	ResultSyscall  = wbSyscall  // after a system call, with the pc after it
+	ResultShort    = wbShort    // at the block's start: less budget than it has
+)
+
+// Results of a block's function.
+const (
+	wbContinue = 0
+	wbHost     = 1
+	wbSyscall  = 2
+	wbShort    = 3
+)
+
 const (
 	wjBudget = 0  // i64: instructions left
 	wjPhys   = 8  // i64: struct kw_cpu's physical base that the tables are for
@@ -58,7 +119,7 @@ const (
 	wjXN    = 1 << wjXBits
 
 	// The blocks that the host made, by their page of the kernel's memory
-	// and their offset in it (hp<<10 | off>>2, i32), with their indices in
+	// and their offset in it (hp<<12 | off, i32), with their indices in
 	// the table (i32), or -1 for a block that the host runs. Open
 	// addressing; a key of -1 is a place that was never used.
 	wjBH     = wjX + wjXN*16
@@ -74,8 +135,8 @@ const (
 	runStep  = -1 - wbHost
 	runShort = -1 - wbShort
 
-	// WasmJITPages is the size of the runtime's memory in pages of 64 KiB.
-	WasmJITPages = (wjBytes + 0xffff) >> 16
+	// Pages is the size of the runtime's memory in pages of 64 KiB.
+	Pages = (wjBytes + 0xffff) >> 16
 )
 
 // rfn is a function of the runtime being written.
@@ -90,8 +151,11 @@ func (f *rfn) local(t byte) uint32 {
 	return uint32(f.params + len(f.locals) - 1)
 }
 
-// WasmRuntime returns the runtime module.
-func WasmRuntime() []byte {
+// Runtime returns the runtime module for a guest whose registers have the pc
+// at pc. With guard not negative, code runs only while the 32 bits at guard
+// in the registers are zero; otherwise run leaves it to the host. With
+// align 4, a pc that is not a multiple of four is the host's.
+func Runtime(pc uint32, guard int32, align uint64) []byte {
 	var m w.Module
 	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
 	tVoid := m.Type(nil, nil)
@@ -101,7 +165,7 @@ func WasmRuntime() []byte {
 	tFlush := m.Type([]byte{w.I32, w.I32, w.I32, w.I32}, nil)
 	tPage := m.Type([]byte{w.I32}, nil)
 	m.ImportMemory("env", "memory", 0)
-	m.ImportMemory("env", "jit", WasmJITPages)
+	m.ImportMemory("env", "jit", Pages)
 	m.ImportTable("env", "table", 0)
 
 	// Function indices, in the order they are added.
@@ -139,7 +203,7 @@ func WasmRuntime() []byte {
 	add(tVoid, clearFn(wjJC, wjJCN*16), "jcclear")
 	add(tVoid, clearFn(wjX, wjXN*16), "xclear")
 	add(tFill, rtFill(), "fill")
-	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear), "run")
+	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear, pc, guard, align), "run")
 	add(tJC, rtJCPut(), "jcput")
 	add(tFlush, rtFlush(fTLBClear, fJCClear, fXClear), "flush")
 	add(tPage, rtProtect(true, fTLBClear), "protect")
@@ -438,7 +502,7 @@ func rtFill() *rfn {
 	return f
 }
 
-func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
+func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int32, align uint64) *rfn {
 	f := &rfn{params: 2}
 	const cpu, regs = 0, 1
 	pc, e, r, irq := f.local(w.I64), f.local(w.I32), f.local(w.I32), f.local(w.I32)
@@ -485,6 +549,14 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
 	f.Mem(w.I64Load, 0, 3, cpuIRQ)
 	f.Op(w.I32WrapI64)
 	f.LocalSet(irq)
+	if guard >= 0 {
+		f.LocalGet(regs)
+		f.Mem(w.I32Load, 0, 2, uint32(guard))
+		f.If(w.Void)
+		f.I32Const(runStep)
+		f.LocalSet(r)
+		f.Else()
+	}
 
 	f.Block(w.Void)
 	f.Loop(w.Void)
@@ -521,19 +593,23 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
 	f.Mem(w.I64Load, 1, 3, wjJC)
 	f.LocalGet(pc)
 	f.Op(w.I64Ne)
-	f.LocalGet(pc)
-	f.Op(w.I32WrapI64)
-	f.I32Const(3)
-	f.Op(w.I32And, w.I32Or)
+	if align == 4 {
+		f.LocalGet(pc)
+		f.Op(w.I32WrapI64)
+		f.I32Const(3)
+		f.Op(w.I32And, w.I32Or)
+	}
 	f.If(w.Void)
 	// Not in the jump cache: the block may still be known, at a page
 	// that code ran from.
 	f.Block(w.Void) // miss
-	f.LocalGet(pc)
-	f.Op(w.I32WrapI64)
-	f.I32Const(3)
-	f.Op(w.I32And)
-	f.BrIf(0)
+	if align == 4 {
+		f.LocalGet(pc)
+		f.Op(w.I32WrapI64)
+		f.I32Const(3)
+		f.Op(w.I32And)
+		f.BrIf(0)
+	}
 	f.LocalGet(pc)
 	f.I64Const(12)
 	f.Op(w.I64ShrU, w.I32WrapI64)
@@ -549,14 +625,12 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
 	f.BrIf(0)
 	f.LocalGet(x)
 	f.Mem(w.I32Load, 1, 2, wjX+8)
-	f.I32Const(10)
+	f.I32Const(12)
 	f.Op(w.I32Shl)
 	f.LocalGet(pc)
 	f.Op(w.I32WrapI64)
 	f.I32Const(0xfff)
-	f.Op(w.I32And)
-	f.I32Const(2)
-	f.Op(w.I32ShrU, w.I32Or)
+	f.Op(w.I32And, w.I32Or)
 	f.LocalSet(key)
 	bhSlot(f, key)
 	f.LocalSet(at)
@@ -621,6 +695,9 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
 	f.LocalSet(r)
 	f.End()
 	f.End()
+	if guard >= 0 {
+		f.End()
+	}
 
 	// What the budget lost, the count gained.
 	f.LocalGet(s0)
@@ -836,4 +913,51 @@ func rtProtect(on bool, fTLBClear uint32) *rfn {
 	}
 	f.End()
 	return f
+}
+
+// Lookup emits the look-up of a guest access of size bytes at the address
+// in local va (i64): it leaves the address in the kernel's memory on the
+// stack (i32), after it put the page in the table with fill if it was not
+// there. If fill cannot, fail emits what leaves the block. e is an i32
+// local that it uses.
+func Lookup(c *w.Code, va, e uint32, size int, write bool, fill uint32, fail func()) {
+	c.LocalGet(va)
+	c.I64Const(12)
+	c.Op(w.I64ShrU, w.I32WrapI64)
+	c.I32Const(wjTLBN - 1)
+	c.Op(w.I32And)
+	c.I32Const(5)
+	c.Op(w.I32Shl)
+	c.LocalTee(e)
+	tag := uint32(wjTLB)
+	if write {
+		tag += 8
+	}
+	c.Mem(w.I64Load, 1, 3, tag)
+	c.LocalGet(va)
+	if size > 1 {
+		c.I64Const(int64(size - 1))
+		c.Op(w.I64Add)
+	}
+	c.I64Const(-4096)
+	c.Op(w.I64And, w.I64Ne)
+	c.If(w.Void)
+	c.LocalGet(va)
+	c.I32Const(int32(size))
+	if write {
+		c.I32Const(1)
+	} else {
+		c.I32Const(0)
+	}
+	c.Call(fill)
+	c.Op(w.I32Eqz)
+	c.If(w.Void)
+	fail()
+	c.End()
+	c.End()
+	c.LocalGet(va)
+	c.Op(w.I32WrapI64)
+	c.LocalGet(e)
+	c.Mem(w.I32Load, 1, 2, wjTLB+16)
+	c.Op(w.I32Add)
 }

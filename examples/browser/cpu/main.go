@@ -8,10 +8,10 @@
 // address, so the interpreters work on a copy (a64.Mirror): each call
 // fetches the pages it touches and writes back the ones it changed.
 //
-// AArch64 code is translated to WebAssembly besides (a64.JSJIT): the
-// translated blocks use the kernel's memory itself, and cpu_run calls the
-// translator's runtime first and this module (miss) only for what that
-// leaves.
+// AArch64 and x86-64 code is translated to WebAssembly besides (wasmjit):
+// the translated blocks use the kernel's memory itself, and cpu_run and
+// cpu_x64_run call the translators' runtimes first and this module (miss,
+// missX64) only for what those leave.
 package main
 
 import (
@@ -21,6 +21,8 @@ import (
 
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/guest"
+	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/x64"
 )
 
 type host struct {
@@ -29,7 +31,20 @@ type host struct {
 	ram    []byte
 	mirror *a64.Mirror
 	cpu    *guest.CPU
-	jit    *a64.JSJIT
+	jit    *wasmjit.JS // AArch64
+	x86    *wasmjit.JS
+	isa    uint64 // the features the AArch64 blocks were made for, once set
+}
+
+// jits are the translators there are.
+func (h *host) jits() []*wasmjit.JS {
+	var j []*wasmjit.JS
+	for _, t := range []*wasmjit.JS{h.jit, h.x86} {
+		if t != nil {
+			j = append(j, t)
+		}
+	}
+	return j
 }
 
 func (h *host) bytes() js.Value {
@@ -71,10 +86,11 @@ func main() {
 	}
 	api := map[string]any{
 		// attach(memory, jit) gives this the kernel's memory, before it
-		// runs. With jit, it returns the translator's {run, clear}, or null
-		// if the browser cannot run it: run(cpu, regs) for cpu_run to call
-		// first, and clear for cpu_clear. A jit of "timed" has the
-		// translator measure its times for jitStats.
+		// runs. With jit, it returns the translators' {run, runX64,
+		// clear}, or null if the browser cannot run them: run(cpu, regs)
+		// and runX64 for cpu_run and cpu_x64_run to call first, and clear
+		// for cpu_clear. A jit of "timed" has the translators measure
+		// their times for jitStats.
 		"attach": js.FuncOf(func(_ js.Value, args []js.Value) any {
 			h.memory = args[0]
 			h.view = js.Global().Get("Uint8Array").New(h.memory.Get("buffer"))
@@ -84,47 +100,66 @@ func main() {
 				js.CopyBytesToGo(h.ram[p<<12:][:1<<12], h.page(p))
 			})
 			h.cpu = guest.New(h.ram, h.mirror)
-			if len(args) > 1 && args[1].Truthy() {
-				jit, err := a64.NewJSJIT(h.memory, h.ram, h.mirror, h.cpu.Interpreter())
-				if err != nil {
-					js.Global().Get("console").Call("warn", err.Error())
-					return nil
-				}
-				jit.Timed = args[1].String() == "timed"
-				h.jit = jit
-				return js.ValueOf(map[string]any{"run": jit.Run, "clear": jit.Clear})
+			if len(args) < 2 || !args[1].Truthy() {
+				return nil
 			}
-			return nil
+			written := func(page []byte) {
+				for _, j := range h.jits() {
+					j.Written(page)
+				}
+			}
+			ref := h.cpu.Interpreter()
+			var err error
+			if h.jit, err = wasmjit.NewJS(h.memory, h.ram, h.mirror.Touch, a64.NewWasmISA(ref, written)); err == nil {
+				h.x86, err = wasmjit.NewJS(h.memory, h.ram, h.mirror.Touch, x64.NewWasmISA(h.cpu.X86(), h.mirror.Touch))
+			}
+			if err != nil {
+				js.Global().Get("console").Call("warn", err.Error())
+				h.jit, h.x86 = nil, nil
+				return nil
+			}
+			for _, j := range h.jits() {
+				j.Timed = args[1].String() == "timed"
+			}
+			return js.ValueOf(map[string]any{"run": h.jit.Run, "runX64": h.x86.Run, "clear": h.jit.Clear})
 		}),
-		// miss(cpu, regs, why) is what the translator's run left: why is
-		// what it returned.
-		"miss": fn(func(a []js.Value) any { return h.jit.Miss(uint32(a[0].Int()), uint32(a[1].Int()), a[2].Int()) }),
+		// miss(cpu, regs, why) and missX64 are what the translators' run
+		// left: why is what it returned.
+		"miss":    fn(func(a []js.Value) any { return h.jit.Miss(uint32(a[0].Int()), uint32(a[1].Int()), a[2].Int()) }),
+		"missX64": fn(func(a []js.Value) any { return h.x86.Miss(uint32(a[0].Int()), uint32(a[1].Int()), a[2].Int()) }),
 		"jitStats": js.FuncOf(func(js.Value, []js.Value) any {
 			if h.jit == nil {
 				return nil
 			}
-			b, _ := json.Marshal(h.jit.Stats)
+			b, _ := json.Marshal(map[string]any{"a64": h.jit.Stats, "x64": h.x86.Stats})
 			return string(b)
 		}),
 		"run":    fn(func(a []js.Value) any { return h.cpu.Run(uint32(u64(a[0])), uint32(u64(a[1]))) }),
 		"runX64": fn(func(a []js.Value) any { return h.cpu.RunX64(uint32(u64(a[0])), uint32(u64(a[1]))) }),
 		"flush": fn(func(a []js.Value) any {
 			h.cpu.Flush(u64(a[0]), u64(a[1]))
-			if h.jit != nil {
-				h.jit.Flush(u64(a[0]), u64(a[1]))
+			for _, j := range h.jits() {
+				j.Flush(u64(a[0]), u64(a[1]))
 			}
 			return nil
 		}),
 		"clear": fn(func(a []js.Value) any { h.cpu.Clear(); return nil }),
 		"setISA": fn(func(a []js.Value) any {
 			mask := h.cpu.SetISA(u64(a[0]))
-			if h.jit != nil {
-				h.jit.SetISA(mask)
+			if h.jit != nil && mask != h.isa {
+				h.isa = mask
+				h.jit.Reset()
 			}
 			return str(mask)
 		}),
-		"x64ISA":    fn(func(a []js.Value) any { return str(h.cpu.X64ISA()) }),
-		"setX64ISA": fn(func(a []js.Value) any { return str(h.cpu.SetX64ISA(u64(a[0]))) }),
+		"x64ISA": fn(func(a []js.Value) any { return str(h.cpu.X64ISA()) }),
+		"setX64ISA": fn(func(a []js.Value) any {
+			mask := h.cpu.SetX64ISA(u64(a[0]))
+			if h.x86 != nil {
+				h.x86.Reset()
+			}
+			return str(mask)
+		}),
 		"loadSegment": fn(func(a []js.Value) any {
 			return str(h.cpu.LoadSegment(uint32(u64(a[0])), uint32(u64(a[1])), uint32(u64(a[2]))))
 		}),

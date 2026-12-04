@@ -3,6 +3,8 @@ package a64
 import (
 	"math/rand"
 	"testing"
+
+	"github.com/adrianliechti/roomette/internal/wasmjit"
 )
 
 // TestWasmTranslateAnyWord translates blocks of random words: whatever the
@@ -24,7 +26,7 @@ func TestWasmTranslateAnyWord(t *testing.T) {
 				t.Fatalf("%08x leaves %d blocks open", inst, tr.c.Depth())
 			}
 			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
-				_ = wasmModule([]wasmFunc{f})
+				_ = wasmjit.Module([]wasmjit.Func{f})
 			}
 		}
 	}
@@ -50,7 +52,7 @@ func BenchmarkTranslateWasm(b *testing.B) {
 	for i := 0; b.Loop(); i++ {
 		f, n, _ := translateWasm(page, uint64(4*(i%1000)), SupportedISA, 0)
 		insts += n
-		_ = wasmModule([]wasmFunc{f})
+		_ = wasmjit.Module([]wasmjit.Func{f})
 	}
 	b.ReportMetric(float64(insts)/float64(b.N), "insts/block")
 }

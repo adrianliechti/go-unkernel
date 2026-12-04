@@ -7,8 +7,9 @@
 // (poll_oneoff). JSPI does both: every task runs on a stack of its own
 // that WebAssembly.promising makes, and those imports suspend it.
 //
-// AArch64 code runs translated to WebAssembly where it can: cpu_run calls
-// the translator's runtime, and the guest CPU only for what that leaves.
+// AArch64 and x86-64 code runs translated to WebAssembly where it can:
+// cpu_run and cpu_x64_run call the translators' runtimes, and the guest CPU
+// only for what those leave.
 //
 // The page sends {type: "start", memoryMiB, cmdline, jit} and then
 // {type: "input", data} with what is typed; the worker sends {type:
@@ -82,6 +83,7 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
   view = new Uint8Array(memory.buffer);
   const translator = cpu.attach(memory, jit);
   const jitRun = translator?.run;
+  const jitRunX64 = translator?.runX64;
   globalThis.roometteStats = () => cpu.jitStats();
 
   const args = ["vmlinux", cmdline].map((a) => new TextEncoder().encode(a + "\0"));
@@ -301,7 +303,17 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
         if (ev >= 0) return ev;
       }
     },
-    cpu_x64_run: (c, regs) => cpu.runX64(num(c), num(regs)),
+    cpu_x64_run: (c, regs) => {
+      c = num(c);
+      regs = num(regs);
+      if (!jitRunX64) return cpu.runX64(c, regs);
+      for (;;) {
+        let ev = jitRunX64(c, regs);
+        if (ev >= 0) return ev;
+        ev = cpu.missX64(c, regs, ev);
+        if (ev >= 0) return ev;
+      }
+    },
     cpu_flush: (_c, start, end) => cpu.flush(String(start), String(end)),
     cpu_clear: () => (translator ? translator.clear() : cpu.clear()),
     cpu_set_isa: (_c, mask) => BigInt(cpu.setISA(String(mask))),

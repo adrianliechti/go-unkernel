@@ -3,9 +3,11 @@
 //	go run ./examples/browser
 //
 // and then open http://127.0.0.1:8080. The browser's own WebAssembly engine
-// runs the kernel (roomette.wasm), and the guest's ARM64 code runs on the
-// interpreters compiled to WebAssembly (./cpu). The kernel switches its
-// tasks with JSPI, which Chrome and Edge have.
+// runs the kernel (roomette.wasm), and the guest's code too: translated to
+// WebAssembly where it is hot, on the interpreters compiled to WebAssembly
+// (./cpu) where it is not. The kernel switches its tasks with JSPI, which
+// Chrome and Edge have. Add ?jit=0 to the address for the interpreters
+// alone.
 //
 // The page boots the initramfs, which has no distro disk: it opens the
 // base shell on the console, which the page shows and types into.

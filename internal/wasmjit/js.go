@@ -1,6 +1,6 @@
 //go:build js
 
-package a64
+package wasmjit
 
 import (
 	"fmt"
@@ -8,10 +8,10 @@ import (
 	"syscall/js"
 )
 
-// A JSJIT is a WasmJIT whose blocks run in the JavaScript host's
-// WebAssembly, beside the kernel's instance, whose memory is memory.
-type JSJIT struct {
-	*WasmJIT
+// A JS is a JIT whose blocks run in the JavaScript host's WebAssembly,
+// beside the kernel's instance, whose memory is memory.
+type JS struct {
+	*JIT
 	// Run is the runtime's run(cpu, regs): cpu_run until it returns
 	// less than zero, and then Miss.
 	Run js.Value
@@ -31,37 +31,25 @@ func bytesToJS(b []byte) js.Value {
 	return a
 }
 
-// NewJSJIT makes the runtime in the host and a WasmJIT for it. ram is the
-// copy of memory that mirror keeps, and ref the interpreter.
-func NewJSJIT(memory js.Value, ram []byte, mirror *Mirror, ref *Interpreter) (j *JSJIT, err error) {
+// NewJS makes a runtime for isa in the host, and a JIT for it. ram is the
+// kernel's memory, or a copy of it that touch keeps current.
+func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), isa ISA) (j *JS, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("a64: the WebAssembly runtime: %v", r)
+			err = fmt.Errorf("wasmjit: the WebAssembly runtime: %v", r)
 		}
 	}()
 	wa := js.Global().Get("WebAssembly")
-	mem := wa.Get("Memory").New(map[string]any{"initial": WasmJITPages, "maximum": WasmJITPages})
+	mem := wa.Get("Memory").New(map[string]any{"initial": Pages, "maximum": Pages})
 	table := wa.Get("Table").New(map[string]any{"element": "anyfunc", "initial": 4096})
 	env := map[string]any{"memory": memory, "jit": mem, "table": table}
-	rt := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(WasmRuntime())), map[string]any{"env": env}).Get("exports")
+	rt := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(Runtime(isa.PC(), isa.Guard(), isa.Align()))), map[string]any{"env": env}).Get("exports")
 	imports := js.ValueOf(map[string]any{
 		"env": map[string]any{"memory": memory, "jit": mem},
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
 	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}
-	return &JSJIT{WasmJIT: NewWasmJIT(ram, mirror, ref, h), Run: rt.Get("run"), Clear: rt.Get("clear")}, nil
-}
-
-func (h *jsHost) Monitor() uint64 {
-	var b [8]byte
-	js.CopyBytesToGo(b[:], h.mem.Call("subarray", wjExcl, wjExcl+8))
-	return le.Uint64(b[:])
-}
-
-func (h *jsHost) SetMonitor(v uint64) {
-	var b [8]byte
-	le.PutUint64(b[:], v)
-	js.CopyBytesToJS(h.mem.Call("subarray", wjExcl, wjExcl+8), b[:])
+	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear")}, nil
 }
 
 func (h *jsHost) Load(module []byte, base, n int) {
@@ -82,4 +70,16 @@ func (h *jsHost) Call(name string, args ...uint32) {
 		a[i] = int32(v)
 	}
 	h.rt.Call(name, a...)
+}
+
+func (h *jsHost) Monitor() uint64 {
+	var b [8]byte
+	js.CopyBytesToGo(b[:], h.mem.Call("subarray", wjExcl, wjExcl+8))
+	return le.Uint64(b[:])
+}
+
+func (h *jsHost) SetMonitor(v uint64) {
+	var b [8]byte
+	le.PutUint64(b[:], v)
+	js.CopyBytesToJS(h.mem.Call("subarray", wjExcl, wjExcl+8), b[:])
 }

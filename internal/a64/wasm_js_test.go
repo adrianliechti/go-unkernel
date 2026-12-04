@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"syscall/js"
 	"testing"
+
+	"github.com/adrianliechti/roomette/internal/wasmjit"
 )
 
 // These tests run in Node (GOOS=js): the blocks run in its WebAssembly,
@@ -114,7 +116,7 @@ type jsGuest struct {
 	mem, view js.Value
 	ram       []byte
 	mirror    *Mirror
-	jit       *JSJIT
+	jit       *wasmjit.JS
 }
 
 func newJSGuest(t testing.TB, image []byte) *jsGuest {
@@ -127,7 +129,8 @@ func newJSGuest(t testing.TB, image []byte) *jsGuest {
 	})
 	ref := NewInterpreter(g.ram, nil)
 	ref.SetMirror(g.mirror)
-	jit, err := NewJSJIT(g.mem, g.ram, g.mirror, ref)
+	isa := NewWasmISA(ref, func(page []byte) { g.jit.Written(page) })
+	jit, err := wasmjit.NewJS(g.mem, g.ram, g.mirror.Touch, isa)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +521,7 @@ func TestWasmSelfModifying(t *testing.T) {
 // hot, as in a browser.
 func TestWasmTiers(t *testing.T) {
 	defer func(h uint32) { wtHot = h }(wtHot)
-	wtHot = hotVisits
+	wtHot = wasmjit.DefaultHot
 	r := rand.New(rand.NewSource(3))
 	for n := range 300 {
 		var words []uint32

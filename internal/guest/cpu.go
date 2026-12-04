@@ -39,8 +39,9 @@ func New(ram []byte, mirror *a64.Mirror) *CPU {
 }
 
 // Interpreter is the AArch64 interpreter, for a translator that leaves to
-// it what it does not take.
+// it what it does not take; X86 is the x86-64 one.
 func (c *CPU) Interpreter() *a64.Interpreter { return c.ref }
+func (c *CPU) X86() *x64.CPU                 { return c.x86 }
 
 func (c *CPU) touch(off, n uint64) {
 	if c.mirror != nil {
