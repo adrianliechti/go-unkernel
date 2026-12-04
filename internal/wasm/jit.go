@@ -1,10 +1,16 @@
-// Package wasmjit runs a guest's user code translated to WebAssembly, for a
+// Package wasm runs a guest's user code translated to WebAssembly, for a
 // host that is itself a WebAssembly engine: a browser, which runs the
 // kernel too. A translator of a guest architecture (an ISA) makes the
-// function of a block of guest code; this package has the runtime that runs
-// those functions for cpu_run (Runtime), and the JIT that decides what to
-// translate and leaves the rest to the architecture's interpreter.
-package wasmjit
+// function of a block of guest code. This package has what the translators
+// write with: the format (Module, Code), the function of a block with the
+// guest's registers in locals (Block) and floating point that tells its
+// exceptions (Emitter). And it has what runs their functions: the runtime
+// for cpu_run (Runtime), and the JIT that decides what to translate and
+// leaves the rest to the architecture's interpreter.
+//
+// internal/kernel is the other way round: it runs WebAssembly, the
+// kernel's, on a host that is no WebAssembly engine.
+package wasm
 
 import (
 	"bytes"
@@ -13,8 +19,6 @@ import (
 	"strconv"
 	"time"
 	"unsafe"
-
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
 )
 
 var le = binary.LittleEndian
@@ -25,7 +29,7 @@ var le = binary.LittleEndian
 // constants, with the pc in the registers.
 type Func struct {
 	Locals []byte // after the two parameters
-	Code   *w.Code
+	Code   *Code
 	Span   int // the bytes of the page from the block's start that it was made from
 }
 
@@ -551,7 +555,7 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 	base := j.next
 	j.next += len(funcs)
 	began := j.now()
-	mod := Module(funcs, j.isa.Align())
+	mod := BlockModule(funcs, j.isa.Align())
 	j.since(began, &j.Stats.ModuleMS)
 	loading := j.now()
 	j.host.Load(mod, base, len(funcs))
@@ -592,23 +596,23 @@ func (j *JIT) untranslated(page []byte, off uint64) int {
 	return n
 }
 
-// Module makes a module of blocks' functions, exported as b0, b1, ...: it
+// BlockModule makes a module of blocks' functions, exported as b0, b1, ...: it
 // imports the kernel's memory as memory 0, the runtime's as memory 1, the
 // table of blocks, and the runtime's fill as function 0. Function 1 is
 // the end of the blocks that Chain calls, for a guest whose instructions
 // are aligned to align bytes.
-func Module(funcs []Func, align uint64) []byte {
-	var m w.Module
-	tBlock := m.Type([]byte{w.I32, w.I64}, []byte{w.I32}) // blockType
-	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
-	tChain := m.Type([]byte{w.I32, w.I64, w.I32}, []byte{w.I32})
+func BlockModule(funcs []Func, align uint64) []byte {
+	var m Module
+	tBlock := m.Type([]byte{I32, I64}, []byte{I32}) // blockType
+	tFill := m.Type([]byte{I64, I32, I32}, []byte{I32})
+	tChain := m.Type([]byte{I32, I64, I32}, []byte{I32})
 	m.ImportMemory("env", "memory", 0)
 	m.ImportMemory("env", "jit", Pages)
 	m.ImportTable("env", "table", 0)
 	m.ImportFunc("rt", "fill", tFill)
-	m.Func(tChain, []byte{w.I32}, chain(align))
+	m.Func(tChain, []byte{I32}, chain(align))
 	for k, f := range funcs {
-		m.Export("b"+strconv.Itoa(k), w.KindFunc, m.Func(tBlock, f.Locals, f.Code))
+		m.Export("b"+strconv.Itoa(k), KindFunc, m.Func(tBlock, f.Locals, f.Code))
 	}
 	return m.Bytes()
 }

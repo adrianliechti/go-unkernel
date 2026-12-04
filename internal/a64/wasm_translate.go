@@ -4,12 +4,11 @@ import (
 	"encoding/binary"
 	"sync"
 
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The translator to WebAssembly makes a function of each block of guest
-// code (wasmjit.Func). It reaches guest memory through the runtime's table
+// code (w.Func). It reaches guest memory through the runtime's table
 // of pages, and asks the runtime's fill to look at the page tables when the
 // table does not have a page.
 //
@@ -20,10 +19,10 @@ import (
 
 // Results of a block's function.
 const (
-	wbContinue = wasmjit.ResultContinue
-	wbHost     = wasmjit.ResultHost
-	wbSyscall  = wasmjit.ResultSyscall
-	wbShort    = wasmjit.ResultShort
+	wbContinue = w.ResultContinue
+	wbHost     = w.ResultHost
+	wbSyscall  = w.ResultSyscall
+	wbShort    = w.ResultShort
 )
 
 // wjMaxBlock is the most instructions in a block.
@@ -40,14 +39,14 @@ const (
 
 // Parameters of a block's function.
 const (
-	lRegs = wasmjit.LRegs
-	lPage = wasmjit.LPage
+	lRegs = w.LRegs
+	lPage = w.LPage
 )
 
-// A wtr translates a block: it is a wasmjit.Block, whose registers are X0
+// A wtr translates a block: it is a w.Block, whose registers are X0
 // to X30 and SP (31), with the flags and the instructions of AArch64.
 type wtr struct {
-	wasmjit.Block
+	w.Block
 
 	// How the translator has the flags: kind fk, of an operation of fw
 	// bits; fdirty says that nz, which has them for fkLocal, differs from
@@ -75,9 +74,9 @@ type wtr struct {
 	half bool // the numbers of the instruction are of half precision (wasm_half.go)
 }
 
-// wArch is AArch64 for a wasmjit.Block.
-var wArch = func() *wasmjit.Arch {
-	a := &wasmjit.Arch{PC: regPC, Align: 4, KindBits: 3}
+// wArch is AArch64 for a w.Block.
+var wArch = func() *w.Arch {
+	a := &w.Arch{PC: regPC, Align: 4, KindBits: 3}
 	for n := range a.RegOff {
 		a.RegOff[n] = regOff(n)
 	}
@@ -115,7 +114,7 @@ func (t *wtr) free() {
 // A snapshot is what the translator knew before an instruction, to forget
 // what it began of one that it then could not translate.
 type wsnap struct {
-	wasmjit.Snap
+	w.Snap
 	fk     uint8
 	fw     uint32
 	fdirty bool
@@ -195,7 +194,7 @@ func (t *wtr) goOn(d int64) bool {
 	return true
 }
 
-// Exits are the wasmjit.Block's: the flags that they leave are of these
+// Exits are the w.Block's: the flags that they leave are of these
 // kinds.
 
 // FlagKind says how an exit leaves the flags: 0 as they are in kw_regs,
@@ -1220,9 +1219,9 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 		if t.isa&isaCRC32 == 0 || (size == 8) != (sf == 1) {
 			return false
 		}
-		poly := int64(wasmjit.CRC32IEEE)
+		poly := int64(w.CRC32IEEE)
 		if op&4 != 0 {
-			poly = wasmjit.CRC32Castagnoli
+			poly = w.CRC32Castagnoli
 		}
 		crc, v, k := t.t0, t.t1, t.t2
 		t.gx(rn(inst))
@@ -1244,7 +1243,7 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 				c.I64Const(0xffffffff)
 			}
 			c.Op(w.I64And, w.I64Xor)
-			wasmjit.CRC32(c, crc, k, 8*min(4, size-half), poly)
+			w.CRC32(c, crc, k, 8*min(4, size-half), poly)
 		}
 		c.LocalGet(crc)
 		t.sx(rd(inst))
@@ -1682,11 +1681,11 @@ func constSysreg(reg uint32) int64 {
 // guest address in va on the stack, or leaves the block for the host to run
 // the instruction if the table and the page tables do not give one.
 func (t *wtr) host(size int, write bool) {
-	access := wasmjit.Load
+	access := w.Load
 	if write {
-		access = wasmjit.Store
+		access = w.Store
 	}
-	wasmjit.Lookup(&t.C, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
+	w.Lookup(&t.C, t.va, t.E, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
 }
 
 // Loads of a register: how the value is extended.
@@ -1861,7 +1860,7 @@ func (t *wtr) mem(inst uint32) bool {
 
 // exclusive translates the exclusive loads and stores of one register,
 // LDAR, STLR and CAS. The exclusive monitor is in the runtime's memory, at
-// wasmjit.MonitorAt.
+// w.MonitorAt.
 func (t *wtr) exclusive(inst uint32) bool {
 	c := &t.C
 	size, o2, load, o1, o0 := inst>>30, inst>>23&1, inst>>22&1 != 0, inst>>21&1, inst>>15&1
@@ -1899,7 +1898,7 @@ func (t *wtr) exclusive(inst uint32) bool {
 	setMonitor := func(v func()) {
 		c.I32Const(0)
 		v()
-		c.Mem(w.I64Store, 1, 3, wasmjit.MonitorAt)
+		c.Mem(w.I64Store, 1, 3, w.MonitorAt)
 	}
 	none := func() { c.I64Const(-1) }
 	switch {
@@ -1925,7 +1924,7 @@ func (t *wtr) exclusive(inst uint32) bool {
 		t.gx(r)
 		c.LocalSet(t.t0)
 		c.I32Const(0)
-		c.Mem(w.I64Load, 1, 3, wasmjit.MonitorAt)
+		c.Mem(w.I64Load, 1, 3, w.MonitorAt)
 		c.LocalGet(t.va)
 		c.I64Const(key)
 		c.Op(w.I64Or, w.I64Ne)
@@ -1976,7 +1975,7 @@ func loadOp(el int, ext int) byte {
 // translateWasm translates the block at offset off of page, and returns its
 // function, how many instructions it has (zero if not even the first could
 // be translated) and the offsets in the page that it branches to.
-func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f wasmjit.Func, n int, targets []uint64) {
+func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, n int, targets []uint64) {
 	t := newWtr(page, off, isa, fill)
 	defer func() { t.free() }()
 	n = t.body()

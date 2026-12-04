@@ -1,10 +1,10 @@
 //go:build js
 
-// Package jittest is what the tests of the translators to WebAssembly
+// Package wasmtest is what the tests of the translators to WebAssembly
 // share: a guest's memory with page tables as the kernel would have them
 // (Machine), and that memory in a WebAssembly.Memory with a JIT on a mirror
 // of it (Guest), as a browser has them. The tests run in Node (GOOS=js).
-package jittest
+package wasmtest
 
 import (
 	"encoding/binary"
@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/mmu"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
 var le = binary.LittleEndian
@@ -94,7 +94,7 @@ type Guest struct {
 	Mem, View js.Value
 	RAM       []byte
 	Mirror    *mmu.Mirror
-	JIT       *wasmjit.JS
+	JIT       *wasm.JS
 }
 
 // NewGuest makes the guest whose memory starts as image. Start gives it
@@ -112,8 +112,8 @@ func NewGuest(image []byte) *Guest {
 
 // Start makes the guest's JIT, of isa, which translates what it has
 // reached hot times.
-func (g *Guest) Start(t testing.TB, isa wasmjit.ISA, hot uint32) {
-	jit, err := wasmjit.NewJS(g.Mem, g.RAM, g.Mirror.Touch, isa)
+func (g *Guest) Start(t testing.TB, isa wasm.ISA, hot uint32) {
+	jit, err := wasm.NewJS(g.Mem, g.RAM, g.Mirror.Touch, isa)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,9 @@
-// Package wasmgen writes WebAssembly modules: enough of the format for the
+package wasm
+
+// The encoder writes WebAssembly modules: enough of the format for the
 // translators that turn guest code into WebAssembly, which a browser then
 // compiles. A Module collects types, imports, functions and exports; Code
 // is the body of a function, written an instruction at a time.
-package wasmgen
 
 import (
 	"encoding/binary"

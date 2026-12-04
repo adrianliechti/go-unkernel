@@ -1,8 +1,7 @@
 package a64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // aligned leaves the block for the interpreter, which judges, if the address
@@ -159,7 +158,7 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 	setMonitor := func(v func()) {
 		c.I32Const(0)
 		v()
-		c.Mem(w.I64Store, 1, 3, wasmjit.MonitorAt)
+		c.Mem(w.I64Store, 1, 3, w.MonitorAt)
 	}
 	none := func() { c.I64Const(-1) }
 	if load {
@@ -189,7 +188,7 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 	t.gx(r2)
 	c.LocalSet(t.t1)
 	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, wasmjit.MonitorAt)
+	c.Mem(w.I64Load, 1, 3, w.MonitorAt)
 	c.LocalGet(t.va)
 	c.I64Const(key)
 	c.Op(w.I64Or, w.I64Ne)

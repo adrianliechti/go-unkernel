@@ -1,10 +1,8 @@
 package a64
 
 import (
-	"github.com/adrianliechti/roomette/internal/wasmfp"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	"math"
-
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
 )
 
 // Fused multiply-add, and the floating point of AdvSIMD, for the
@@ -383,11 +381,11 @@ func (t *wtr) fpReduce(inst uint32) bool {
 
 // Rounding modes of the conversions and FRINT*.
 const (
-	fmN = wasmfp.RoundNearest
-	fmP = wasmfp.RoundPlus
-	fmM = wasmfp.RoundMinus
-	fmZ = wasmfp.RoundZero
-	fmA = wasmfp.RoundAway
+	fmN = w.RoundNearest
+	fmP = w.RoundPlus
+	fmM = w.RoundMinus
+	fmZ = w.RoundZero
+	fmA = w.RoundAway
 )
 
 // fpMisc translates the floating-point two-register instructions, of

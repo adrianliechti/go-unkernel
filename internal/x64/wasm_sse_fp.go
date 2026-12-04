@@ -1,9 +1,7 @@
 package x64
 
 import (
-	"github.com/adrianliechti/roomette/internal/wasmfp"
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -33,7 +31,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 	c.LocalSet(l)
 	switch v := b.(type) {
 	case x.Mem:
-		h, ok := t.vmem(v, n, wasmjit.Load, false)
+		h, ok := t.vmem(v, n, w.Load, false)
 		if !ok {
 			return false
 		}
@@ -97,31 +95,31 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 // An sseForm is an instruction of floating point of SSE: its format,
 // whether it is of all the elements, and what it computes.
 type sseFP struct {
-	k      wasmfp.K
+	k      w.K
 	packed bool
 	arith  string
 }
 
 var sseFPs = map[x.Op]sseFP{
-	x.ADDSS: {wasmfp.Single, false, "add"}, x.ADDSD: {wasmfp.Double, false, "add"},
-	x.SUBSS: {wasmfp.Single, false, "sub"}, x.SUBSD: {wasmfp.Double, false, "sub"},
-	x.MULSS: {wasmfp.Single, false, "mul"}, x.MULSD: {wasmfp.Double, false, "mul"},
-	x.DIVSS: {wasmfp.Single, false, "div"}, x.DIVSD: {wasmfp.Double, false, "div"},
-	x.SQRTSS: {wasmfp.Single, false, "sqrt"}, x.SQRTSD: {wasmfp.Double, false, "sqrt"},
-	x.MINSS: {wasmfp.Single, false, "min"}, x.MINSD: {wasmfp.Double, false, "min"},
-	x.MAXSS: {wasmfp.Single, false, "max"}, x.MAXSD: {wasmfp.Double, false, "max"},
-	x.ADDPS: {wasmfp.Single, true, "add"}, x.ADDPD: {wasmfp.Double, true, "add"},
-	x.SUBPS: {wasmfp.Single, true, "sub"}, x.SUBPD: {wasmfp.Double, true, "sub"},
-	x.MULPS: {wasmfp.Single, true, "mul"}, x.MULPD: {wasmfp.Double, true, "mul"},
-	x.DIVPS: {wasmfp.Single, true, "div"}, x.DIVPD: {wasmfp.Double, true, "div"},
-	x.SQRTPS: {wasmfp.Single, true, "sqrt"}, x.SQRTPD: {wasmfp.Double, true, "sqrt"},
-	x.MINPS: {wasmfp.Single, true, "min"}, x.MINPD: {wasmfp.Double, true, "min"},
-	x.MAXPS: {wasmfp.Single, true, "max"}, x.MAXPD: {wasmfp.Double, true, "max"},
-	x.CMPSS: {wasmfp.Single, false, "cmp"}, x.CMPSD_XMM: {wasmfp.Double, false, "cmp"},
-	x.CMPPS: {wasmfp.Single, true, "cmp"}, x.CMPPD: {wasmfp.Double, true, "cmp"},
-	x.ADDSUBPS: {wasmfp.Single, true, "addsub"}, x.ADDSUBPD: {wasmfp.Double, true, "addsub"},
-	x.HADDPS: {wasmfp.Single, true, "hadd"}, x.HADDPD: {wasmfp.Double, true, "hadd"},
-	x.HSUBPS: {wasmfp.Single, true, "hsub"}, x.HSUBPD: {wasmfp.Double, true, "hsub"},
+	x.ADDSS: {w.Single, false, "add"}, x.ADDSD: {w.Double, false, "add"},
+	x.SUBSS: {w.Single, false, "sub"}, x.SUBSD: {w.Double, false, "sub"},
+	x.MULSS: {w.Single, false, "mul"}, x.MULSD: {w.Double, false, "mul"},
+	x.DIVSS: {w.Single, false, "div"}, x.DIVSD: {w.Double, false, "div"},
+	x.SQRTSS: {w.Single, false, "sqrt"}, x.SQRTSD: {w.Double, false, "sqrt"},
+	x.MINSS: {w.Single, false, "min"}, x.MINSD: {w.Double, false, "min"},
+	x.MAXSS: {w.Single, false, "max"}, x.MAXSD: {w.Double, false, "max"},
+	x.ADDPS: {w.Single, true, "add"}, x.ADDPD: {w.Double, true, "add"},
+	x.SUBPS: {w.Single, true, "sub"}, x.SUBPD: {w.Double, true, "sub"},
+	x.MULPS: {w.Single, true, "mul"}, x.MULPD: {w.Double, true, "mul"},
+	x.DIVPS: {w.Single, true, "div"}, x.DIVPD: {w.Double, true, "div"},
+	x.SQRTPS: {w.Single, true, "sqrt"}, x.SQRTPD: {w.Double, true, "sqrt"},
+	x.MINPS: {w.Single, true, "min"}, x.MINPD: {w.Double, true, "min"},
+	x.MAXPS: {w.Single, true, "max"}, x.MAXPD: {w.Double, true, "max"},
+	x.CMPSS: {w.Single, false, "cmp"}, x.CMPSD_XMM: {w.Double, false, "cmp"},
+	x.CMPPS: {w.Single, true, "cmp"}, x.CMPPD: {w.Double, true, "cmp"},
+	x.ADDSUBPS: {w.Single, true, "addsub"}, x.ADDSUBPD: {w.Double, true, "addsub"},
+	x.HADDPS: {w.Single, true, "hadd"}, x.HADDPD: {w.Double, true, "hadd"},
+	x.HSUBPS: {w.Single, true, "hsub"}, x.HSUBPD: {w.Double, true, "hsub"},
 }
 
 // sseFloat translates the floating point of SSE that it takes.
@@ -275,9 +273,9 @@ func (t *xwtr) sseConvert() bool {
 		if !isX {
 			return false
 		}
-		k := wasmfp.K{Dbl: op == x.CVTSI2SD}
+		k := w.K{Dbl: op == x.CVTSI2SD}
 		bits := t.width(b)
-		src, ok := t.operand(b, bits, wasmjit.Load)
+		src, ok := t.operand(b, bits, w.Load)
 		if !ok || bits != 4 && bits != 8 {
 			return false
 		}
@@ -299,7 +297,7 @@ func (t *xwtr) sseConvert() bool {
 		if !isReg {
 			return false
 		}
-		k := wasmfp.K{Dbl: op == x.CVTTSD2SI || op == x.CVTSD2SI}
+		k := w.K{Dbl: op == x.CVTTSD2SI || op == x.CVTSD2SI}
 		size := 4
 		if k.Dbl {
 			size = 8
@@ -311,9 +309,9 @@ func (t *xwtr) sseConvert() bool {
 		_, bytes, _ := regInfo(r)
 		e := t.fp()
 		xl := t.flocal(k, func() { src(0) })
-		mode := wasmfp.RoundNearest
+		mode := w.RoundNearest
 		if op == x.CVTTSS2SI || op == x.CVTTSD2SI {
-			mode = wasmfp.RoundZero
+			mode = w.RoundZero
 		}
 		v := t.Tmp(w.I64)
 		e.ToInt(k, xl, 8*bytes, false, mode)
@@ -325,7 +323,7 @@ func (t *xwtr) sseConvert() bool {
 			return false
 		}
 		widen := op == x.CVTSS2SD || op == x.CVTPS2PD
-		from, to := wasmfp.Double, wasmfp.Single
+		from, to := w.Double, w.Single
 		if widen {
 			from, to = to, from
 		}
@@ -388,7 +386,7 @@ func (t *xwtr) sseConvert() bool {
 			return false
 		}
 		toFloat := op == x.CVTDQ2PS || op == x.CVTDQ2PD
-		k := wasmfp.K{Dbl: op == x.CVTDQ2PD || op == x.CVTTPD2DQ || op == x.CVTPD2DQ}
+		k := w.K{Dbl: op == x.CVTDQ2PD || op == x.CVTTPD2DQ || op == x.CVTPD2DQ}
 		elems := 4
 		if k.Dbl {
 			elems = 2
@@ -401,7 +399,7 @@ func (t *xwtr) sseConvert() bool {
 			if s, isX := xmmOf(b); isX {
 				ints = func(e int) { t.xget(s); c.SIMDLane(w.I32x4Extract, byte(e)) }
 			} else if m, isMem := b.(x.Mem); isMem {
-				h, ok := t.vmem(m, size, wasmjit.Load, op == x.CVTDQ2PS && t.lane == nil)
+				h, ok := t.vmem(m, size, w.Load, op == x.CVTDQ2PS && t.lane == nil)
 				if !ok {
 					return false
 				}
@@ -425,9 +423,9 @@ func (t *xwtr) sseConvert() bool {
 				continue
 			}
 			xl := t.flocal(k, func() { floats(el) })
-			mode := wasmfp.RoundNearest
+			mode := w.RoundNearest
 			if op == x.CVTTPS2DQ || op == x.CVTTPD2DQ {
-				mode = wasmfp.RoundZero
+				mode = w.RoundZero
 			}
 			v := t.Tmp(w.I64)
 			e.ToInt(k, xl, 32, false, mode)
@@ -469,7 +467,7 @@ func (t *xwtr) sseRound() bool {
 	if !isX || !isImm {
 		return false
 	}
-	k := wasmfp.K{Dbl: op == x.ROUNDSD || op == x.ROUNDPD}
+	k := w.K{Dbl: op == x.ROUNDSD || op == x.ROUNDPD}
 	size := 4
 	if k.Dbl {
 		size = 8
@@ -482,9 +480,9 @@ func (t *xwtr) sseRound() bool {
 	if !ok {
 		return false
 	}
-	mode := []int{wasmfp.RoundNearest, wasmfp.RoundMinus, wasmfp.RoundPlus, wasmfp.RoundZero}[imm&3]
+	mode := []int{w.RoundNearest, w.RoundMinus, w.RoundPlus, w.RoundZero}[imm&3]
 	if imm&4 != 0 {
-		mode = wasmfp.RoundNearest // MXCSR's, which fp checks
+		mode = w.RoundNearest // MXCSR's, which fp checks
 	}
 	e := t.fp()
 	var rs []uint32
@@ -494,7 +492,7 @@ func (t *xwtr) sseRound() bool {
 		t.bail()
 		xd := xl
 		if !k.Dbl {
-			xd = t.flocal(wasmfp.Double, func() { c.LocalGet(xl); c.Op(w.F64PromoteF32) })
+			xd = t.flocal(w.Double, func() { c.LocalGet(xl); c.Op(w.F64PromoteF32) })
 		}
 		rd := t.Tmp(w.F64)
 		e.Round(xd, mode)
@@ -555,7 +553,7 @@ func (t *xwtr) sseShuffleFP() bool {
 			if !isMem || t.lane != nil {
 				return false
 			}
-			h, ok := t.vmem(m, 8, wasmjit.Load, false)
+			h, ok := t.vmem(m, 8, w.Load, false)
 			if !ok {
 				return false
 			}
@@ -570,7 +568,7 @@ func (t *xwtr) sseShuffleFP() bool {
 		if !isMem || !isX || t.lane != nil {
 			return false
 		}
-		h, ok := t.vmem(m, 8, wasmjit.Store, false)
+		h, ok := t.vmem(m, 8, w.Store, false)
 		if !ok {
 			return false
 		}
@@ -586,7 +584,7 @@ func (t *xwtr) sseShuffleFP() bool {
 			return false
 		}
 		_, n, _ := regInfo(r)
-		h, ok := t.vmem(m, n, wasmjit.Store, false)
+		h, ok := t.vmem(m, n, w.Store, false)
 		if !ok {
 			return false
 		}
@@ -609,7 +607,7 @@ func (t *xwtr) sseShuffleFP() bool {
 		src = func() { t.xget(s) }
 	} else if m, isMem := b.(x.Mem); isMem {
 		aligned := t.lane == nil && op != x.MOVDDUP && op != x.MOVSLDUP && op != x.MOVSHDUP
-		h, ok := t.vmem(m, srcSize, wasmjit.Load, aligned)
+		h, ok := t.vmem(m, srcSize, w.Load, aligned)
 		if !ok {
 			return false
 		}
@@ -737,7 +735,7 @@ func (t *xwtr) sseReciprocal() bool {
 	if packed {
 		elems = 4
 	}
-	src, ok := t.fsrc(wasmfp.Single, i.Args[1], 4*elems, packed && t.lane == nil)
+	src, ok := t.fsrc(w.Single, i.Args[1], 4*elems, packed && t.lane == nil)
 	if !ok {
 		return false
 	}
@@ -792,13 +790,13 @@ func (t *xwtr) sseReciprocal() bool {
 			c.I32Const(0x7f800000)
 			c.Op(w.I32GtU)
 		})
-		results[el] = t.flocal(wasmfp.Single, func() {
+		results[el] = t.flocal(w.Single, func() {
 			c.LocalGet(r)
 			c.Op(w.F32ReinterpretI32)
 		})
 	}
 	for el, l := range results {
-		t.xsetFloat(wasmfp.Single, d, el, l)
+		t.xsetFloat(w.Single, d, el, l)
 	}
 	return true
 }
@@ -808,9 +806,9 @@ func (t *xwtr) sseReciprocal() bool {
 // elements its low bits choose, zeros in the others.
 func (t *xwtr) sseDot() bool {
 	i := &t.inst
-	k, n := wasmfp.Single, 4
+	k, n := w.Single, 4
 	if i.Op == x.DPPD {
-		k, n = wasmfp.Double, 8
+		k, n = w.Double, 8
 	}
 	d, isX := xmmOf(i.Args[0])
 	v, isImm := i.Args[2].(x.Imm)

@@ -12,25 +12,25 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/mmu"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
-	"github.com/adrianliechti/roomette/internal/wasmjit/jittest"
+	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/wasm/wasmtest"
 )
 
 // These tests run in Node (GOOS=js): the blocks of x86-64 code run in its
 // WebAssembly, against the interpreter on a copy of the same memory.
 
 const (
-	xtCPU    = jittest.CPU
-	xtRegs   = jittest.Regs
-	xtCode   = jittest.Code
-	xtData   = jittest.Data
-	xtStack  = jittest.Stack
-	xtBudget = jittest.Budget
+	xtCPU    = wasmtest.CPU
+	xtRegs   = wasmtest.Regs
+	xtCode   = wasmtest.Code
+	xtData   = wasmtest.Data
+	xtStack  = wasmtest.Stack
+	xtBudget = wasmtest.Budget
 )
 
-type xmachine struct{ *jittest.Machine }
+type xmachine struct{ *wasmtest.Machine }
 
-func newXMachine() *xmachine { return &xmachine{jittest.NewMachine(mmu.R | mmu.X)} }
+func newXMachine() *xmachine { return &xmachine{wasmtest.NewMachine(mmu.R | mmu.X)} }
 
 func (m *xmachine) code(b []byte) {
 	for i, v := range b {
@@ -38,7 +38,7 @@ func (m *xmachine) code(b []byte) {
 	}
 }
 
-type xstep = jittest.Step
+type xstep = wasmtest.Step
 
 func xRunRef(ram []byte, slice uint64) []xstep {
 	cpu := New(ram, mmu.NewSpace(ram))
@@ -54,12 +54,12 @@ func xRunRef(ram []byte, slice uint64) []xstep {
 	return steps
 }
 
-type xjsGuest = jittest.Guest
+type xjsGuest = wasmtest.Guest
 
 var xtHot uint32 = 1
 
 func newXJSGuest(t testing.TB, image []byte) *xjsGuest {
-	g := jittest.NewGuest(image)
+	g := wasmtest.NewGuest(image)
 	mem := mmu.NewSpace(g.RAM)
 	mem.Mirror = g.Mirror
 	mem.OnStore(func(_ uint64, page []byte) { g.JIT.Written(page) })
@@ -947,13 +947,13 @@ func TestWasmValidAnyBytes(t *testing.T) {
 	module := js.Global().Get("WebAssembly").Get("Module")
 	for range 2 {
 		r.Read(page)
-		var funcs []wasmjit.Func
+		var funcs []wasm.Func
 		for off := range uint64(4096) {
 			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {
-				b := wasmjit.Module(funcs, 1)
+				b := wasm.BlockModule(funcs, 1)
 				a := js.Global().Get("Uint8Array").New(len(b))
 				js.CopyBytesToJS(a, b)
 				func() {

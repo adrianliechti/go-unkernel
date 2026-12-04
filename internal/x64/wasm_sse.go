@@ -1,16 +1,14 @@
 package x64
 
 import (
-	"github.com/adrianliechti/roomette/internal/wasmfp"
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
 // SSE for the translator to WebAssembly: where the XMM and YMM registers
 // are (struct kw_x64_regs, or locals in a VEX instruction's lanes), their
 // operands of memory, the emitter of floating point with what MXCSR
-// collects of it (wasmfp), WebAssembly's SIMD by the size of lanes; and
+// collects of it (w.Emitter), WebAssembly's SIMD by the size of lanes; and
 // the moves, the bitwise operations and the comparisons and masks that
 // string functions use.
 
@@ -24,14 +22,14 @@ func (t *xwtr) mxcsr() bool {
 		return false
 	}
 	if op == x.STMXCSR || op == x.VSTMXCSR {
-		t.lookup(4, wasmjit.Store)
+		t.lookup(4, w.Store)
 		c.LocalGet(t.h)
 		c.LocalGet(xlRegs)
 		c.Mem(w.I32Load, 0, 2, xrMXCSR)
 		c.Mem(w.I32Store, 0, 0, 0)
 		return true
 	}
-	t.lookup(4, wasmjit.Load)
+	t.lookup(4, w.Load)
 	v := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.Mem(w.I32Load, 0, 0, 0)
@@ -97,7 +95,7 @@ func (t *xwtr) v128(a x.Arg, aligned bool) (func(), bool) {
 	if !ok {
 		return nil, false
 	}
-	h, ok := t.vmem(m, 16, wasmjit.Load, aligned)
+	h, ok := t.vmem(m, 16, w.Load, aligned)
 	if !ok {
 		return nil, false
 	}
@@ -158,7 +156,7 @@ func (t *xwtr) sseBasic() bool {
 		if !isMem || !isX {
 			return false
 		}
-		h, ok := t.vmem(m, 16, wasmjit.Store, aligned)
+		h, ok := t.vmem(m, 16, w.Store, aligned)
 		if !ok {
 			return false
 		}
@@ -176,7 +174,7 @@ func (t *xwtr) sseBasic() bool {
 		_, fromMem := b.(x.Mem)
 		switch v := b.(type) {
 		case x.Mem:
-			h, ok := t.vmem(v, n, wasmjit.Load, false)
+			h, ok := t.vmem(v, n, w.Load, false)
 			if !ok {
 				return false
 			}
@@ -215,7 +213,7 @@ func (t *xwtr) sseBasic() bool {
 			}
 			return t.writeReg(v, func() { c.LocalGet(t.t0) })
 		case x.Mem:
-			h, ok := t.vmem(v, n, wasmjit.Store, false)
+			h, ok := t.vmem(v, n, w.Store, false)
 			if !ok {
 				return false
 			}
@@ -304,10 +302,10 @@ func (t *xwtr) xget(n int) {
 	t.C.V128Load(0, ymmOff(n))
 }
 
-func fpKind(n int) wasmfp.K { return wasmfp.K{Dbl: n == 8} }
+func fpKind(n int) w.K { return w.K{Dbl: n == 8} }
 
 // xfloat pushes element e of format k of XMM n.
-func (t *xwtr) xfloat(k wasmfp.K, n, e int) {
+func (t *xwtr) xfloat(k w.K, n, e int) {
 	c := &t.C
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
@@ -327,7 +325,7 @@ func (t *xwtr) xfloat(k wasmfp.K, n, e int) {
 }
 
 // xsetFloat writes local l, of format k, to element e of XMM n.
-func (t *xwtr) xsetFloat(k wasmfp.K, n, e int, l uint32) {
+func (t *xwtr) xsetFloat(k w.K, n, e int, l uint32) {
 	c := &t.C
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
@@ -372,7 +370,7 @@ func (t *xwtr) precision() {
 // fp is the emitter of floating point. It leaves the block for the
 // interpreter unless MXCSR masks every exception and rounds to nearest,
 // without FTZ or DAZ.
-func (t *xwtr) fp() *wasmfp.Emitter {
+func (t *xwtr) fp() *w.Emitter {
 	c := &t.C
 	c.LocalGet(xlRegs)
 	c.Mem(w.I32Load, 0, 2, xrMXCSR)
@@ -386,7 +384,7 @@ func (t *xwtr) fp() *wasmfp.Emitter {
 
 // fsrc is how an instruction's source of floating point is read: element
 // e of format k, of a register or of memory (aligned if packed).
-func (t *xwtr) fsrc(k wasmfp.K, b x.Arg, size int, aligned bool) (func(e int), bool) {
+func (t *xwtr) fsrc(k w.K, b x.Arg, size int, aligned bool) (func(e int), bool) {
 	c := &t.C
 	if s, isX := xmmOf(b); isX {
 		return func(e int) { t.xfloat(k, s, e) }, true
@@ -395,7 +393,7 @@ func (t *xwtr) fsrc(k wasmfp.K, b x.Arg, size int, aligned bool) (func(e int), b
 	if !isMem {
 		return nil, false
 	}
-	h, ok := t.vmem(m, size, wasmjit.Load, aligned)
+	h, ok := t.vmem(m, size, w.Load, aligned)
 	if !ok {
 		return nil, false
 	}
@@ -410,7 +408,7 @@ func (t *xwtr) fsrc(k wasmfp.K, b x.Arg, size int, aligned bool) (func(e int), b
 }
 
 // local is a new local of the format, set to what push pushes.
-func (t *xwtr) flocal(k wasmfp.K, push func()) uint32 {
+func (t *xwtr) flocal(k w.K, push func()) uint32 {
 	l := t.Tmp(k.Ty())
 	push()
 	t.C.LocalSet(l)

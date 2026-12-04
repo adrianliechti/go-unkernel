@@ -1,4 +1,4 @@
-package wasmjit
+package wasm
 
 import (
 	"math/rand"

@@ -4,7 +4,7 @@ import (
 	"math"
 	"math/bits"
 
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The AdvSIMD instructions of integers that the translator to WebAssembly

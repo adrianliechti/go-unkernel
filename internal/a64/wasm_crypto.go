@@ -1,8 +1,7 @@
 package a64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // AES and the AdvSIMD loads and stores of structures of one element, for
@@ -38,7 +37,7 @@ func (t *wtr) aes(inst uint32) bool {
 		c.Shuffle(lanes)
 		c.LocalTee(v)
 		c.LocalSet(r)
-		box := uint32(wasmjit.DataAt)
+		box := uint32(w.DataAt)
 		if op == 5 {
 			box += 256
 		}

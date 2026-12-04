@@ -3,8 +3,7 @@ package x64
 import (
 	"slices"
 
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -61,7 +60,7 @@ func (t *xwtr) avx() bool {
 				halves[k] = func() { c.LocalGet(xlRegs); c.V128Load(0, off) }
 			}
 		} else if m, isMem := b.(x.Mem); isMem && i.MemBytes == size {
-			h, ok := t.vmem(m, size, wasmjit.Load, aligned)
+			h, ok := t.vmem(m, size, w.Load, aligned)
 			if !ok {
 				return false
 			}
@@ -95,7 +94,7 @@ func (t *xwtr) avx() bool {
 	if !isMem || !isV || i.MemBytes != size {
 		return false
 	}
-	h, ok := t.vmem(m, size, wasmjit.Store, aligned)
+	h, ok := t.vmem(m, size, w.Store, aligned)
 	if !ok {
 		return false
 	}
@@ -132,7 +131,7 @@ func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
 	case n != 1 && n != 2 && n != 4 && n != 8 && n != 16 && n != 32:
 		return halves, 0, false
 	}
-	h, ok := t.vmem(m, n, wasmjit.Load, false)
+	h, ok := t.vmem(m, n, w.Load, false)
 	if !ok {
 		return halves, 0, false
 	}
@@ -185,7 +184,7 @@ func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
 	if !isMem || n != 4 && n != 8 && n != 16 && n != 32 {
 		return false
 	}
-	h, ok := t.vmem(m, n, wasmjit.Store, false)
+	h, ok := t.vmem(m, n, w.Store, false)
 	if !ok {
 		return false
 	}
@@ -376,7 +375,7 @@ func (t *xwtr) vexLanes(f sseForm) bool {
 }
 
 // vexFMA translates an instruction of FMA, element by element with
-// wasmfp's fused multiply-add.
+// the Emitter's fused multiply-add.
 func (t *xwtr) vexFMA(sh fmaShape) bool {
 	c := &t.C
 	a := t.inst.Args

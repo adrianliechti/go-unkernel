@@ -1,16 +1,16 @@
 package a64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // Half precision (FEAT_FP16) for the translator to WebAssembly. A number of
 // half precision is exactly a double, which is where the translator keeps
-// it (wasmfp's half.go): in the half mode of an instruction (t.half),
-// felem, fload and their kin load halves into locals of f64 and fbits and
-// fput round doubles to half precision.
+// it (half.go of internal/wasm): in the half mode of an instruction
+// (t.half), felem, fload and their kin load halves into locals of f64 and
+// fbits and fput round doubles to half precision.
 
-// halfLoad, halfStore and ffmaHalf are wasmfp's.
+// halfLoad, halfStore and ffmaHalf are internal/wasm's.
 func (t *wtr) halfLoad(push func()) uint32 { return t.fpe().HalfLoad(push) }
 func (t *wtr) halfStore(l uint32)          { t.fpe().HalfStore(l) }
 func (t *wtr) ffmaHalf(c0, a, b, r uint32) { t.fpe().HalfFMA(c0, a, b, r) }

@@ -1,10 +1,8 @@
 package a64
 
 import (
-	"github.com/adrianliechti/roomette/internal/wasmfp"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	"math"
-
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
 )
 
 // Scalar floating point of single and double precision, for the translator
@@ -28,11 +26,11 @@ const (
 )
 
 // wfp is a format of scalar floating point: single or double.
-type wfp = wasmfp.K
+type wfp = w.K
 
 var (
-	wSingle = wasmfp.Single
-	wDouble = wasmfp.Double
+	wSingle = w.Single
+	wDouble = w.Double
 )
 
 // fkindH is fkind, and half precision for a guest with FP16, in the half
@@ -635,8 +633,8 @@ func (t *wtr) fpFixed(inst uint32) bool {
 }
 
 // fpe is the emitter of floating point for the instruction.
-func (t *wtr) fpe() *wasmfp.Emitter {
-	return &wasmfp.Emitter{C: &t.C, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact}
+func (t *wtr) fpe() *w.Emitter {
+	return &w.Emitter{C: &t.C, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact}
 }
 
 func (t *wtr) fpTemp(ty byte) uint32 {

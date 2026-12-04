@@ -1,8 +1,7 @@
 package x64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -20,7 +19,7 @@ func (t *xwtr) push() (ok, end bool) {
 	var src xopnd
 	switch b := a.(type) {
 	case x.Reg, x.Imm:
-		src, ok = t.operand(b, 8, wasmjit.Load)
+		src, ok = t.operand(b, 8, w.Load)
 		if !ok {
 			return false, false
 		}
@@ -33,7 +32,7 @@ func (t *xwtr) push() (ok, end bool) {
 	c.I64Const(8)
 	c.Op(w.I64Sub)
 	c.LocalTee(t.t1)
-	t.lookup(8, wasmjit.Store)
+	t.lookup(8, w.Store)
 	t.storeH(8, func() { c.LocalGet(t.t0) })
 	c.LocalGet(t.t1)
 	t.Set(4)
@@ -53,7 +52,7 @@ func (t *xwtr) pop() (ok, end bool) {
 		return false, false
 	}
 	t.Get(4)
-	t.lookup(8, wasmjit.Load)
+	t.lookup(8, w.Load)
 	t.loadH(8)
 	c.LocalSet(t.t0)
 	t.Get(4)
@@ -73,7 +72,7 @@ func (t *xwtr) leaveFrame() (ok, end bool) {
 	}
 	t.Get(5)
 	c.LocalTee(t.t1)
-	t.lookup(8, wasmjit.Load)
+	t.lookup(8, w.Load)
 	t.loadH(8)
 	c.LocalSet(t.t0)
 	c.LocalGet(t.t1)
@@ -98,12 +97,12 @@ func (t *xwtr) call() (ok, end bool) {
 	c.I64Const(8)
 	c.Op(w.I64Sub)
 	c.LocalTee(t.t1)
-	t.lookup(8, wasmjit.Store)
+	t.lookup(8, w.Store)
 	t.storeH(8, func() { t.pushPC(t.next()) })
 	c.LocalGet(t.t1)
 	t.Set(4)
 	t.target(t.next())
-	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, w.ResultContinue)
 	return true, true
 }
 
@@ -113,7 +112,7 @@ func (t *xwtr) ret() (ok, end bool) {
 	_, a, _, _ := t.args()
 	t.Get(4)
 	c.LocalTee(t.t1)
-	t.lookup(8, wasmjit.Load)
+	t.lookup(8, w.Load)
 	t.loadH(8)
 	c.LocalSet(t.t0)
 	c.LocalGet(t.t1)
@@ -124,7 +123,7 @@ func (t *xwtr) ret() (ok, end bool) {
 	c.I64Const(8 + pop)
 	c.Op(w.I64Add)
 	t.Set(4)
-	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, w.ResultContinue)
 	return true, true
 }
 
@@ -148,7 +147,7 @@ func (t *xwtr) jmp() (ok, end bool) {
 		return false, false
 	}
 	c.LocalSet(t.t0)
-	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, w.ResultContinue)
 	return true, true
 }
 
@@ -167,7 +166,7 @@ func (t *xwtr) syscall() (ok, end bool) {
 	t.Set(11)
 	next := t.next()
 	t.target(next)
-	t.ExitIn(-1, int64(next), wasmjit.ResultSyscall)
+	t.ExitIn(-1, int64(next), w.ResultSyscall)
 	return true, true
 }
 
@@ -213,7 +212,7 @@ func (t *xwtr) jcc() (ok, end bool) {
 	}
 	c.If(w.Void)
 	if !t.again(to) {
-		t.ExitIn(t.k+1, to, wasmjit.ResultContinue)
+		t.ExitIn(t.k+1, to, w.ResultContinue)
 	}
 	c.End()
 	if to >= 0 {
@@ -223,7 +222,7 @@ func (t *xwtr) jcc() (ok, end bool) {
 		// A branch back to the start ends the block, which is then a
 		// loop of WebAssembly.
 		next := t.next()
-		t.ExitIn(-1, int64(next), wasmjit.ResultContinue)
+		t.ExitIn(-1, int64(next), w.ResultContinue)
 		t.target(next)
 		return true, true
 	}
@@ -249,7 +248,7 @@ func (t *xwtr) branchTarget(a x.Arg) bool {
 		if !t.address(v, true) {
 			return false
 		}
-		t.lookup(8, wasmjit.Load)
+		t.lookup(8, w.Load)
 		t.loadH(8)
 		return true
 	}
@@ -279,14 +278,14 @@ func (t *xwtr) pushPopFlags() bool {
 		c.I64Const(8)
 		c.Op(w.I64Sub)
 		c.LocalTee(t.t1)
-		t.lookup(8, wasmjit.Store)
+		t.lookup(8, w.Store)
 		t.storeH(8, func() { c.LocalGet(t.t0) })
 		c.LocalGet(t.t1)
 		t.Set(4)
 		return true
 	}
 	t.Get(4)
-	t.lookup(8, wasmjit.Load)
+	t.lookup(8, w.Load)
 	t.loadH(8)
 	c.LocalTee(t.t0)
 	c.I64Const(tf)

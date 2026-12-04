@@ -3,8 +3,7 @@ package x64
 import (
 	"math/bits"
 
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -28,21 +27,21 @@ func (t *xwtr) mov() (ok, end bool) {
 			return false, false
 		}
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false, false
 	}
 	if _, mem := a.(x.Mem); mem {
 		src.get()
 		c.LocalSet(t.t0)
-		dst, ok := t.operand(a, n, wasmjit.Store)
+		dst, ok := t.operand(a, n, w.Store)
 		if !ok {
 			return false, false
 		}
 		dst.set(func() { c.LocalGet(t.t0) })
 		return true, false
 	}
-	dst, ok := t.operand(a, n, wasmjit.Store)
+	dst, ok := t.operand(a, n, w.Store)
 	if !ok {
 		return false, false
 	}
@@ -54,11 +53,11 @@ func (t *xwtr) mov() (ok, end bool) {
 func (t *xwtr) movExtend() (ok, end bool) {
 	op, a, b, n := t.args()
 	sw := t.width(b)
-	src, ok := t.operand(b, sw, wasmjit.Load)
+	src, ok := t.operand(b, sw, w.Load)
 	if !ok {
 		return false, false
 	}
-	dst, ok := t.operand(a, n, wasmjit.Store)
+	dst, ok := t.operand(a, n, w.Store)
 	if !ok {
 		return false, false
 	}
@@ -90,15 +89,15 @@ func (t *xwtr) alu() (ok, end bool) {
 	c := &t.C
 	op, a, b, n := t.args()
 	write := op != x.CMP && op != x.TEST
-	access := wasmjit.Load
+	access := w.Load
 	if write {
-		access = wasmjit.Modify
+		access = w.Modify
 	}
 	dst, ok := t.operand(a, n, access)
 	if !ok {
 		return false, false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false, false
 	}
@@ -136,7 +135,7 @@ func (t *xwtr) alu() (ok, end bool) {
 func (t *xwtr) unary() (ok, end bool) {
 	c := &t.C
 	op, a, _, n := t.args()
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false, false
 	}
@@ -272,7 +271,7 @@ func (t *xwtr) cmov() (ok, end bool) {
 	c := &t.C
 	op, a, b, n := t.args()
 	cc, _ := ccOf(op)
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false, false
 	}
@@ -295,7 +294,7 @@ func (t *xwtr) setcc() (ok, end bool) {
 	c := &t.C
 	op, a, _, _ := t.args()
 	cc, _ := ccOf(op)
-	dst, ok := t.operand(a, 1, wasmjit.Store)
+	dst, ok := t.operand(a, 1, w.Store)
 	if !ok {
 		return false, false
 	}
@@ -319,7 +318,7 @@ func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
 	if k >= bits {
 		return false
 	}
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false
 	}
@@ -420,11 +419,11 @@ func (t *xwtr) imul(n int) bool {
 	if !isReg {
 		return false
 	}
-	lo, ok := t.operand(l, n, wasmjit.Load)
+	lo, ok := t.operand(l, n, w.Load)
 	if !ok {
 		return false
 	}
-	ro, ok := t.operand(r, n, wasmjit.Load)
+	ro, ok := t.operand(r, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -551,7 +550,7 @@ func (t *xwtr) umulh(a, b uint32) {
 // shiftCL translates SHL, SHR and SAR by CL.
 func (t *xwtr) shiftCL(op x.Op, a x.Arg, n int) bool {
 	c := &t.C
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false
 	}
@@ -706,7 +705,7 @@ func (t *xwtr) bitScan() bool {
 	if !isReg {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -750,7 +749,7 @@ func (t *xwtr) bitScan() bool {
 // times it.
 func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 	c := &t.C
-	src, ok := t.operand(a, n, wasmjit.Load)
+	src, ok := t.operand(a, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -832,9 +831,9 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 func (t *xwtr) bitTest() bool {
 	op, a, b, n := t.args()
 	c := &t.C
-	access := wasmjit.Modify
+	access := w.Modify
 	if op == x.BT {
-		access = wasmjit.Load
+		access = w.Load
 	}
 	if m, mem := a.(x.Mem); mem {
 		if r, isReg := b.(x.Reg); isReg {
@@ -848,7 +847,7 @@ func (t *xwtr) bitTest() bool {
 	if !ok {
 		return false
 	}
-	bit, ok := t.operand(b, n, wasmjit.Load)
+	bit, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -895,11 +894,11 @@ func (t *xwtr) bitTest() bool {
 func (t *xwtr) carryArith() bool {
 	op, a, b, n := t.args()
 	c := &t.C
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -965,7 +964,7 @@ func (t *xwtr) carryArith() bool {
 func (t *xwtr) div() bool {
 	op, a, _, n := t.args()
 	c := &t.C
-	src, ok := t.operand(a, n, wasmjit.Load)
+	src, ok := t.operand(a, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -1074,11 +1073,11 @@ func (t *xwtr) xchgMem(a, b x.Arg, n int) bool {
 	if !ok {
 		r, m = a.(x.Reg), b
 	}
-	dst, ok := t.operand(m, n, wasmjit.Modify)
+	dst, ok := t.operand(m, n, w.Modify)
 	if !ok {
 		return false
 	}
-	reg, ok := t.operand(r, n, wasmjit.Store)
+	reg, ok := t.operand(r, n, w.Store)
 	if !ok {
 		return false
 	}
@@ -1096,11 +1095,11 @@ func (t *xwtr) xchgMem(a, b x.Arg, n int) bool {
 func (t *xwtr) xadd() bool {
 	_, a, b, n := t.args()
 	c := &t.C
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Store)
+	src, ok := t.operand(b, n, w.Store)
 	if !ok {
 		return false
 	}
@@ -1128,11 +1127,11 @@ func (t *xwtr) xadd() bool {
 func (t *xwtr) cmpxchg() bool {
 	_, a, b, n := t.args()
 	c := &t.C
-	dst, ok := t.operand(a, n, wasmjit.Modify)
+	dst, ok := t.operand(a, n, w.Modify)
 	if !ok {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -1263,14 +1262,14 @@ func (t *xwtr) count(a x.Arg, n int) (int64, bool, bool) {
 // rotShift translates ROL, ROR, RCL, RCR, SHLD and SHRD.
 func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
 	c := &t.C
-	dst, ok := t.operand(dstA, n, wasmjit.Modify)
+	dst, ok := t.operand(dstA, n, w.Modify)
 	if !ok {
 		return false
 	}
 	double := op == x.SHLD || op == x.SHRD
 	var src xopnd
 	if double {
-		if src, ok = t.operand(srcA, n, wasmjit.Load); !ok {
+		if src, ok = t.operand(srcA, n, w.Load); !ok {
 			return false
 		}
 	}
@@ -1496,7 +1495,7 @@ func (t *xwtr) bitCount() bool {
 	if t.cpu == nil || t.cpu.isa&need == 0 || n == 1 {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -1591,11 +1590,11 @@ func (t *xwtr) movbe() bool {
 	if t.cpu == nil || t.cpu.isa&isaMOVBE == 0 || n == 1 {
 		return false
 	}
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
-	access := wasmjit.Store
+	access := w.Store
 	dst, ok := t.operand(a, n, access)
 	if !ok {
 		return false
@@ -1677,7 +1676,7 @@ func (t *xwtr) bmi() bool {
 	}
 	W := int64(8 * n)
 	l, r, out, cflag := t.t0, t.t1, t.t2, t.t3
-	lop, ok := t.operand(b, n, wasmjit.Load)
+	lop, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -1687,7 +1686,7 @@ func (t *xwtr) bmi() bool {
 	c.I64Const(0)
 	c.LocalSet(r)
 	if d != nil {
-		rop, ok := t.operand(d, n, wasmjit.Load)
+		rop, ok := t.operand(d, n, w.Load)
 		if !ok {
 			return false
 		}
@@ -1897,7 +1896,7 @@ func (t *xwtr) crc32() bool {
 		return false
 	}
 	n := t.width(b)
-	src, ok := t.operand(b, n, wasmjit.Load)
+	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false
 	}
@@ -1926,7 +1925,7 @@ func (t *xwtr) crc32() bool {
 		}
 		c.I64Const(0xffffffff)
 		c.Op(w.I64And, w.I64Xor)
-		wasmjit.CRC32(c, crc, i, 8*min(4, n-half), wasmjit.CRC32Castagnoli)
+		w.CRC32(c, crc, i, 8*min(4, n-half), w.CRC32Castagnoli)
 	}
 	return t.writeReg(ra, func() { c.LocalGet(crc) })
 }
@@ -1953,7 +1952,7 @@ func (t *xwtr) cmpxchg16b() bool {
 		c.LocalSet(regs[k])
 	}
 	c.LocalGet(t.va)
-	t.lookup(16, wasmjit.Modify)
+	t.lookup(16, w.Modify)
 	h := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(h)
@@ -2007,7 +2006,7 @@ func (t *xwtr) cmpxchg8b() bool {
 		c.LocalSet(regs[k])
 	}
 	c.LocalGet(t.va)
-	t.lookup(8, wasmjit.Modify)
+	t.lookup(8, w.Modify)
 	v, match := t.t0, t.newI64()
 	t.loadH(8)
 	c.LocalSet(v)

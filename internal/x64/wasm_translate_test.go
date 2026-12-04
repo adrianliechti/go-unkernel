@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // TestWasmTranslateAnyBytes translates blocks at every offset of pages of
@@ -24,7 +24,7 @@ func TestWasmTranslateAnyBytes(t *testing.T) {
 		for off := range uint64(4096) {
 			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
 				blocks++
-				_ = wasmjit.Module([]wasmjit.Func{f}, 1)
+				_ = wasm.BlockModule([]wasm.Func{f}, 1)
 			}
 		}
 	}

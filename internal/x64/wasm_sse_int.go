@@ -1,8 +1,7 @@
 package x64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -270,7 +269,7 @@ func (t *xwtr) sseInt() bool {
 		case x.Reg:
 			return t.writeReg(dst, func() { c.LocalGet(v) })
 		case x.Mem:
-			h, ok := t.vmem(dst, size, wasmjit.Store, false)
+			h, ok := t.vmem(dst, size, w.Store, false)
 			if !ok {
 				return false
 			}
@@ -295,7 +294,7 @@ func (t *xwtr) sseInt() bool {
 				c.SIMDLane(w.I32x4Extract, byte(imm>>6&3))
 				c.Op(w.I64ExtendI32U)
 			} else if m, isMem := b.(x.Mem); isMem && t.lane == nil {
-				h, ok := t.vmem(m, 4, wasmjit.Load, false)
+				h, ok := t.vmem(m, 4, w.Load, false)
 				if !ok {
 					return false
 				}
@@ -311,13 +310,13 @@ func (t *xwtr) sseInt() bool {
 			}
 			if m, isMem := b.(x.Mem); isMem {
 				bytes = size
-				h, ok := t.vmem(m, size, wasmjit.Load, false)
+				h, ok := t.vmem(m, size, w.Load, false)
 				if !ok {
 					return false
 				}
 				c.LocalGet(h)
 				c.Mem(xload(size), 0, 0, 0)
-			} else if src, ok := t.operand(b, t.width(b), wasmjit.Load); ok {
+			} else if src, ok := t.operand(b, t.width(b), w.Load); ok {
 				src.get()
 			} else {
 				return false
@@ -394,7 +393,7 @@ func (t *xwtr) sseInt() bool {
 		if s, isX := xmmOf(b); isX {
 			src = func() { t.xget(s) }
 		} else if m, isMem := b.(x.Mem); isMem && t.lane == nil {
-			h, ok := t.vmem(m, wd.from, wasmjit.Load, false)
+			h, ok := t.vmem(m, wd.from, w.Load, false)
 			if !ok {
 				return false
 			}

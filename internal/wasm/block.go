@@ -1,9 +1,7 @@
-package wasmjit
+package wasm
 
 import (
 	"slices"
-
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
 )
 
 // A Block builds the function of a block of guest code (Func), for the
@@ -17,7 +15,7 @@ import (
 // that the block changes anywhere are loaded at its start, so that an exit
 // before the change writes back what was there.
 type Block struct {
-	C      w.Code
+	C      Code
 	Locals []byte // the function's, after its two parameters
 
 	Arch  *Arch
@@ -96,7 +94,7 @@ type Flags interface {
 	StoreFlags(k uint32)
 	// EnterLoop emits to c, the start of the function of a block that is a
 	// loop, the code that has the flags as each time round expects them.
-	EnterLoop(c *w.Code)
+	EnterLoop(c *Code)
 }
 
 // Reset makes the block empty, for another block of guest code: Arch and
@@ -124,7 +122,7 @@ func (b *Block) Local(ty byte) uint32 {
 // ResetTmp; TmpI64, one of i64, and TmpF one of f32 or f64, until ResetTmp.
 func (b *Block) TmpI32() uint32 {
 	if b.iln == len(b.il) {
-		b.il = append(b.il, b.Local(w.I32))
+		b.il = append(b.il, b.Local(I32))
 	}
 	b.iln++
 	return b.il[b.iln-1]
@@ -132,16 +130,16 @@ func (b *Block) TmpI32() uint32 {
 
 func (b *Block) TmpI64() uint32 {
 	if b.jln == len(b.jl) {
-		b.jl = append(b.jl, b.Local(w.I64))
+		b.jl = append(b.jl, b.Local(I64))
 	}
 	b.jln++
 	return b.jl[b.jln-1]
 }
 
 func (b *Block) TmpF(double bool) uint32 {
-	j, ty := 0, byte(w.F32)
+	j, ty := 0, byte(F32)
 	if double {
-		j, ty = 1, w.F64
+		j, ty = 1, F64
 	}
 	if b.fln[j] == len(b.fl[j]) {
 		b.fl[j] = append(b.fl[j], b.Local(ty))
@@ -153,7 +151,7 @@ func (b *Block) TmpF(double bool) uint32 {
 // TmpV128 is a scratch local of v128, another each time until ResetTmp.
 func (b *Block) TmpV128() uint32 {
 	if b.vsn == len(b.vs) {
-		b.vs = append(b.vs, b.Local(w.V128))
+		b.vs = append(b.vs, b.Local(V128))
 	}
 	b.vsn++
 	return b.vs[b.vsn-1]
@@ -162,13 +160,13 @@ func (b *Block) TmpV128() uint32 {
 // Tmp is a scratch local of type ty, another each time until ResetTmp.
 func (b *Block) Tmp(ty byte) uint32 {
 	switch ty {
-	case w.I32:
+	case I32:
 		return b.TmpI32()
-	case w.I64:
+	case I64:
 		return b.TmpI64()
-	case w.F32:
+	case F32:
 		return b.TmpF(false)
-	case w.F64:
+	case F64:
 		return b.TmpF(true)
 	}
 	return b.TmpV128()
@@ -177,7 +175,7 @@ func (b *Block) Tmp(ty byte) uint32 {
 // TmpV is scratch local k of v128, the same each time.
 func (b *Block) TmpV(k int) uint32 {
 	if b.vl[k] == 0 {
-		b.vl[k] = b.Local(w.V128) + 1
+		b.vl[k] = b.Local(V128) + 1
 	}
 	return b.vl[k] - 1
 }
@@ -202,7 +200,7 @@ func (b *Block) Get(n int) {
 	if b.Reg[n] == 0 {
 		l := b.regLocal(n)
 		c.LocalGet(LRegs)
-		c.Mem(w.I64Load, 0, 3, b.Arch.RegOff[n])
+		c.Mem(I64Load, 0, 3, b.Arch.RegOff[n])
 		c.LocalTee(l)
 		return
 	}
@@ -211,7 +209,7 @@ func (b *Block) Get(n int) {
 
 // regLocal gives guest register n its local.
 func (b *Block) regLocal(n int) uint32 {
-	l := b.Local(w.I64)
+	l := b.Local(I64)
 	b.Reg[n] = l + 1
 	b.regs = append(b.regs, uint8(n))
 	return l
@@ -262,25 +260,25 @@ func (b *Block) Target(at int64) {
 // before.
 func (b *Block) Begin(off int64, tmp uint32) {
 	c := &b.C
-	c.Block(w.Void) // where exits go
-	c.Block(w.Void) // where ExitIn's go
+	c.Block(Void) // where exits go
+	c.Block(Void) // where ExitIn's go
 	if !b.Loop {
 		return
 	}
-	c.Loop(w.Void)
+	c.Loop(Void)
 	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, BudgetAt)
+	c.Mem(I64Load, 1, 3, BudgetAt)
 	c.LocalTee(tmp)
 	b.nAt = append(b.nAt, c.I64ConstFixed(0))
-	c.Op(w.I64LtS)
-	c.If(w.Void)
+	c.Op(I64LtS)
+	c.If(Void)
 	b.ExitIn(-1, off, ResultShort)
 	c.End()
 	c.I32Const(0)
 	c.LocalGet(tmp)
 	b.nAt = append(b.nAt, c.I64ConstFixed(0))
-	c.Op(w.I64Sub)
-	c.Mem(w.I64Store, 1, 3, BudgetAt)
+	c.Op(I64Sub)
+	c.Mem(I64Store, 1, 3, BudgetAt)
 }
 
 // Again branches to the start of the loop that the block is, for another
@@ -305,7 +303,7 @@ func (b *Block) leave(pc func(), code int32, done int) {
 	c.I32Const(int32(k))
 	c.LocalSet(b.XFK)
 	if c.Depth() < 1 {
-		panic("wasmjit: an exit outside the block's code")
+		panic("wasm: an exit outside the block's code")
 	}
 	c.Br(uint32(c.Depth() - 1))
 }
@@ -323,7 +321,7 @@ func (b *Block) ExitEnd(pc func(), code int32) { b.leave(pc, code, -1) }
 func (b *Block) ExitIn(done int, off int64, code int32) {
 	c := &b.C
 	if off < 0 || off > 4096 || code < 0 || code > 7 || done > 255 || c.Depth() < 2 {
-		b.leave(func() { c.LocalGet(LPage); c.I64Const(off); c.Op(w.I64Add) }, code, done)
+		b.leave(func() { c.LocalGet(LPage); c.I64Const(off); c.Op(I64Add) }, code, done)
 		return
 	}
 	k := b.Flags.FlagKind()
@@ -348,15 +346,15 @@ func (b *Block) unpack() {
 		c.LocalGet(b.XK)
 		if shift > 0 {
 			c.I32Const(shift)
-			c.Op(w.I32ShrU)
+			c.Op(I32ShrU)
 		}
 		c.I32Const(mask)
-		c.Op(w.I32And)
+		c.Op(I32And)
 	}
 	bits := int32(b.Arch.KindBits)
 	c.LocalGet(LPage)
 	field(0, 0x1fff)
-	c.Op(w.I64ExtendI32U, w.I64Add)
+	c.Op(I64ExtendI32U, I64Add)
 	c.LocalSet(b.XPC)
 	field(13, 7)
 	c.LocalSet(b.XCode)
@@ -366,7 +364,7 @@ func (b *Block) unpack() {
 	c.I64Const(0)
 	b.refunds = append(b.refunds, refund{c.I64ConstFixed(0), 0})
 	field(16, 0xff)
-	c.Op(w.I64ExtendI32U, w.I64Sub)
+	c.Op(I64ExtendI32U, I64Sub)
 	field(24+bits, 1)
 	c.Select()
 	c.LocalSet(b.XRefund)
@@ -379,7 +377,7 @@ func (b *Block) tail(n int) {
 		if b.Dirty&(1<<r) != 0 {
 			c.LocalGet(LRegs)
 			c.LocalGet(b.Reg[r] - 1)
-			c.Mem(w.I64Store, 0, 3, b.Arch.RegOff[r])
+			c.Mem(I64Store, 0, 3, b.Arch.RegOff[r])
 		}
 	}
 	for k := uint32(1); k < 1<<b.Arch.KindBits; k++ {
@@ -388,26 +386,26 @@ func (b *Block) tail(n int) {
 		}
 		c.LocalGet(b.XFK)
 		c.I32Const(int32(k))
-		c.Op(w.I32Eq)
-		c.If(w.Void)
+		c.Op(I32Eq)
+		c.If(Void)
 		b.Flags.StoreFlags(k)
 		c.End()
 	}
 	c.LocalGet(LRegs)
 	c.LocalGet(b.XPC)
-	c.Mem(w.I64Store, 0, 3, b.Arch.PC)
+	c.Mem(I64Store, 0, 3, b.Arch.PC)
 	// The budget: a loop charged it at its start, each time round; a
 	// block that is not one charges what ran of it here.
 	c.I32Const(0)
 	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, BudgetAt)
+	c.Mem(I64Load, 1, 3, BudgetAt)
 	c.LocalGet(b.XRefund)
 	if !b.Loop {
 		c.I64Const(-int64(n))
-		c.Op(w.I64Add)
+		c.Op(I64Add)
 	}
-	c.Op(w.I64Add)
-	c.Mem(w.I64Store, 1, 3, BudgetAt)
+	c.Op(I64Add)
+	c.Mem(I64Store, 1, 3, BudgetAt)
 	Chain(c, LRegs, b.XPC, b.XCode, b.E, b.Arch.Align)
 }
 
@@ -431,16 +429,16 @@ func (b *Block) Finish(n, span int) Func {
 	c.End()
 	b.tail(n)
 	c.End()
-	f := new(w.Code)
+	f := new(Code)
 	f.Grow(64 + 8*32 + c.Len())
 	if !b.Loop {
 		// The budget first: the block runs whole, or the host runs what
 		// is left of it.
 		f.I32Const(0)
-		f.Mem(w.I64Load, 1, 3, BudgetAt)
+		f.Mem(I64Load, 1, 3, BudgetAt)
 		f.I64Const(int64(n))
-		f.Op(w.I64LtS)
-		f.If(w.Void)
+		f.Op(I64LtS)
+		f.If(Void)
 		f.I32Const(ResultShort)
 		f.Return()
 		f.End()
@@ -451,7 +449,7 @@ func (b *Block) Finish(n, span int) Func {
 	for r := range 32 {
 		if (b.Dirty|b.Used)&(1<<r) != 0 {
 			f.LocalGet(LRegs)
-			f.Mem(w.I64Load, 0, 3, b.Arch.RegOff[r])
+			f.Mem(I64Load, 0, 3, b.Arch.RegOff[r])
 			f.LocalSet(b.Reg[r] - 1)
 		}
 	}

@@ -13,8 +13,8 @@ import (
 	"syscall/js"
 	"testing"
 
-	"github.com/adrianliechti/roomette/internal/wasmjit"
-	"github.com/adrianliechti/roomette/internal/wasmjit/jittest"
+	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/wasm/wasmtest"
 )
 
 // These tests run in Node (GOOS=js): the blocks run in its WebAssembly,
@@ -23,19 +23,19 @@ import (
 //	GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run Wasm ./internal/a64
 
 const (
-	wtCPU    = jittest.CPU
-	wtRegs   = jittest.Regs
-	wtCode   = jittest.Code
-	wtData   = jittest.Data
-	wtStack  = jittest.Stack
-	wtBudget = jittest.Budget
+	wtCPU    = wasmtest.CPU
+	wtRegs   = wasmtest.Regs
+	wtCode   = wasmtest.Code
+	wtData   = wasmtest.Data
+	wtStack  = wasmtest.Stack
+	wtBudget = wasmtest.Budget
 )
 
 // A wmachine is guest memory with page tables, a struct kw_cpu and a
 // struct kw_regs, as the kernel would have them.
-type wmachine struct{ *jittest.Machine }
+type wmachine struct{ *wasmtest.Machine }
 
-func newWMachine(codeFlags uint64) *wmachine { return &wmachine{jittest.NewMachine(codeFlags)} }
+func newWMachine(codeFlags uint64) *wmachine { return &wmachine{wasmtest.NewMachine(codeFlags)} }
 
 func (m *wmachine) code(at uint64, words []uint32) {
 	for i, w := range words {
@@ -46,7 +46,7 @@ func (m *wmachine) code(at uint64, words []uint32) {
 func (m *wmachine) setReg(g int, v uint64) { le.PutUint64(m.RAM[wtRegs+regOff(g):], v) }
 
 // A step is what one cpu_run ended with.
-type wstep = jittest.Step
+type wstep = wasmtest.Step
 
 // runRef runs the program on the interpreter, cpu_run by cpu_run with
 // budget instructions each, until an event other than the budget's.
@@ -72,10 +72,10 @@ func runRef(ram []byte, budget uint64) []wstep {
 
 // A jsGuest is the kernel's memory in a WebAssembly.Memory, and a JIT on a
 // mirror of it.
-type jsGuest = jittest.Guest
+type jsGuest = wasmtest.Guest
 
 func newJSGuest(t testing.TB, image []byte) *jsGuest {
-	g := jittest.NewGuest(image)
+	g := wasmtest.NewGuest(image)
 	ref := NewInterpreter(g.RAM, nil)
 	ref.SetMirror(g.Mirror)
 	g.Start(t, NewWasmISA(ref, func(page []byte) { g.JIT.Written(page) }), wtHot)
@@ -924,7 +924,7 @@ func TestWasmSelfModifying(t *testing.T) {
 // hot, as in a browser.
 func TestWasmTiers(t *testing.T) {
 	defer func(h uint32) { wtHot = h }(wtHot)
-	wtHot = wasmjit.DefaultHot
+	wtHot = wasm.DefaultHot
 	r := rand.New(rand.NewSource(3))
 	for n := range 300 {
 		var words []uint32
@@ -1098,13 +1098,13 @@ func TestWasmValidAnyWord(t *testing.T) {
 			}
 			le.PutUint32(page[4*i:], w)
 		}
-		var funcs []wasmjit.Func
+		var funcs []wasm.Func
 		for off := uint64(0); off < 4096; off += 4 {
 			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4092 && len(funcs) > 0 {
-				b := wasmjit.Module(funcs, 4)
+				b := wasm.BlockModule(funcs, 4)
 				a := js.Global().Get("Uint8Array").New(len(b))
 				js.CopyBytesToJS(a, b)
 				func() {

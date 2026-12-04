@@ -1,8 +1,7 @@
 package x64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -93,11 +92,11 @@ func (t *xwtr) stringOp() bool {
 	}
 	switch k {
 	case 0: // MOVS
-		s, ok := elem(i.Args[1], wasmjit.Load)
+		s, ok := elem(i.Args[1], w.Load)
 		if !ok {
 			return false
 		}
-		d, ok := elem(i.Args[0], wasmjit.Store)
+		d, ok := elem(i.Args[0], w.Store)
 		if !ok {
 			return false
 		}
@@ -106,7 +105,7 @@ func (t *xwtr) stringOp() bool {
 		c.Mem(xload(n), 0, 0, 0)
 		c.Mem(xstore(n), 0, 0, 0)
 	case 1: // STOS
-		d, ok := elem(i.Args[0], wasmjit.Store)
+		d, ok := elem(i.Args[0], w.Store)
 		if !ok {
 			return false
 		}
@@ -114,7 +113,7 @@ func (t *xwtr) stringOp() bool {
 		c.LocalGet(rax)
 		c.Mem(xstore(n), 0, 0, 0)
 	case 2: // LODS
-		s, ok := elem(i.Args[1], wasmjit.Load)
+		s, ok := elem(i.Args[1], w.Load)
 		if !ok {
 			return false
 		}
@@ -125,13 +124,13 @@ func (t *xwtr) stringOp() bool {
 	default: // SCAS, CMPS: the flags of a - b
 		var ha, hb uint32
 		if cmps {
-			if ha, ok = elem(i.Args[0], wasmjit.Load); !ok {
+			if ha, ok = elem(i.Args[0], w.Load); !ok {
 				return false
 			}
-			if hb, ok = elem(i.Args[1], wasmjit.Load); !ok {
+			if hb, ok = elem(i.Args[1], w.Load); !ok {
 				return false
 			}
-		} else if hb, ok = elem(i.Args[1], wasmjit.Load); !ok {
+		} else if hb, ok = elem(i.Args[1], w.Load); !ok {
 			return false
 		}
 		if cmps {
@@ -189,7 +188,7 @@ func (t *xwtr) stringOp() bool {
 			c.Op(w.I32And)
 		}
 		c.If(w.Void)
-		t.ExitIn(t.k+1, int64(at), wasmjit.ResultContinue)
+		t.ExitIn(t.k+1, int64(at), w.ResultContinue)
 		c.End()
 	}
 	return true
@@ -244,13 +243,13 @@ func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
 	var hs uint32
 	if k == 0 {
 		c.LocalGet(rsi)
-		t.lookup(1, wasmjit.Load)
+		t.lookup(1, w.Load)
 		hs = t.Tmp(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(hs)
 	}
 	c.LocalGet(rdi)
-	t.lookup(1, wasmjit.Store)
+	t.lookup(1, w.Store)
 	hd := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(hd)

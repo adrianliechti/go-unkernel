@@ -1,8 +1,8 @@
 package a64
 
-import "github.com/adrianliechti/roomette/internal/wasmjit"
+import "github.com/adrianliechti/roomette/internal/wasm"
 
-// WasmISA is AArch64 for wasmjit: the translator to WebAssembly
+// WasmISA is AArch64 for the JIT of internal/wasm: the translator to WebAssembly
 // (wasm_translate.go) and the interpreter for what it leaves.
 type WasmISA struct{ ref *Interpreter }
 
@@ -19,14 +19,14 @@ func (a *WasmISA) Guard() int32  { return -1 }
 func (a *WasmISA) Align() uint64 { return 4 }
 
 // Data are the S-boxes of AES, which translated code finds at
-// wasmjit.DataAt and 256 bytes on.
+// wasm.DataAt and 256 bytes on.
 func (a *WasmISA) Data() []byte { return append(aesSbox[:], aesInvSbox[:]...) }
 
-var _ wasmjit.ISA = (*WasmISA)(nil)
+var _ wasm.ISA = (*WasmISA)(nil)
 
 func (a *WasmISA) ExecPage(pc uint64) []byte { return a.ref.UserPage(pc, accExec) }
 
-func (a *WasmISA) Translate(page []byte, off uint64) (wasmjit.Func, int, []uint64) {
+func (a *WasmISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
 	return translateWasm(page, off, a.ref.isa, 0)
 }
 

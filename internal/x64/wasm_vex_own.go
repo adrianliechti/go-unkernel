@@ -1,7 +1,7 @@
 package x64
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 

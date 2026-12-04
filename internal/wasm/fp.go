@@ -1,13 +1,11 @@
-package wasmfp
+package wasm
 
 import (
 	"math"
-
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
 )
 
-// Package wasmfp emits floating point for the translators to WebAssembly:
-// WebAssembly's arithmetic is IEEE 754's, rounded to nearest, as the
+// Floating point for the translators to WebAssembly: WebAssembly's
+// arithmetic is IEEE 754's, rounded to nearest, as the
 // guests' is in their default modes, but the guests collect the exceptions
 // that operations raise, and WebAssembly tells none. An Emitter works out
 // the one that ordinary operations raise, Inexact: a sum with Knuth's
@@ -28,15 +26,15 @@ var (
 // Ty is the type of the format's values in WebAssembly.
 func (k K) Ty() byte {
 	if k.Dbl {
-		return w.F64
+		return F64
 	}
-	return w.F32
+	return F32
 }
 
 // Op is the operation of the format whose f32 one is op.
 func (k K) Op(op byte) byte {
 	if k.Dbl {
-		return op + w.F64Delta
+		return op + F64Delta
 	}
 	return op
 }
@@ -44,14 +42,14 @@ func (k K) Op(op byte) byte {
 // Cmp is the comparison of the format whose f32 one is op.
 func (k K) Cmp(op byte) byte {
 	if k.Dbl {
-		return op + w.F64CmpDelta
+		return op + F64CmpDelta
 	}
 	return op
 }
 
 // An Emitter emits floating point into C.
 type Emitter struct {
-	C *w.Code
+	C *Code
 	// Temp is a fresh local of a type: F32, F64 or I32.
 	Temp func(ty byte) uint32
 	// Bail pops an i32 and leaves the block for the interpreter to run the
@@ -96,9 +94,9 @@ func (m *Emitter) Operands(k K, ls ...uint32) {
 		m.AbsLess(k, l, least)
 		c.LocalGet(l)
 		m.Const(k, 0)
-		c.Op(k.Cmp(w.F32Ne), w.I32And)
+		c.Op(k.Cmp(F32Ne), I32And)
 		if i > 0 {
-			c.Op(w.I32Or)
+			c.Op(I32Or)
 		}
 	}
 	m.Bail()
@@ -115,22 +113,22 @@ func (m *Emitter) Const(k K, v float64) {
 // absLess pushes whether |l| < v, false for a NaN.
 func (m *Emitter) AbsLess(k K, l uint32, v float64) {
 	m.C.LocalGet(l)
-	m.C.Op(k.Op(w.F32Abs))
+	m.C.Op(k.Op(F32Abs))
 	m.Const(k, v)
-	m.C.Op(k.Cmp(w.F32Lt))
+	m.C.Op(k.Cmp(F32Lt))
 }
 
 // notFinite pushes whether l is an infinity or a NaN.
 func (m *Emitter) NotFinite(k K, l uint32) {
 	m.AbsLess(k, l, math.Inf(1))
-	m.C.Op(w.I32Eqz)
+	m.C.Op(I32Eqz)
 }
 
 // isNaN pushes whether l is a NaN.
 func (m *Emitter) IsNaN(k K, l uint32) {
 	m.C.LocalGet(l)
 	m.C.LocalGet(l)
-	m.C.Op(k.Cmp(w.F32Ne))
+	m.C.Op(k.Cmp(F32Ne))
 }
 
 // twoProduct leaves in e the error of the product p of the doubles in a
@@ -139,20 +137,20 @@ func (m *Emitter) IsNaN(k K, l uint32) {
 func (m *Emitter) TwoProduct(a, b, p, e uint32) {
 	c := m.C
 	split := func(x uint32) (hi, lo uint32) {
-		big := m.Temp(w.F64)
-		hi, lo = m.Temp(w.F64), m.Temp(w.F64)
+		big := m.Temp(F64)
+		hi, lo = m.Temp(F64), m.Temp(F64)
 		c.F64Const(0x1p27 + 1)
 		c.LocalGet(x)
-		c.Op(w.F32Mul + w.F64Delta)
+		c.Op(F32Mul + F64Delta)
 		c.LocalTee(big)
 		c.LocalGet(big)
 		c.LocalGet(x)
-		c.Op(w.F32Sub+w.F64Delta, w.F32Sub+w.F64Delta)
+		c.Op(F32Sub+F64Delta, F32Sub+F64Delta)
 		c.LocalTee(hi)
 		c.LocalGet(x)
-		c.Op(w.F32Sub + w.F64Delta)
+		c.Op(F32Sub + F64Delta)
 		c.F64Const(-1)
-		c.Op(w.F32Mul + w.F64Delta)
+		c.Op(F32Mul + F64Delta)
 		c.LocalSet(lo)
 		return hi, lo
 	}
@@ -161,7 +159,7 @@ func (m *Emitter) TwoProduct(a, b, p, e uint32) {
 	if b != a {
 		bh, bl = split(b)
 	}
-	mul, add, sub := byte(w.F32Mul+w.F64Delta), byte(w.F32Add+w.F64Delta), byte(w.F32Sub+w.F64Delta)
+	mul, add, sub := byte(F32Mul+F64Delta), byte(F32Add+F64Delta), byte(F32Sub+F64Delta)
 	c.LocalGet(ah)
 	c.LocalGet(bh)
 	c.Op(mul)
@@ -185,11 +183,11 @@ func (m *Emitter) Add(k K, a, b, r uint32) {
 	m.Operands(k, a, b)
 	c.LocalGet(a)
 	c.LocalGet(b)
-	c.Op(k.Op(w.F32Add))
+	c.Op(k.Op(F32Add))
 	c.LocalSet(r)
 	// TwoSum: e = (a - (r - bb)) + (b - bb), bb = r - a.
 	bb, e := m.Temp(k.Ty()), m.Temp(k.Ty())
-	sub := k.Op(w.F32Sub)
+	sub := k.Op(F32Sub)
 	c.LocalGet(r)
 	c.LocalGet(a)
 	c.Op(sub)
@@ -200,15 +198,15 @@ func (m *Emitter) Add(k K, a, b, r uint32) {
 	c.Op(sub, sub)
 	c.LocalGet(b)
 	c.LocalGet(bb)
-	c.Op(sub, k.Op(w.F32Add))
+	c.Op(sub, k.Op(F32Add))
 	c.LocalSet(e)
 	m.NotFinite(k, r)
 	m.NotFinite(k, e)
-	c.Op(w.I32Or)
+	c.Op(I32Or)
 	m.Bail()
 	c.LocalGet(e)
 	m.Const(k, 0)
-	c.Op(k.Cmp(w.F32Ne))
+	c.Op(k.Cmp(F32Ne))
 	m.Inexact()
 }
 
@@ -218,55 +216,55 @@ func (m *Emitter) Mul(k K, a, b, r uint32) {
 	m.Operands(k, a, b)
 	if !k.Dbl {
 		// The product of singles is exact as a double.
-		p := m.Temp(w.F64)
+		p := m.Temp(F64)
 		c.LocalGet(a)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(b)
-		c.Op(w.F64PromoteF32, w.F32Mul+w.F64Delta)
+		c.Op(F64PromoteF32, F32Mul+F64Delta)
 		c.LocalTee(p)
-		c.Op(w.F32DemoteF64)
+		c.Op(F32DemoteF64)
 		c.LocalSet(r)
 		m.NotFinite(k, r)
 		m.AbsLess(Double, p, 0x1p-126)
 		c.LocalGet(p)
 		c.F64Const(0)
-		c.Op(w.F32Ne+w.F64CmpDelta, w.I32And, w.I32Or)
+		c.Op(F32Ne+F64CmpDelta, I32And, I32Or)
 		m.Bail()
 		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(p)
-		c.Op(w.F32Ne + w.F64CmpDelta)
+		c.Op(F32Ne + F64CmpDelta)
 		m.Inexact()
 		return
 	}
-	z := m.Temp(w.I32)
+	z := m.Temp(I32)
 	c.LocalGet(a)
 	c.LocalGet(b)
-	c.Op(w.F32Mul + w.F64Delta)
+	c.Op(F32Mul + F64Delta)
 	c.LocalSet(r)
 	// z: a factor is zero, and so is the product, exactly.
 	c.LocalGet(a)
 	c.F64Const(0)
-	c.Op(w.F32Eq + w.F64CmpDelta)
+	c.Op(F32Eq + F64CmpDelta)
 	c.LocalGet(b)
 	c.F64Const(0)
-	c.Op(w.F32Eq+w.F64CmpDelta, w.I32Or)
+	c.Op(F32Eq+F64CmpDelta, I32Or)
 	c.LocalSet(z)
 	m.NotFinite(k, r)
 	m.AbsLess(k, r, dekkerTiny)
 	m.AbsLess(k, a, dekkerBig)
 	m.AbsLess(k, b, dekkerBig)
-	c.Op(w.I32And, w.I32Eqz, w.I32Or)
+	c.Op(I32And, I32Eqz, I32Or)
 	c.LocalGet(z)
-	c.Op(w.I32Eqz, w.I32And, w.I32Or)
+	c.Op(I32Eqz, I32And, I32Or)
 	m.Bail()
 	e := m.Temp(k.Ty())
 	m.TwoProduct(a, b, r, e)
 	c.LocalGet(e)
 	c.F64Const(0)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalGet(z)
-	c.Op(w.I32Eqz, w.I32And)
+	c.Op(I32Eqz, I32And)
 	m.Inexact()
 }
 
@@ -274,68 +272,68 @@ func (m *Emitter) Mul(k K, a, b, r uint32) {
 func (m *Emitter) Div(k K, a, b, r uint32) {
 	c := m.C
 	m.Operands(k, a, b)
-	nz := m.Temp(w.I32)
+	nz := m.Temp(I32)
 	if !k.Dbl {
 		// Rounded twice, to double and to single, the quotient is rounded
 		// right; and the product of two singles is exact as a double.
 		c.LocalGet(a)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(b)
-		c.Op(w.F64PromoteF32, w.F32Div+w.F64Delta, w.F32DemoteF64)
+		c.Op(F64PromoteF32, F32Div+F64Delta, F32DemoteF64)
 		c.LocalSet(r)
 		m.NotFinite(k, r)
 		m.NotFinite(k, b)
-		c.Op(w.I32Or)
+		c.Op(I32Or)
 		c.LocalGet(a)
 		m.Const(k, 0)
-		c.Op(k.Cmp(w.F32Ne))
+		c.Op(k.Cmp(F32Ne))
 		c.LocalTee(nz)
 		m.AbsLess(k, r, 0x1p-126)
-		c.Op(w.I32And, w.I32Or)
+		c.Op(I32And, I32Or)
 		m.Bail()
 		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(b)
-		c.Op(w.F64PromoteF32, w.F32Mul+w.F64Delta)
+		c.Op(F64PromoteF32, F32Mul+F64Delta)
 		c.LocalGet(a)
-		c.Op(w.F64PromoteF32, w.F32Ne+w.F64CmpDelta)
+		c.Op(F64PromoteF32, F32Ne+F64CmpDelta)
 		c.LocalGet(nz)
-		c.Op(w.I32And)
+		c.Op(I32And)
 		m.Inexact()
 		return
 	}
 	c.LocalGet(a)
 	c.LocalGet(b)
-	c.Op(w.F32Div + w.F64Delta)
+	c.Op(F32Div + F64Delta)
 	c.LocalSet(r)
 	m.NotFinite(k, r)
 	m.AbsLess(k, b, dekkerBig)
-	c.Op(w.I32Eqz, w.I32Or)
+	c.Op(I32Eqz, I32Or)
 	c.LocalGet(a)
 	c.F64Const(0)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalTee(nz)
 	m.AbsLess(k, r, dekkerTiny)
 	m.AbsLess(k, r, dekkerBig)
-	c.Op(w.I32Eqz, w.I32Or)
+	c.Op(I32Eqz, I32Or)
 	m.AbsLess(k, a, dekkerTiny)
-	c.Op(w.I32Or, w.I32And, w.I32Or)
+	c.Op(I32Or, I32And, I32Or)
 	m.Bail()
 	// Exact if r*b is a.
 	p, e := m.Temp(k.Ty()), m.Temp(k.Ty())
 	c.LocalGet(r)
 	c.LocalGet(b)
-	c.Op(w.F32Mul + w.F64Delta)
+	c.Op(F32Mul + F64Delta)
 	c.LocalSet(p)
 	m.TwoProduct(r, b, p, e)
 	c.LocalGet(p)
 	c.LocalGet(a)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalGet(e)
 	c.F64Const(0)
-	c.Op(w.F32Ne+w.F64CmpDelta, w.I32Or)
+	c.Op(F32Ne+F64CmpDelta, I32Or)
 	c.LocalGet(nz)
-	c.Op(w.I32And)
+	c.Op(I32And)
 	m.Inexact()
 }
 
@@ -346,46 +344,46 @@ func (m *Emitter) Sqrt(k K, a, r uint32) {
 	// Not a negative number, a NaN or an infinity.
 	c.LocalGet(a)
 	m.Const(k, 0)
-	c.Op(k.Cmp(w.F32Ge), w.I32Eqz)
+	c.Op(k.Cmp(F32Ge), I32Eqz)
 	m.NotFinite(k, a)
-	c.Op(w.I32Or)
+	c.Op(I32Or)
 	if !k.Dbl {
 		m.Bail()
 		c.LocalGet(a)
-		c.Op(w.F64PromoteF32, w.F32Sqrt+w.F64Delta, w.F32DemoteF64)
+		c.Op(F64PromoteF32, F32Sqrt+F64Delta, F32DemoteF64)
 		c.LocalTee(r)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(r)
-		c.Op(w.F64PromoteF32, w.F32Mul+w.F64Delta)
+		c.Op(F64PromoteF32, F32Mul+F64Delta)
 		c.LocalGet(a)
-		c.Op(w.F64PromoteF32, w.F32Ne+w.F64CmpDelta)
+		c.Op(F64PromoteF32, F32Ne+F64CmpDelta)
 		m.Inexact()
 		return
 	}
-	nz := m.Temp(w.I32)
+	nz := m.Temp(I32)
 	c.LocalGet(a)
 	c.F64Const(0)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalTee(nz)
 	m.AbsLess(k, a, dekkerTiny)
-	c.Op(w.I32And, w.I32Or)
+	c.Op(I32And, I32Or)
 	m.Bail()
 	c.LocalGet(a)
-	c.Op(w.F32Sqrt + w.F64Delta)
+	c.Op(F32Sqrt + F64Delta)
 	c.LocalTee(r)
 	c.LocalGet(r)
-	c.Op(w.F32Mul + w.F64Delta)
+	c.Op(F32Mul + F64Delta)
 	p, e := m.Temp(k.Ty()), m.Temp(k.Ty())
 	c.LocalSet(p)
 	m.TwoProduct(r, r, p, e)
 	c.LocalGet(p)
 	c.LocalGet(a)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalGet(e)
 	c.F64Const(0)
-	c.Op(w.F32Ne+w.F64CmpDelta, w.I32Or)
+	c.Op(F32Ne+F64CmpDelta, I32Or)
 	c.LocalGet(nz)
-	c.Op(w.I32And)
+	c.Op(I32And)
 	m.Inexact()
 }
 
@@ -394,7 +392,7 @@ func (m *Emitter) TwoSum(k K, a, b uint32) (s, e uint32) {
 	c := m.C
 	s, e = m.Temp(k.Ty()), m.Temp(k.Ty())
 	bb := m.Temp(k.Ty())
-	add, sub := k.Op(w.F32Add), k.Op(w.F32Sub)
+	add, sub := k.Op(F32Add), k.Op(F32Sub)
 	c.LocalGet(a)
 	c.LocalGet(b)
 	c.Op(add)
@@ -419,25 +417,25 @@ func (m *Emitter) TwoSum(k K, a, b uint32) (s, e uint32) {
 func (m *Emitter) RoundOdd(s, e uint32) {
 	c := m.C
 	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
+	c.Op(I64ReinterpretF64)
 	// +1 if e has the sign of s, -1 if not, where it is to be moved.
 	c.I64Const(1)
 	c.I64Const(-1)
 	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
+	c.Op(I64ReinterpretF64)
 	c.LocalGet(e)
-	c.Op(w.I64ReinterpretF64, w.I64Xor)
+	c.Op(I64ReinterpretF64, I64Xor)
 	c.I64Const(0)
-	c.Op(w.I64GeS)
+	c.Op(I64GeS)
 	c.Select()
 	c.LocalGet(e)
 	c.F64Const(0)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
-	c.Op(w.I32WrapI64)
+	c.Op(I64ReinterpretF64)
+	c.Op(I32WrapI64)
 	c.I32Const(1)
-	c.Op(w.I32And, w.I32Eqz, w.I32And, w.I64ExtendI32U, w.I64Mul, w.I64Add, w.F64ReinterpretI64)
+	c.Op(I32And, I32Eqz, I32And, I64ExtendI32U, I64Mul, I64Add, F64ReinterpretI64)
 }
 
 // ffma leaves c0 + a*b in r, rounded once: for doubles, Dekker's product
@@ -451,86 +449,86 @@ func (m *Emitter) FMA(k K, c0, a, b, r uint32) {
 	m.Operands(k, c0, a, b)
 	D := Double
 	if !k.Dbl {
-		a64, b64, c64 := m.Temp(w.F64), m.Temp(w.F64), m.Temp(w.F64)
+		a64, b64, c64 := m.Temp(F64), m.Temp(F64), m.Temp(F64)
 		for i, l := range [3]uint32{a, b, c0} {
 			c.LocalGet(l)
-			c.Op(w.F64PromoteF32)
+			c.Op(F64PromoteF32)
 			c.LocalSet([3]uint32{a64, b64, c64}[i])
 		}
 		m.NotFinite(k, a)
 		m.NotFinite(k, b)
 		m.NotFinite(k, c0)
-		c.Op(w.I32Or, w.I32Or)
+		c.Op(I32Or, I32Or)
 		m.Bail()
-		p := m.Temp(w.F64)
+		p := m.Temp(F64)
 		c.LocalGet(a64)
 		c.LocalGet(b64)
-		c.Op(w.F32Mul + w.F64Delta)
+		c.Op(F32Mul + F64Delta)
 		c.LocalSet(p)
 		s, e := m.TwoSum(D, p, c64)
-		so := m.Temp(w.F64)
+		so := m.Temp(F64)
 		m.RoundOdd(s, e)
 		c.LocalTee(so)
-		c.Op(w.F32DemoteF64)
+		c.Op(F32DemoteF64)
 		c.LocalSet(r)
 		m.NotFinite(k, r)
 		m.AbsLess(D, so, 0x1p-126)
 		c.LocalGet(so)
 		c.F64Const(0)
-		c.Op(w.F32Ne+w.F64CmpDelta, w.I32And, w.I32Or)
+		c.Op(F32Ne+F64CmpDelta, I32And, I32Or)
 		m.Bail()
 		c.LocalGet(e)
 		c.F64Const(0)
-		c.Op(w.F32Ne + w.F64CmpDelta)
+		c.Op(F32Ne + F64CmpDelta)
 		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalGet(so)
-		c.Op(w.F32Ne+w.F64CmpDelta, w.I32Or)
+		c.Op(F32Ne+F64CmpDelta, I32Or)
 		m.Inexact()
 		return
 	}
-	ne, eq := byte(w.F32Ne+w.F64CmpDelta), byte(w.F32Eq+w.F64CmpDelta)
+	ne, eq := byte(F32Ne+F64CmpDelta), byte(F32Eq+F64CmpDelta)
 	// zp: a factor is zero, and so the product, exactly; one that
 	// underflows to zero is not.
-	ph, zp := m.Temp(w.F64), m.Temp(w.I32)
+	ph, zp := m.Temp(F64), m.Temp(I32)
 	c.LocalGet(a)
 	c.LocalGet(b)
-	c.Op(w.F32Mul + w.F64Delta)
+	c.Op(F32Mul + F64Delta)
 	c.LocalSet(ph)
 	c.LocalGet(a)
 	c.F64Const(0)
 	c.Op(eq)
 	c.LocalGet(b)
 	c.F64Const(0)
-	c.Op(eq, w.I32Or)
+	c.Op(eq, I32Or)
 	c.LocalSet(zp)
 	// Within Dekker's bounds and far from overflow and underflow.
 	m.AbsLess(D, a, dekkerBig)
 	m.AbsLess(D, b, dekkerBig)
 	m.AbsLess(D, c0, 0x1p1000)
-	c.Op(w.I32And, w.I32And, w.I32Eqz)
+	c.Op(I32And, I32And, I32Eqz)
 	m.AbsLess(D, ph, dekkerTiny)
 	m.AbsLess(D, ph, 0x1p1000)
-	c.Op(w.I32Eqz, w.I32Or)
+	c.Op(I32Eqz, I32Or)
 	c.LocalGet(zp)
-	c.Op(w.I32Eqz, w.I32And, w.I32Or)
+	c.Op(I32Eqz, I32And, I32Or)
 	m.AbsLess(D, c0, 0x1p-900)
 	c.LocalGet(c0)
 	c.F64Const(0)
-	c.Op(ne, w.I32And, w.I32Or)
+	c.Op(ne, I32And, I32Or)
 	m.Bail()
-	pl := m.Temp(w.F64)
+	pl := m.Temp(F64)
 	m.TwoProduct(a, b, ph, pl)
 	sh, sl := m.TwoSum(D, ph, c0)
 	vh, vl := m.TwoSum(D, sl, pl)
-	v := m.Temp(w.F64)
+	v := m.Temp(F64)
 	m.RoundOdd(vh, vl)
 	c.LocalSet(v)
 	z, e2 := m.TwoSum(D, sh, v)
 	// A product of zero: the sum, which is exact.
 	c.LocalGet(ph)
 	c.LocalGet(c0)
-	c.Op(w.F32Add + w.F64Delta)
+	c.Op(F32Add + F64Delta)
 	c.LocalGet(z)
 	c.LocalGet(zp)
 	c.Select()
@@ -539,16 +537,16 @@ func (m *Emitter) FMA(k K, c0, a, b, r uint32) {
 	m.AbsLess(D, r, 0x1p-900)
 	c.LocalGet(r)
 	c.F64Const(0)
-	c.Op(ne, w.I32And, w.I32Or)
+	c.Op(ne, I32And, I32Or)
 	m.Bail()
 	c.LocalGet(vl)
 	c.F64Const(0)
 	c.Op(ne)
 	c.LocalGet(e2)
 	c.F64Const(0)
-	c.Op(ne, w.I32Or)
+	c.Op(ne, I32Or)
 	c.LocalGet(zp)
-	c.Op(w.I32Eqz, w.I32And)
+	c.Op(I32Eqz, I32And)
 	m.Inexact()
 }
 
@@ -557,24 +555,24 @@ func (m *Emitter) Round(x uint32, mode int) {
 	c := m.C
 	if mode != RoundAway {
 		c.LocalGet(x)
-		c.Op([4]byte{w.F32Nearest, w.F32Ceil, w.F32Floor, w.F32Trunc}[mode] + w.F64Delta)
+		c.Op([4]byte{F32Nearest, F32Ceil, F32Floor, F32Trunc}[mode] + F64Delta)
 		return
 	}
 	// trunc(x), and one away from zero if what it cut is a half or more:
 	// x - trunc(x) is exact.
-	tr := m.Temp(w.F64)
+	tr := m.Temp(F64)
 	c.LocalGet(x)
-	c.Op(w.F32Trunc + w.F64Delta)
+	c.Op(F32Trunc + F64Delta)
 	c.LocalTee(tr)
 	c.F64Const(1)
 	c.LocalGet(x)
-	c.Op(w.F32Copysign+w.F64Delta, w.F32Add+w.F64Delta)
+	c.Op(F32Copysign+F64Delta, F32Add+F64Delta)
 	c.LocalGet(tr) // which keeps the sign of a zero
 	c.LocalGet(x)
 	c.LocalGet(tr)
-	c.Op(w.F32Sub+w.F64Delta, w.F32Abs+w.F64Delta)
+	c.Op(F32Sub+F64Delta, F32Abs+F64Delta)
 	c.F64Const(0.5)
-	c.Op(w.F32Ge + w.F64CmpDelta)
+	c.Op(F32Ge + F64CmpDelta)
 	c.Select()
 }
 
@@ -584,13 +582,13 @@ func (m *Emitter) Round(x uint32, mode int) {
 func (m *Emitter) ToInt(k K, x uint32, bits int, unsigned bool, mode int) {
 	c := m.C
 	if !k.Dbl {
-		xd := m.Temp(w.F64)
+		xd := m.Temp(F64)
 		c.LocalGet(x)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		c.LocalSet(xd)
 		x = xd
 	}
-	r := m.Temp(w.F64)
+	r := m.Temp(F64)
 	m.Round(x, mode)
 	c.LocalSet(r)
 	lo, hi := -math.Ldexp(1, bits-1), math.Ldexp(1, bits-1)
@@ -599,23 +597,23 @@ func (m *Emitter) ToInt(k K, x uint32, bits int, unsigned bool, mode int) {
 	}
 	c.LocalGet(r)
 	c.F64Const(lo)
-	c.Op(w.F32Ge + w.F64CmpDelta)
+	c.Op(F32Ge + F64CmpDelta)
 	c.LocalGet(r)
 	c.F64Const(hi)
-	c.Op(w.F32Lt+w.F64CmpDelta, w.I32And, w.I32Eqz)
+	c.Op(F32Lt+F64CmpDelta, I32And, I32Eqz)
 	m.Bail()
 	c.LocalGet(r)
 	c.LocalGet(x)
-	c.Op(w.F32Ne + w.F64CmpDelta)
+	c.Op(F32Ne + F64CmpDelta)
 	m.Inexact()
 	c.LocalGet(r)
 	u := uint32(0)
 	if unsigned {
 		u = 1
 	}
-	c.TruncSat(w.I64TruncSatF32S + 2 + u)
+	c.TruncSat(I64TruncSatF32S + 2 + u)
 	if bits == 32 {
-		c.Op(w.I32WrapI64, w.I64ExtendI32U)
+		c.Op(I32WrapI64, I64ExtendI32U)
 	}
 }
 
@@ -631,13 +629,13 @@ func (m *Emitter) FromInt(k K, push func(), bits int, unsigned bool, r uint32) {
 	convert := func(to K) {
 		switch {
 		case to.Dbl && bits == 32:
-			c.Op(w.F64ConvertI32S + u)
+			c.Op(F64ConvertI32S + u)
 		case to.Dbl:
-			c.Op(w.F64ConvertI64S + u)
+			c.Op(F64ConvertI64S + u)
 		case bits == 32:
-			c.Op(w.F32ConvertI32S + u)
+			c.Op(F32ConvertI32S + u)
 		default:
-			c.Op(w.F32ConvertI64S + u)
+			c.Op(F32ConvertI64S + u)
 		}
 	}
 	push()
@@ -647,23 +645,23 @@ func (m *Emitter) FromInt(k K, push func(), bits int, unsigned bool, r uint32) {
 	case k.Dbl && bits == 32: // exact
 	case bits == 32:
 		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
+		c.Op(F64PromoteF32)
 		push()
 		convert(Double)
-		c.Op(w.F32Ne + w.F64CmpDelta)
+		c.Op(F32Ne + F64CmpDelta)
 		m.Inexact()
 	default:
 		c.LocalGet(r)
 		if k.Dbl {
-			c.TruncSat(w.I64TruncSatF32S + 2 + uint32(u))
+			c.TruncSat(I64TruncSatF32S + 2 + uint32(u))
 		} else {
-			c.TruncSat(w.I64TruncSatF32S + uint32(u))
+			c.TruncSat(I64TruncSatF32S + uint32(u))
 		}
 		push()
-		c.Op(w.I64Ne)
+		c.Op(I64Ne)
 		c.LocalGet(r)
 		m.Const(k, math.Ldexp(1, 63+int(u)))
-		c.Op(k.Cmp(w.F32Ge), w.I32Or)
+		c.Op(k.Cmp(F32Ge), I32Or)
 		m.Inexact()
 	}
 }

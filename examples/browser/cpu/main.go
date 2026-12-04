@@ -8,7 +8,7 @@
 // address, so the interpreters work on a copy (mmu.Mirror): each call
 // fetches the pages it touches and writes back the ones it changed.
 //
-// AArch64 and x86-64 code is translated to WebAssembly besides (wasmjit):
+// AArch64 and x86-64 code is translated to WebAssembly besides (internal/wasm):
 // the translated blocks use the kernel's memory itself, and cpu_run and
 // cpu_x64_run call the translators' runtimes first and this module (miss,
 // missX64) only for what those leave.
@@ -22,7 +22,7 @@ import (
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/guest"
 	"github.com/adrianliechti/roomette/internal/mmu"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/wasm"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -35,8 +35,8 @@ type host struct {
 	ram             []byte
 	mirror          *mmu.Mirror
 	cpu             *guest.CPU
-	jit             *wasmjit.JS // AArch64
-	x86             *wasmjit.JS
+	jit             *wasm.JS // AArch64
+	x86             *wasm.JS
 	isa             uint64 // the features the AArch64 blocks were made for, once set
 }
 
@@ -54,9 +54,9 @@ func (h *host) flushed(v js.Value) {
 }
 
 // jits are the translators there are.
-func (h *host) jits() []*wasmjit.JS {
-	var j []*wasmjit.JS
-	for _, t := range []*wasmjit.JS{h.jit, h.x86} {
+func (h *host) jits() []*wasm.JS {
+	var j []*wasm.JS
+	for _, t := range []*wasm.JS{h.jit, h.x86} {
 		if t != nil {
 			j = append(j, t)
 		}
@@ -138,8 +138,8 @@ func main() {
 			}
 			ref := h.cpu.Interpreter()
 			var err error
-			if h.jit, err = wasmjit.NewJS(h.memory, h.ram, h.mirror.Touch, a64.NewWasmISA(ref, written)); err == nil {
-				h.x86, err = wasmjit.NewJS(h.memory, h.ram, h.mirror.Touch, x64.NewWasmISA(h.cpu.X86(), h.mirror.Touch))
+			if h.jit, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, a64.NewWasmISA(ref, written)); err == nil {
+				h.x86, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, x64.NewWasmISA(h.cpu.X86(), h.mirror.Touch))
 			}
 			if err != nil {
 				js.Global().Get("console").Call("warn", err.Error())
@@ -151,7 +151,7 @@ func main() {
 				on := func(name string) bool { v := o.Get(name); return v.IsUndefined() || v.Truthy() }
 				a64.SetWasmOptions(on("loops"), on("follow"))
 				x64.SetWasmOptions(on("loops"), on("follow"))
-				wasmjit.Chaining = on("chain")
+				wasm.Chaining = on("chain")
 			}
 			for _, j := range h.jits() {
 				j.Timed = args[1].String() == "timed"
@@ -164,7 +164,7 @@ func main() {
 					}
 				}
 			}
-			rt := func(j *wasmjit.JS) map[string]any {
+			rt := func(j *wasm.JS) map[string]any {
 				return map[string]any{"run": j.Run, "flush": j.FlushRuntime, "exports": j.Runtime, "slots": j.Slots}
 			}
 			return js.ValueOf(map[string]any{"a64": rt(h.jit), "x64": rt(h.x86), "clear": h.jit.Clear})
@@ -175,7 +175,7 @@ func main() {
 		// spaces what it left in its memory. flushed says that the worker
 		// called the runtimes' flush since it last called this module:
 		// what this module knows of the mappings goes. It returns
-		// wasmjit.JIT.MissAt's result.
+		// wasm.JIT.MissAt's result.
 		"miss": fn(func(a []js.Value) any {
 			h.flushed(a[4])
 			j := h.jit

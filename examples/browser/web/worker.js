@@ -18,7 +18,7 @@
 importScripts("wasm_exec.js");
 
 // Where the translators' runtimes leave, in 32-bit words of their memory,
-// what the guest CPU's miss takes (wasmjit.MissHPSlot, SpacesSlot).
+// what the guest CPU's miss takes (wasm.MissHPSlot, SpacesSlot).
 const MISS_HP = 8;
 const SPACES = 9;
 

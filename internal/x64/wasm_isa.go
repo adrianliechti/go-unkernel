@@ -1,8 +1,8 @@
 package x64
 
-import "github.com/adrianliechti/roomette/internal/wasmjit"
+import "github.com/adrianliechti/roomette/internal/wasm"
 
-// WasmISA is x86-64 for wasmjit: the translator to WebAssembly
+// WasmISA is x86-64 for the JIT of internal/wasm: the translator to WebAssembly
 // (wasm_translate.go) and the interpreter for what it leaves.
 type WasmISA struct {
 	cpu   *CPU
@@ -23,7 +23,7 @@ func (a *WasmISA) Data() []byte                       { return nil }
 func (a *WasmISA) Takes(page []byte, off uint64) bool { return false }
 func (a *WasmISA) ExecPage(pc uint64) []byte          { return a.cpu.mem.UserPage(pc, 2) }
 
-func (a *WasmISA) Translate(page []byte, off uint64) (wasmjit.Func, int, []uint64) {
+func (a *WasmISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
 	return translateWasm(a.cpu, page, off)
 }
 
@@ -53,4 +53,4 @@ func (a *WasmISA) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64)
 // x64Frame is the size of struct kw_x64_regs.
 const x64Frame = 992
 
-var _ wasmjit.ISA = (*WasmISA)(nil)
+var _ wasm.ISA = (*WasmISA)(nil)

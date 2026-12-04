@@ -3,7 +3,7 @@ package a64
 import (
 	"math/bits"
 
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // The AdvSIMD and floating-point instructions that the translator to

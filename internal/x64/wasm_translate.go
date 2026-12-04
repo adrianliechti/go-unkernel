@@ -4,14 +4,12 @@ import (
 	"math/bits"
 	"sync"
 
-	"github.com/adrianliechti/roomette/internal/wasmfp"
-	w "github.com/adrianliechti/roomette/internal/wasmgen"
-	"github.com/adrianliechti/roomette/internal/wasmjit"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
 // The translator to WebAssembly makes a function of each block of x86-64
-// code (wasmjit.Func), as the AArch64 one does: it keeps the general
+// code (w.Func), as the AArch64 one does: it keeps the general
 // registers in locals, and the flags of the last instruction that set them
 // as its operands, so that a compare and the jump after it are one
 // comparison. It takes the integer instructions that compiled code uses
@@ -38,17 +36,17 @@ const (
 )
 
 const (
-	xlRegs = wasmjit.LRegs
-	xlPage = wasmjit.LPage
+	xlRegs = w.LRegs
+	xlPage = w.LPage
 )
 
 // xMaxBlock is the most instructions in a block.
 const xMaxBlock = 64
 
-// An xwtr translates a block: it is a wasmjit.Block, whose registers are
+// An xwtr translates a block: it is a w.Block, whose registers are
 // RAX to R15, with the flags and the instructions of x86-64.
 type xwtr struct {
-	wasmjit.Block
+	w.Block
 
 	// lane, when not nil, has the v128 locals that are XMM0, XMM1 and
 	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
@@ -56,7 +54,7 @@ type xwtr struct {
 	lane *[3]uint32
 	// em emits the floating point, for all the blocks that the translator
 	// makes.
-	em *wasmfp.Emitter
+	em *w.Emitter
 
 	// How the translator has the flags: kind fk, of an operation of fn
 	// bytes; fdirty says that fl, which has them for xfLocal, differs from
@@ -82,9 +80,9 @@ type xwtr struct {
 	end    uint64
 }
 
-// xArch is x86-64 for a wasmjit.Block.
-var xArch = func() *wasmjit.Arch {
-	a := &wasmjit.Arch{PC: xrRIP, Align: 1, KindBits: 5}
+// xArch is x86-64 for a w.Block.
+var xArch = func() *w.Arch {
+	a := &w.Arch{PC: xrRIP, Align: 1, KindBits: 5}
 	for n := range 16 {
 		a.RegOff[n] = uint32(8 * n)
 	}
@@ -103,7 +101,7 @@ func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
 	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
 	t.follow, t.end = 0, 0
 	if t.em == nil {
-		t.em = &wasmfp.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true}
+		t.em = &w.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true}
 	}
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fc, &t.fl, &t.fz, &t.va, &t.t0, &t.t1, &t.t2, &t.t3, &t.XPC, &t.XRefund} {
 		*l = t.Local(w.I64)
@@ -123,7 +121,7 @@ func (t *xwtr) free() {
 // An xsnap is what the translator knew before an instruction, to forget
 // what it began of one that it then could not translate.
 type xsnap struct {
-	wasmjit.Snap
+	w.Snap
 	fk     uint8
 	fn     int
 	fdirty bool
@@ -454,7 +452,7 @@ func (t *xwtr) carry() {
 	t.C.Op(w.I32Ne, w.I64ExtendI32U)
 }
 
-// Exits are the wasmjit.Block's: the flags that they leave are of these
+// Exits are the w.Block's: the flags that they leave are of these
 // kinds.
 
 // FlagKind says how an exit leaves the flags: 0 as the registers have
@@ -498,7 +496,7 @@ func (t *xwtr) EnterLoop(c *w.Code) {
 }
 
 // exitHere leaves for the host to run the instruction being translated.
-func (t *xwtr) exitHere() { t.ExitIn(t.k, int64(t.at[t.k]), wasmjit.ResultHost) }
+func (t *xwtr) exitHere() { t.ExitIn(t.k, int64(t.at[t.k]), w.ResultHost) }
 
 // target notes a branch to offset at of the page.
 func (t *xwtr) target(at uint64) { t.Target(int64(at)) }
@@ -552,7 +550,7 @@ func (t *xwtr) address(m x.Mem, seg bool) bool {
 // on the stack, or leaves the block for the interpreter.
 func (t *xwtr) lookup(n int, access int) {
 	t.C.LocalSet(t.va)
-	wasmjit.Lookup(&t.C, t.va, t.E, n, access, t.fill, t.exitHere)
+	w.Lookup(&t.C, t.va, t.E, n, access, t.fill, t.exitHere)
 	t.C.LocalSet(t.h)
 }
 
@@ -646,11 +644,11 @@ func (o xopnd) set(v func()) {
 	c.Mem(xstore(o.n), 0, 0, 0)
 }
 
-// operand prepares a, n bytes wide, to be read (access wasmjit.Load),
+// operand prepares a, n bytes wide, to be read (access w.Load),
 // written (Store) or both (Modify). A memory operand is looked up once, for
 // both.
 func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
-	write := access != wasmjit.Load
+	write := access != w.Load
 	c := &t.C
 	switch v := a.(type) {
 	case x.Reg:
@@ -711,7 +709,7 @@ func (t *xwtr) body() int {
 		t.ResetTmp()
 		t.at = append(t.at[:k], at)
 		if at >= 4096 || k == xMaxBlock {
-			t.ExitIn(-1, int64(at), wasmjit.ResultContinue)
+			t.ExitIn(-1, int64(at), w.ResultContinue)
 			return k
 		}
 		inst, ok := t.decode(at)
@@ -727,7 +725,7 @@ func (t *xwtr) body() int {
 		}
 		if !ok {
 			t.restore(s)
-			t.ExitIn(-1, int64(at), wasmjit.ResultHost)
+			t.ExitIn(-1, int64(at), w.ResultHost)
 			return k
 		}
 		t.end = max(t.end, at+uint64(inst.Len))
@@ -809,7 +807,7 @@ func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
 }
 
 // translateWasm translates the block at offset off of page.
-func translateWasm(cpu *CPU, page []byte, off uint64) (f wasmjit.Func, n int, targets []uint64) {
+func translateWasm(cpu *CPU, page []byte, off uint64) (f w.Func, n int, targets []uint64) {
 	t := newXwtr(cpu, page, off)
 	defer func() { t.free() }()
 	n = t.body()

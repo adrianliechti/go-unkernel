@@ -1,6 +1,6 @@
 //go:build js
 
-package wasmjit
+package wasm
 
 import (
 	"fmt"
@@ -75,7 +75,7 @@ func bytesToJS(b []byte) js.Value {
 func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), isa ISA) (j *JS, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("wasmjit: the WebAssembly runtime: %v", r)
+			err = fmt.Errorf("wasm: the WebAssembly runtime: %v", r)
 		}
 	}()
 	wa := js.Global().Get("WebAssembly")
