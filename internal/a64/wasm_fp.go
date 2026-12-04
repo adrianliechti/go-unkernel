@@ -35,6 +35,16 @@ var (
 	wDouble = wasmfp.Double
 )
 
+// fkindH is fkind, and half precision for a guest with FP16, in the half
+// mode, whose numbers are doubles (wasm_half.go).
+func (t *wtr) fkindH(inst uint32) (wfp, bool) {
+	if inst>>22&3 == 3 && t.isa&isaFP16 != 0 {
+		t.half = true
+		return wDouble, true
+	}
+	return fkind(inst)
+}
+
 // fkind is the format of the type field of scalar floating point (bits
 // 23:22): single or double.
 func fkind(inst uint32) (wfp, bool) {
@@ -63,12 +73,20 @@ func (t *wtr) ftmp(k wfp) uint32 {
 
 // fbegin starts an instruction of floating point: it leaves the block for
 // the interpreter unless FPCR is the default.
-func (t *wtr) fbegin() {
+func (t *wtr) fbegin() { t.fbeginWith(0) }
+
+// fbeginWith is fbegin, of which the bits extra of FPCR have to be clear
+// too.
+func (t *wtr) fbeginWith(extra int32) {
 	c := &t.c
-	t.iln, t.fln = 0, [2]int{}
+	t.iln, t.fln, t.jln = 0, [2]int{}, 0
+	mask := int32(fpcrPlain) | extra
+	if t.half {
+		mask |= fpcrFZ16
+	}
 	c.LocalGet(lRegs)
 	c.Mem(w.I32Load, 0, 2, regFPCR)
-	c.I32Const(fpcrPlain)
+	c.I32Const(mask)
 	c.Op(w.I32And)
 	t.bail()
 }
@@ -104,6 +122,9 @@ func (t *wtr) inexact() {
 // fload loads the scalar of format k in Vn into a new local.
 func (t *wtr) fload(k wfp, n uint32) uint32 {
 	c := &t.c
+	if t.half {
+		return t.halfElem(n, 0)
+	}
 	c.LocalGet(lRegs)
 	if k.Dbl {
 		c.Mem(w.F64Load, 0, 3, vOff(n))
@@ -118,6 +139,13 @@ func (t *wtr) fload(k wfp, n uint32) uint32 {
 // fput writes local l of format k to Vd, with zeros above it.
 func (t *wtr) fput(k wfp, d, l uint32) {
 	c := &t.c
+	if t.half {
+		v := t.jtmp()
+		t.halfStore(l)
+		c.LocalSet(v)
+		t.putV(d, 0, func() { c.LocalGet(v) }, nil)
+		return
+	}
 	t.putV(d, 0, func() {
 		c.LocalGet(l)
 		if k.Dbl {
@@ -164,7 +192,7 @@ func (t *wtr) fpScalar(inst uint32) bool {
 // FNMUL.
 func (t *wtr) fp2(inst uint32) bool {
 	c := &t.c
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	op := inst >> 12 & 15
 	if !ok || inst>>31 != 0 || op > 8 {
 		return false
@@ -208,17 +236,27 @@ func (t *wtr) fp2(inst uint32) bool {
 func (t *wtr) fp1(inst uint32) bool {
 	c := &t.c
 	op := inst >> 15 & 63
-	k, ok := fkind(inst)
+	if inst>>31 == 0 && (op == 4 || op == 5 || op == 7) && (op == 7 || inst>>22&3 == 3) {
+		return t.fcvtHalf(inst)
+	}
+	if op == 6 {
+		return t.bfcvt(inst)
+	}
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
 	}
 	d, n := rd(inst), rn(inst)
 	switch {
 	case op == 1, op == 2: // FABS, FNEG: of the bits
+		half := t.half
 		t.fbegin()
 		sign := int64(math.MinInt64)
 		load := func() { t.vHalf(n, 0) }
-		if !k.Dbl {
+		if half {
+			sign = 0x8000
+			load = func() { c.LocalGet(lRegs); c.Mem(w.I64Load16U, 0, 1, vOff(n)) }
+		} else if !k.Dbl {
 			sign = 1 << 31
 			load = func() { c.LocalGet(lRegs); c.Mem(w.I64Load32U, 0, 2, vOff(n)) }
 		}
@@ -238,7 +276,7 @@ func (t *wtr) fp1(inst uint32) bool {
 		r := t.ftmp(k)
 		t.fsqrt(k, a, r)
 		t.fput(k, d, r)
-	case op == 4 && k.Dbl: // FCVT to single
+	case op == 4 && k.Dbl && !t.half: // FCVT to single
 		t.fbegin()
 		a := t.fload(k, n)
 		r := t.ftmp(wSingle)
@@ -268,6 +306,13 @@ func (t *wtr) fp1(inst uint32) bool {
 		c.Op(w.F64PromoteF32)
 		c.LocalSet(r)
 		t.fput(wDouble, d, r)
+	case op >= 16 && op <= 19 && !t.half && t.isa&isaFRINTTS != 0: // FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
+		t.fbegin()
+		mode := fmZ
+		if op&1 != 0 {
+			mode = fmN
+		}
+		t.fput(k, d, t.frintN(k, t.fload(k, n), mode, 32<<(op>>1&1)))
 	case op >= 8 && op <= 15 && op != 13:
 		t.fbegin()
 		a := t.fload(k, n)
@@ -334,24 +379,20 @@ func (t *wtr) fcompare(k wfp, a, b uint32) {
 // fcmp translates FCMP and FCMPE, of a register or zero.
 func (t *wtr) fcmp(inst uint32) bool {
 	c := &t.c
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 || inst>>14&3 != 0 || inst&7 != 0 {
 		return false
 	}
 	t.fbegin()
 	a := t.fload(k, rn(inst))
-	b := t.ftmp(k)
+	var b uint32
 	if inst&8 == 0 {
-		c.LocalGet(lRegs)
-		if k.Dbl {
-			c.Mem(w.F64Load, 0, 3, vOff(rm(inst)))
-		} else {
-			c.Mem(w.F32Load, 0, 2, vOff(rm(inst)))
-		}
+		b = t.fload(k, rm(inst))
 	} else {
+		b = t.ftmp(k)
 		t.fconst(k, 0)
+		c.LocalSet(b)
 	}
-	c.LocalSet(b)
 	t.isNaN(k, a)
 	t.isNaN(k, b)
 	c.Op(w.I32Or)
@@ -364,7 +405,7 @@ func (t *wtr) fcmp(inst uint32) bool {
 // fccmp translates FCCMP and FCCMPE.
 func (t *wtr) fccmp(inst uint32) bool {
 	c := &t.c
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
 	}
@@ -387,13 +428,17 @@ func (t *wtr) fccmp(inst uint32) bool {
 // fcsel translates FCSEL.
 func (t *wtr) fcsel(inst uint32) bool {
 	c := &t.c
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
 	}
+	half := t.half
+	t.half = false
 	load := func(n uint32) {
 		c.LocalGet(lRegs)
-		if k.Dbl {
+		if half {
+			c.Mem(w.I64Load16U, 0, 1, vOff(n))
+		} else if k.Dbl {
 			c.Mem(w.I64Load, 0, 3, vOff(n))
 		} else {
 			c.Mem(w.I64Load32U, 0, 2, vOff(n))
@@ -410,12 +455,15 @@ func (t *wtr) fcsel(inst uint32) bool {
 
 // fimm translates FMOV of a constant.
 func (t *wtr) fimm(inst uint32) bool {
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 || inst>>5&31 != 0 {
 		return false
 	}
 	f := fpSingle
-	if k.Dbl {
+	switch {
+	case t.half:
+		f = fpHalf
+	case k.Dbl:
 		f = fpDouble
 	}
 	t.putVConst(rd(inst), 0, expandFP(inst>>13&0xff, f))
@@ -427,7 +475,7 @@ func (t *wtr) fimm(inst uint32) bool {
 func (t *wtr) fpInt(inst uint32) bool {
 	c := &t.c
 	sf, rmode, op := inst>>31, inst>>19&3, inst>>16&7
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || op >= 6 || op >= 2 && rmode != 0 {
 		return false
 	}
@@ -543,7 +591,7 @@ func (t *wtr) fpInt(inst uint32) bool {
 func (t *wtr) fpFixed(inst uint32) bool {
 	c := &t.c
 	sf, scale, op := inst>>31, inst>>10&63, inst>>16&31
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || sf == 0 && scale < 32 {
 		return false
 	}
@@ -623,12 +671,54 @@ func (t *wtr) fsqrt(k wfp, a, r uint32)           { t.fpe().Sqrt(k, a, r) }
 func (t *wtr) twoSum(k wfp, a, b uint32) (s, e uint32) {
 	return t.fpe().TwoSum(k, a, b)
 }
-func (t *wtr) roundOdd(s, e uint32)           { t.fpe().RoundOdd(s, e) }
-func (t *wtr) ffma(k wfp, c0, a, b, r uint32) { t.fpe().FMA(k, c0, a, b, r) }
-func (t *wtr) fround(x uint32, mode int)      { t.fpe().Round(x, mode) }
+func (t *wtr) roundOdd(s, e uint32) { t.fpe().RoundOdd(s, e) }
+func (t *wtr) ffma(k wfp, c0, a, b, r uint32) {
+	if t.half {
+		t.ffmaHalf(c0, a, b, r)
+		return
+	}
+	t.fpe().FMA(k, c0, a, b, r)
+}
+func (t *wtr) fround(x uint32, mode int) { t.fpe().Round(x, mode) }
 func (t *wtr) ftoInt(k wfp, x uint32, bits int, unsigned bool, mode int) {
 	t.fpe().ToInt(k, x, bits, unsigned, mode)
 }
 func (t *wtr) fromInt(k wfp, push func(), bits int, unsigned bool, r uint32) {
 	t.fpe().FromInt(k, push, bits, unsigned, r)
+}
+
+// frintN is a new local of x, of format k, rounded to an integral number in
+// mode, as FRINT32 and FRINT64 do: what is out of the range of an integer
+// of bits bits, or a NaN, is the interpreter's.
+func (t *wtr) frintN(k wfp, x uint32, mode, bits int) uint32 {
+	c := &t.c
+	xd := x
+	if !k.Dbl {
+		xd = t.ftmp(wDouble)
+		c.LocalGet(x)
+		c.Op(w.F64PromoteF32)
+		c.LocalSet(xd)
+	}
+	rd := t.ftmp(wDouble)
+	t.fround(xd, mode)
+	c.LocalSet(rd)
+	c.LocalGet(rd)
+	c.F64Const(-math.Ldexp(1, bits-1))
+	c.Op(w.F32Ge + w.F64CmpDelta)
+	c.LocalGet(rd)
+	c.F64Const(math.Ldexp(1, bits-1))
+	c.Op(w.F32Lt+w.F64CmpDelta, w.I32And, w.I32Eqz)
+	t.bail()
+	c.LocalGet(rd)
+	c.LocalGet(xd)
+	c.Op(w.F32Ne + w.F64CmpDelta)
+	t.inexact()
+	if k.Dbl {
+		return rd
+	}
+	r := t.ftmp(wSingle)
+	c.LocalGet(rd)
+	c.Op(w.F32DemoteF64)
+	c.LocalSet(r)
+	return r
 }

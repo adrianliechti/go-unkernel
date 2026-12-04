@@ -129,6 +129,8 @@ func (t *wtr) vint(inst uint32) bool {
 				return t.vmisc(inst) || t.vmiscLanes(inst, false) || t.fpMisc(inst, false)
 			case 8:
 				return t.vacross(inst) || t.fpReduce(inst)
+			case 12:
+				return t.fpMiscHalf(inst, false)
 			}
 		}
 		return false
@@ -136,6 +138,8 @@ func (t *wtr) vint(inst uint32) bool {
 		switch {
 		case inst>>15&1 != 0:
 			return t.vextension(inst, false)
+		case inst>>21&3 == 2 && inst>>14&3 == 0:
+			return t.fpSameHalf(inst, false)
 		case inst>>21&7 == 0 && inst>>29&1 == 1:
 			return t.insElement(inst)
 		}
@@ -431,7 +435,19 @@ func (t *wtr) vacross(inst uint32) bool {
 	switch op {
 	case 0x03: // SADDLV, UADDLV
 		if size == 2 {
-			return false
+			// Of four words: their sum of 64 bits.
+			if q == 0 {
+				return false
+			}
+			t.putV(d, 0, func() {
+				for e := range 4 {
+					t.elem(n, e, 32, u == 0)
+					if e > 0 {
+						c.Op(w.I64Add)
+					}
+				}
+			}, nil)
+			return true
 		}
 	case 0x0a, 0x1a: // SMAXV, SMINV, UMAXV, UMINV
 	case 0x1b: // ADDV

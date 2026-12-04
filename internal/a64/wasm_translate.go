@@ -103,6 +103,10 @@ type wtr struct {
 	iln int
 	fl  [2][]uint32 // f32 and f64 ones, as il
 	fln [2]int
+	jl  []uint32 // i64 ones, as il
+	jln int
+
+	half bool // the numbers of the instruction are of half precision (wasm_half.go)
 }
 
 type wrefund struct{ at, done int }
@@ -115,7 +119,7 @@ func newWtr(page []byte, off uint64, isa uint64, fill uint32) *wtr {
 	t := wtrs.Get().(*wtr)
 	*t = wtr{
 		c: t.c, locals: t.locals[:0], refunds: t.refunds[:0], nAt: t.nAt[:0], addr: append(t.addr[:0], int64(off)),
-		il: t.il[:0], fl: [2][]uint32{t.fl[0][:0], t.fl[1][:0]},
+		il: t.il[:0], fl: [2][]uint32{t.fl[0][:0], t.fl[1][:0]}, jl: t.jl[:0],
 		page: page, off: off, isa: isa, fill: fill, follow: -1,
 	}
 	t.c.Truncate(0, 0)
@@ -1268,6 +1272,14 @@ func (t *wtr) dpReg(inst uint32) bool {
 			return false
 		}
 		return t.twoSource(inst, sf)
+	case op2 == 6 && inst>>16&31 == 1 && inst>>29&1 == 0: // PACIA to AUTDB, XPACI, XPACD
+		op := inst >> 10 & 63
+		if sf == 0 || t.isa&isaPAuth == 0 || op >= 18 || op >= 8 && rn(inst) != 31 {
+			return false
+		}
+		t.gx(rd(inst))
+		t.pacPlain()
+		return true
 	case op2 == 6:
 		if inst>>29&1 != 0 || inst>>16&31 != 0 {
 			return false
@@ -1416,6 +1428,66 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 			t.gw(rm(inst))
 			c.Op([4]byte{w.I32Shl, w.I32ShrU, w.I32ShrS, w.I32Rotr}[op&3], w.I64ExtendI32U)
 		}
+		t.sx(rd(inst))
+	case 16, 17, 18, 19, 20, 21, 22, 23: // CRC32, CRC32C
+		// A step for each bit of the low size bytes of Rm, 32 at a time:
+		// the reflected polynomial where the low bit is set.
+		size := 1 << (op & 3)
+		if t.isa&isaCRC32 == 0 || (size == 8) != (sf == 1) {
+			return false
+		}
+		poly := int64(0xedb88320)
+		if op&4 != 0 {
+			poly = 0x82f63b78
+		}
+		crc, v, k := t.t0, t.t1, t.t2
+		t.gx(rn(inst))
+		c.I64Const(0xffffffff)
+		c.Op(w.I64And)
+		c.LocalSet(crc)
+		t.gx(rm(inst))
+		c.LocalSet(v)
+		for half := 0; half < size; half += 4 {
+			c.LocalGet(crc)
+			c.LocalGet(v)
+			if half > 0 {
+				c.I64Const(32)
+				c.Op(w.I64ShrU)
+			}
+			if size < 8 {
+				c.I64Const(int64(1)<<(8*size) - 1)
+			} else {
+				c.I64Const(0xffffffff)
+			}
+			c.Op(w.I64And, w.I64Xor)
+			c.LocalSet(crc)
+			c.I64Const(int64(8 * min(4, size-half)))
+			c.LocalSet(k)
+			c.Loop(w.Void)
+			c.LocalGet(crc)
+			c.I64Const(1)
+			c.Op(w.I64ShrU)
+			c.I64Const(poly)
+			c.I64Const(0)
+			c.LocalGet(crc)
+			c.I64Const(1)
+			c.Op(w.I64And, w.I64Sub, w.I64And, w.I64Xor)
+			c.LocalSet(crc)
+			c.LocalGet(k)
+			c.I64Const(1)
+			c.Op(w.I64Sub)
+			c.LocalTee(k)
+			c.Op(w.I64Eqz, w.I32Eqz)
+			c.BrIf(0)
+			c.End()
+		}
+		c.LocalGet(crc)
+		t.sx(rd(inst))
+	case 12: // PACGA: the code, zero, in the upper half
+		if sf == 0 || t.isa&isaPAuth == 0 {
+			return false
+		}
+		c.I64Const(0)
 		t.sx(rd(inst))
 	default:
 		return false
@@ -1697,13 +1769,38 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		return true, true
 	case inst&0xffc00000 == 0xd5000000:
 		return t.system(inst), false
-	case inst&0xfe000000 == 0xd6000000: // BR, BLR, RET
-		opc, op2, op3, op4 := inst>>21&15, inst>>16&31, inst>>10&63, inst&31
-		if op2 != 31 || op3 != 0 || op4 != 0 || opc > 2 {
+	case inst&0xfe000000 == 0xd6000000: // BR, BLR, RET; their forms that authenticate
+		opc, op2, op3, op4, n := inst>>21&15, inst>>16&31, inst>>10&63, inst&31, rn(inst)
+		auth := false
+		switch {
+		case op2 != 31:
+			return false, false
+		case op3 == 0 && op4 == 0 && opc <= 2:
+		case op3>>1 == 1 && t.isa&isaPAuth != 0:
+			switch opc {
+			case 0, 1: // BRAAZ, BRABZ, BLRAAZ, BLRABZ
+				if op4 != 31 {
+					return false, false
+				}
+			case 2: // RETAA, RETAB
+				if n != 31 || op4 != 31 {
+					return false, false
+				}
+				n = 30
+			case 8, 9: // BRAA, BRAB, BLRAA, BLRAB
+			default:
+				return false, false
+			}
+			auth = true
+		default:
 			return false, false
 		}
-		t.gx(rn(inst))
+		t.gx(n)
 		c.LocalSet(t.t0)
+		if auth {
+			c.LocalGet(t.t0)
+			t.pacPlain()
+		}
 		if opc == 1 {
 			t.pushPC(t.i, 4)
 			t.sx(30)
@@ -1720,7 +1817,11 @@ func (t *wtr) system(inst uint32) bool {
 	l, op0, op1, crn, op2, r := inst>>21&1, inst>>19&3, inst>>16&7, inst>>12&15, inst>>5&7, rd(inst)
 	switch {
 	case op0 == 0 && l == 0 && crn == 2 && op1 == 3 && r == 31: // hints
-		return !(t.isa&isaPAuth != 0 && pacHint(inst))
+		if t.isa&isaPAuth != 0 && pacHint(inst) {
+			t.gx(hintReg(inst))
+			t.pacPlain()
+		}
+		return true
 	case op0 == 0 && l == 0 && crn == 3 && op1 == 3 && r == 31: // barriers
 		return op2 == 4 || op2 == 5 || op2 == 6
 	case inst&0xffffffe0 == 0xd50b7420: // DC ZVA: 64 bytes of zeros
@@ -1833,6 +1934,14 @@ const (
 func (t *wtr) mem(inst uint32) bool {
 	c := &t.c
 	switch {
+	case inst&0xff200400 == 0xf8200400: // LDRAA, LDRAB: an LDR of the base as it is
+		word, ok := ldraWord(inst)
+		if !ok || t.isa&isaPAuth == 0 || inst>>11&1 != 0 && rn(inst) == rd(inst) && rn(inst) != 31 {
+			return false
+		}
+		t.gsp(rn(inst))
+		t.pacPlain()
+		return t.mem(word)
 	case inst&0x3f000000 == 0x08000000:
 		return t.exclusive(inst)
 	case inst&0xbfbf0000 == 0x0c000000, inst&0xbfa00000 == 0x0c800000:
@@ -2180,4 +2289,16 @@ func wasmTranslates(page []byte, off uint64, isa uint64) bool {
 	ok, _ := t.one(binary.LittleEndian.Uint32(page[off:]))
 	t.free()
 	return ok
+}
+
+// pacPlain pops a pointer and leaves for the interpreter unless its bits
+// 55 to 48 are zero: such a pointer every PAC*, AUT* and XPAC* leaves as
+// it is, as their code is always zero (pauth.go).
+func (t *wtr) pacPlain() {
+	c := &t.c
+	c.I64Const(48)
+	c.Op(w.I64ShrU)
+	c.I64Const(0xff)
+	c.Op(w.I64And, w.I64Eqz, w.I32Eqz)
+	t.bail()
 }

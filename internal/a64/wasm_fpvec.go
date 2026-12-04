@@ -17,7 +17,7 @@ import (
 // fp3 translates FMADD, FMSUB, FNMADD and FNMSUB.
 func (t *wtr) fp3(inst uint32) bool {
 	c := &t.c
-	k, ok := fkind(inst)
+	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
 	}
@@ -44,6 +44,9 @@ func (t *wtr) fp3(inst uint32) bool {
 // felem loads element e of format k of Vn into a new local.
 func (t *wtr) felem(k wfp, n uint32, e int) uint32 {
 	c := &t.c
+	if t.half {
+		return t.halfElem(n, e)
+	}
 	l := t.ftmp(k)
 	c.LocalGet(lRegs)
 	if k.Dbl {
@@ -57,6 +60,10 @@ func (t *wtr) felem(k wfp, n uint32, e int) uint32 {
 
 // fbits pushes the bits of local l of format k as an i64.
 func (t *wtr) fbits(k wfp, l uint32) {
+	if t.half {
+		t.halfStore(l)
+		return
+	}
 	t.c.LocalGet(l)
 	if k.Dbl {
 		t.c.Op(w.I64ReinterpretF64)
@@ -164,7 +171,10 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 
 // fvecFormat is the format of AdvSIMD floating point of bit 22, and the
 // bits and number of the elements of a vector of q.
-func fvecFormat(inst uint32, q uint32) (k wfp, eb uint32, elems int) {
+func fvecFormat(inst uint32, q uint32, half bool) (k wfp, eb uint32, elems int) {
+	if half {
+		return wDouble, 16, int(4 << q)
+	}
 	k = wfp{Dbl: inst>>22&1 != 0}
 	eb = 32
 	if k.Dbl {
@@ -176,15 +186,27 @@ func fvecFormat(inst uint32, q uint32) (k wfp, eb uint32, elems int) {
 // fpSame translates the floating-point three same instructions, of vectors
 // and scalars, but FMLAL and its kin (threeSameFP's rules).
 func (t *wtr) fpSame(inst uint32, scalar bool) bool {
-	q, key := inst>>30&1, inst>>29&1<<4|inst>>23&1<<3|inst>>11&7
 	if inst>>11&31 < 0x18 {
 		return false
 	}
+	return t.fpSameOf(inst, scalar, false)
+}
+
+// fpSameHalf translates the floating-point three same instructions of half
+// precision, FP16's encodings, of vectors and scalars.
+func (t *wtr) fpSameHalf(inst uint32, scalar bool) bool {
+	return t.isa&isaFP16 != 0 && t.fpSameOf(inst, scalar, true)
+}
+
+func (t *wtr) fpSameOf(inst uint32, scalar, half bool) bool {
+	q, key := inst>>30&1, inst>>29&1<<4|inst>>23&1<<3|inst>>11&7
 	op := threeSameOps[key]
 	pairwise := key == 0x10 || key == 0x12 || key == 0x16 || key == 0x18 || key == 0x1e
 	switch {
-	case op == -1, op == -4:
+	case op == -1:
 		return false
+	case op == -4:
+		return !half && !scalar && t.fmlal(inst, false)
 	case scalar:
 		switch key {
 		case 0x03, 0x04, 0x07, 0x0f, 0x14, 0x15, 0x1a, 0x1c, 0x1d:
@@ -192,14 +214,15 @@ func (t *wtr) fpSame(inst uint32, scalar bool) bool {
 			return false
 		}
 	}
-	k, eb, elems := fvecFormat(inst, q)
-	if !scalar && k.Dbl && q == 0 {
+	k, eb, elems := fvecFormat(inst, q, half)
+	if !half && !scalar && k.Dbl && q == 0 {
 		return false
 	}
 	if scalar {
 		elems = 1
 	}
 	n, m, d := rn(inst), rm(inst), rd(inst)
+	t.half = half
 	t.fbegin()
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		var x, y uint32
@@ -234,12 +257,24 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	key := u<<4 | op
 	switch key {
 	case 0x01, 0x05, 0x09, 0x19:
+	case 0x00, 0x04, 0x18, 0x1c:
+		return !scalar && size == 2 && t.fmlal(inst, true)
+	case 0x11, 0x13, 0x15, 0x17:
+		return !scalar && t.complexFP(inst, true)
 	default:
 		return false
 	}
 	var k wfp
 	var index int
+	m := rm(inst)
+	eb := uint32(32)
 	switch size {
+	case 0:
+		if t.isa&isaFP16 == 0 {
+			return false
+		}
+		k, index, eb, m = wDouble, int(h<<2|l<<1|m>>4), 16, m&15
+		t.half = true
 	case 2:
 		k, index = wSingle, int(h<<1|l)
 	case 3:
@@ -250,15 +285,14 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	default:
 		return false
 	}
-	eb := uint32(32)
-	if k.Dbl {
+	if k.Dbl && !t.half {
 		eb = 64
 	}
 	elems := int(64 << q / eb)
 	if scalar {
 		elems = 1
 	}
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, d := rn(inst), rd(inst)
 	ops := map[uint32]int{0x01: -2, 0x05: -3, 0x09: fMul, 0x19: fMulX}
 	t.fbegin()
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
@@ -281,8 +315,8 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 // scalar: of the two elements of Vn (pairwiseFP's rules).
 func (t *wtr) fpPairScalar(inst uint32) bool {
 	u, a, op := inst>>29&1, inst>>23&1, inst>>12&31
-	if u == 0 {
-		return false // half precision
+	if u == 0 && (inst>>22&1 != 0 || t.isa&isaFP16 == 0) {
+		return false
 	}
 	var kind int
 	switch {
@@ -300,6 +334,10 @@ func (t *wtr) fpPairScalar(inst uint32) bool {
 	if k.Dbl {
 		eb = 64
 	}
+	if u == 0 {
+		k, eb = wDouble, 16
+		t.half = true
+	}
 	n := rn(inst)
 	t.fbegin()
 	t.lanes(eb, 0, 1, t.zeros, func(int) { t.fop(kind, k, t.felem(k, n, 0), t.felem(k, n, 1), 0) })
@@ -311,6 +349,9 @@ func (t *wtr) fpPairScalar(inst uint32) bool {
 // (reduceFP's rules, but of half precision).
 func (t *wtr) fpReduce(inst uint32) bool {
 	q, u, a, op := inst>>30&1, inst>>29&1, inst>>23&1, inst>>12&31
+	if u == 0 && inst>>22&1 == 0 && (op == 0x0c || op == 0x0f) {
+		return t.fpReduceHalf(inst)
+	}
 	if u == 0 || inst>>22&1 != 0 || q == 0 || op != 0x0c && op != 0x0f {
 		return false
 	}
@@ -353,13 +394,23 @@ const (
 // vectors and scalars, but the estimates, FRECPX, FRINT32 and FRINT64 and
 // the conversions between precisions (twoMiscFP's rules).
 func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
+	return t.fpMiscOf(inst, scalar, false)
+}
+
+// fpMiscHalf translates the floating-point two-register instructions of
+// half precision, FP16's encodings.
+func (t *wtr) fpMiscHalf(inst uint32, scalar bool) bool {
+	return inst>>22&1 != 0 && t.isa&isaFP16 != 0 && t.fpMiscOf(inst, scalar, true)
+}
+
+func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
 	c := &t.c
 	q, u, op := inst>>30&1, inst>>29&1 != 0, inst>>12&31
 	key := inst>>29&1<<6 | inst>>23&1<<5 | op
 	if !(op >= 0x0c && op < 0x12 || op >= 0x15) {
 		return false
 	}
-	if key == 0x16 || key == 0x56 || key == 0x17 {
+	if !half && (key == 0x16 || key == 0x56 || key == 0x17 || key == 0x36) {
 		return t.fpConvertVec(inst, scalar, key)
 	}
 	switch key {
@@ -370,22 +421,38 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 		if scalar {
 			return false
 		}
+	case 0x1e, 0x1f, 0x5e, 0x5f: // FRINT32Z, FRINT64Z, FRINT32X, FRINT64X
+		if scalar || half || t.isa&isaFRINTTS == 0 {
+			return false
+		}
 	default:
 		return false
 	}
-	k, eb, elems := fvecFormat(inst, q)
-	if !scalar && k.Dbl && q == 0 {
+	k, eb, elems := fvecFormat(inst, q, half)
+	if !half && !scalar && k.Dbl && q == 0 {
 		return false
 	}
 	if scalar {
 		elems = 1
 	}
 	n, d := rn(inst), rd(inst)
+	t.half = half
 	t.fbegin()
 	zero := t.ftmp(k)
 	t.fconst(k, 0)
 	c.LocalSet(zero)
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
+		if half && (key == 0x2f || key == 0x6f) { // FABS, FNEG: of the bits
+			t.elem(n, e, 16, false)
+			if key == 0x2f {
+				c.I64Const(0x7fff)
+				c.Op(w.I64And)
+			} else {
+				c.I64Const(0x8000)
+				c.Op(w.I64Xor)
+			}
+			return
+		}
 		x := t.felem(k, n, e)
 		switch key {
 		case 0x2c:
@@ -415,6 +482,12 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 			r := t.ftmp(k)
 			t.fsqrt(k, x, r)
 			t.fbits(k, r)
+		case 0x1e, 0x1f, 0x5e, 0x5f:
+			mode := fmZ
+			if key&0x40 != 0 {
+				mode = fmN
+			}
+			t.fbits(k, t.frintN(k, x, mode, 32<<(key&1)))
 		case 0x18, 0x19, 0x38, 0x39, 0x58, 0x59, 0x79: // FRINT*
 			t.isNaN(k, x)
 			t.bail()
@@ -445,6 +518,11 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 			t.fbits(k, r)
 		case 0x1d, 0x5d: // SCVTF, UCVTF
 			r := t.ftmp(k)
+			if half { // exactly a double
+				t.fromInt(k, func() { t.elem(n, e, 16, !u) }, 64, false, r)
+				t.fbits(k, r)
+				return
+			}
 			t.fromInt(k, func() {
 				t.elem(n, e, eb, false)
 				if eb == 32 {
@@ -482,6 +560,12 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 	q, u, op := inst>>30&1, inst>>29&1 != 0, inst>>11&31
 	var k wfp
 	switch eb {
+	case 16:
+		if t.isa&isaFP16 == 0 {
+			return false
+		}
+		k = wDouble
+		t.half = true
 	case 32:
 		k = wSingle
 	case 64:
@@ -501,12 +585,16 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		if op == 0x1c { // SCVTF, UCVTF: the integer, then divided
 			r := t.ftmp(k)
-			t.fromInt(k, func() {
-				t.elem(n, e, eb, false)
-				if eb == 32 {
-					c.Op(w.I32WrapI64)
-				}
-			}, int(eb), u, r)
+			if t.half {
+				t.fromInt(k, func() { t.elem(n, e, 16, !u) }, 64, false, r)
+			} else {
+				t.fromInt(k, func() {
+					t.elem(n, e, eb, false)
+					if eb == 32 {
+						c.Op(w.I32WrapI64)
+					}
+				}, int(eb), u, r)
+			}
 			c.LocalGet(r)
 			t.fconst(k, math.Ldexp(1, -int(fbits)))
 			c.Op(k.Op(w.F32Mul))
@@ -552,7 +640,7 @@ func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 	q, sz := inst>>30&1, inst>>22&1
 	n, d := rn(inst), rd(inst)
 	if sz == 0 {
-		return false // of half precision
+		return t.fpConvertHalf(inst, scalar, key)
 	}
 	switch key {
 	case 0x16, 0x56: // FCVTN, FCVTXN: doubles to singles, to half q
@@ -623,5 +711,110 @@ func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 	default:
 		return false
 	}
+	return true
+}
+
+// complexFP translates FCMLA, of vectors or by element, and FCADD: pairs of
+// a real and an imaginary part (complexBF16's and byElementFP's rules).
+func (t *wtr) complexFP(inst uint32, byElem bool) bool {
+	c := &t.c
+	q, size := inst>>30&1, inst>>22&3
+	n, m, d := rn(inst), rm(inst), rd(inst)
+	if t.isa&isaFCMA == 0 {
+		return false
+	}
+	var k wfp
+	var eb uint32
+	index := -1
+	switch {
+	case size == 1 && t.isa&isaFP16 != 0:
+		k, eb = wDouble, 16
+		t.half = true
+	case size == 2:
+		k, eb = wSingle, 32
+	case size == 3 && q == 1 && !byElem:
+		k, eb = wDouble, 64
+	default:
+		return false
+	}
+	add, rot := false, inst>>11&3
+	if byElem {
+		h, l := inst>>11&1, inst>>21&1
+		switch eb {
+		case 16:
+			if h == 1 && q == 0 {
+				return false
+			}
+			index = int(h<<1 | l)
+		default:
+			if l != 0 || q == 0 {
+				return false
+			}
+			index = int(h)
+		}
+		rot = inst >> 13 & 3
+	} else if inst>>11&13 == 12 {
+		add, rot = true, inst>>12&1
+	}
+	elems := int(64 << q / eb)
+	t.fbegin()
+	// The pairs of Vm: of the element, or the one with each pair of Vn.
+	t.lanes(eb, 0, elems, t.zeros, func(e int) {
+		p := e &^ 1
+		j := p
+		if index >= 0 {
+			j = 2 * index
+		}
+		neg := func(l uint32) uint32 { return t.fnegated(k, l) }
+		r := t.ftmp(k)
+		if add {
+			// FCADD: n0 - m1, n1 + m0 by 90 degrees; n0 + m1, n1 - m0 by 270.
+			x := t.felem(k, n, e)
+			var y uint32
+			if e == p {
+				y = t.felem(k, m, p+1)
+				if rot == 0 {
+					y = neg(y)
+				}
+			} else {
+				y = t.felem(k, m, p)
+				if rot == 1 {
+					y = neg(y)
+				}
+			}
+			t.fadd(k, x, y, r)
+			t.fbits(k, r)
+			return
+		}
+		// FCMLA: d + n*m of fcmla's elements, by rot.
+		acc := t.felem(k, d, e)
+		var x, y uint32
+		switch rot {
+		case 0:
+			x = t.felem(k, n, p)
+			y = t.felem(k, m, j+e-p)
+		case 1:
+			x = t.felem(k, n, p+1)
+			if e == p {
+				y = neg(t.felem(k, m, j+1))
+			} else {
+				y = t.felem(k, m, j)
+			}
+		case 2:
+			x = t.felem(k, n, p)
+			y = neg(t.felem(k, m, j+e-p))
+		default:
+			x = t.felem(k, n, p+1)
+			if e == p {
+				y = t.felem(k, m, j+1)
+			} else {
+				y = neg(t.felem(k, m, j))
+			}
+		}
+		t.ffma(k, acc, x, y, r)
+		t.fbits(k, r)
+	})
+	_ = c
+	t.vput(d, q)
 	return true
 }

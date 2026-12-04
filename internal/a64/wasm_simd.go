@@ -55,6 +55,7 @@ func (t *wtr) splat(size uint32) {
 }
 
 func (t *wtr) simd(inst uint32) bool {
+	t.half = false
 	switch {
 	case inst&0xff3e0c00 == 0x4e280800:
 		return t.aes(inst)
@@ -250,6 +251,23 @@ func (t *wtr) fmov(inst uint32) bool {
 		t.putV(d, 0, func() { c.LocalGet(lRegs); c.Mem(w.I64Load32U, 0, 2, vOff(n)) }, nil)
 	case 0x1e604000: // FMOV Dd, Dn
 		t.putV(d, 0, func() { t.vHalf(n, 0) }, nil)
+	case 0x1ee60000, 0x9ee60000: // FMOV Wd, Hn; FMOV Xd, Hn
+		if t.isa&isaFP16 == 0 {
+			return false
+		}
+		c.LocalGet(lRegs)
+		c.Mem(w.I64Load16U, 0, 1, vOff(n))
+		t.sx(d)
+	case 0x1ee70000, 0x9ee70000: // FMOV Hd, Wn; FMOV Hd, Xn
+		if t.isa&isaFP16 == 0 {
+			return false
+		}
+		t.putV(d, 0, func() { t.gx(n); c.I64Const(0xffff); c.Op(w.I64And) }, nil)
+	case 0x1ee04000: // FMOV Hd, Hn
+		if t.isa&isaFP16 == 0 {
+			return false
+		}
+		t.putV(d, 0, func() { c.LocalGet(lRegs); c.Mem(w.I64Load16U, 0, 1, vOff(n)) }, nil)
 	default:
 		return false
 	}

@@ -1,6 +1,7 @@
 package a64
 
 import (
+	"math"
 	"math/bits"
 
 	w "github.com/adrianliechti/roomette/internal/wasmgen"
@@ -663,9 +664,6 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 	default:
 		return false
 	}
-	if (op == 0x03) && eb == 64 {
-		return false // SUQADD, USQADD of 64 bits: of 65-bit sums
-	}
 	elems := int(64 << q / eb)
 	if scalar {
 		elems = 1
@@ -673,6 +671,61 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 	t.iln = 0
 	qc := t.qcStart()
 	x := t.t0
+	if op == 0x03 && eb == 64 {
+		// SUQADD, USQADD of 64 bits: the sum, or the bound of the range it
+		// leaves.
+		t.lanes(64, 0, elems, t.zeros, func(e int) {
+			dl, nl, sat := t.t1, t.t2, t.itmp()
+			t.elem(d, e, 64, false)
+			c.LocalSet(dl)
+			t.elem(n, e, 64, false)
+			c.LocalSet(nl)
+			if !u { // signed d, unsigned n: over the most
+				c.LocalGet(nl)
+				c.I64Const(math.MaxInt64)
+				c.LocalGet(dl)
+				c.Op(w.I64Sub, w.I64GtU)
+				c.LocalSet(sat)
+				c.I64Const(math.MaxInt64)
+			} else { // unsigned d, signed n: over the most, or under zero
+				c.LocalGet(nl)
+				c.I64Const(0)
+				c.Op(w.I64GeS)
+				c.LocalGet(nl)
+				c.LocalGet(dl)
+				c.I64Const(-1)
+				c.Op(w.I64Xor, w.I64GtU, w.I32And)
+				c.LocalGet(nl)
+				c.I64Const(0)
+				c.Op(w.I64LtS)
+				c.LocalGet(dl)
+				c.I64Const(0)
+				c.LocalGet(nl)
+				c.Op(w.I64Sub, w.I64LtU, w.I32And, w.I32Or)
+				c.LocalSet(sat)
+				c.I64Const(0)
+				c.I64Const(-1)
+				c.LocalGet(nl)
+				c.I64Const(0)
+				c.Op(w.I64LtS)
+				c.Select()
+			}
+			c.LocalGet(dl)
+			c.LocalGet(nl)
+			c.Op(w.I64Add)
+			c.LocalGet(sat)
+			c.Select()
+			c.LocalGet(sat)
+			t.qcOr(qc)
+		})
+		if scalar {
+			t.vput(d, 1)
+		} else {
+			t.vput(d, q)
+		}
+		t.qcEnd(qc)
+		return true
+	}
 	if op == 0x02 || op == 0x06 {
 		t.lanes(2*eb, 0, elems/2, t.zeros, func(e int) {
 			t.elem(n, 2*e, eb, !u)
@@ -1302,10 +1355,14 @@ func (t *wtr) vscalar(inst uint32) bool {
 			return t.vmiscLanes(inst, true) || t.fpMisc(inst, true)
 		case 8:
 			return t.fpPairScalar(inst)
+		case 12:
+			return t.fpMiscHalf(inst, true)
 		}
 		return false
 	case inst>>10&1 != 0 && inst>>15&1 != 0:
 		return t.vextension(inst, true)
+	case inst>>10&1 != 0 && inst>>21&3 == 2 && inst>>14&3 == 0:
+		return t.fpSameHalf(inst, true)
 	case inst>>10&1 != 0 && inst>>21&7 == 0:
 		return t.scalarCopy(inst)
 	}
@@ -1351,6 +1408,8 @@ func (t *wtr) vextension(inst uint32, scalar bool) bool {
 		}
 		t.dot(n, func() { t.vget(m) }, d, q, u)
 		return true
+	case u == 1 && (op&12 == 8 || op&13 == 12): // FCMLA, FCADD
+		return t.complexFP(inst, false)
 	}
 	return false
 }

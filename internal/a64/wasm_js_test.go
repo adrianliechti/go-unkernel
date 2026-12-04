@@ -326,7 +326,86 @@ func aluWord(r *rand.Rand) uint32 {
 func anyALUWord(r *rand.Rand) uint32 {
 	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
 	fr := func() uint32 { return uint32(r.Intn(8)) } // the registers of wtFloats
-	switch r.Intn(43) {
+	switch r.Intn(45) {
+	case 43, 44: // half precision; FMLAL and its kin; BFCVT, BFCVTN
+		fr := func() uint32 { return uint32(r.Intn(8)) }
+		rd := r.Uint32() & 31
+		q := uint32(r.Intn(2)) << 30
+		switch r.Intn(18) {
+		case 16: // FCMLA, FCADD
+			size := uint32(1+r.Intn(3)) << 22
+			if r.Intn(2) == 0 {
+				return 0x2e00c400 | q | size | fr()<<16 | uint32(r.Intn(4))<<11 | fr()<<5 | rd
+			}
+			return 0x2e00e400 | q | size | fr()<<16 | uint32(r.Intn(2))<<12 | fr()<<5 | rd
+		case 17: // FCMLA by element
+			return 0x2f001000 | q | uint32(1+r.Intn(2))<<22 | r.Uint32()&0x00300800 | fr()<<16 | uint32(r.Intn(4))<<13 | fr()<<5 | rd
+		case 0: // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
+			return 0x1ee00800 | fr()<<16 | uint32(r.Intn(9))<<12 | fr()<<5 | rd
+		case 1: // FMOV, FABS, FNEG, FSQRT, FCVT, FRINT*
+			return 0x1e204000 | pick(3<<22, 3<<22, 0, 1<<22) | pick(0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15)<<15 | fr()<<5 | rd
+		case 2: // FMADD and its kin
+			return 0x1fc00000 | uint32(r.Intn(2))<<21 | fr()<<16 | uint32(r.Intn(2))<<15 | fr()<<10 | fr()<<5 | rd
+		case 3: // FCMP, FCCMP, FCSEL, FMOV of a constant
+			switch r.Intn(4) {
+			case 0:
+				return 0x1ee02000 | fr()<<16 | fr()<<5 | pick(0, 8, 16, 24)
+			case 1:
+				return 0x1ee00400 | fr()<<16 | r.Uint32()&0xf01f | fr()<<5
+			case 2:
+				return 0x1ee00c00 | fr()<<16 | r.Uint32()&0xf000 | fr()<<5 | rd
+			}
+			return 0x1ee01000 | r.Uint32()&0x1fe000 | rd
+		case 4: // FCVT*, SCVTF, UCVTF of halves; FMOV to and from general registers
+			w := 0x1ee00000 | uint32(r.Intn(2))<<31 | rd
+			switch r.Intn(3) {
+			case 0:
+				return w | uint32(r.Intn(4))<<19 | uint32(r.Intn(2))<<16 | fr()<<5
+			case 1:
+				return w | uint32(2+r.Intn(4))<<16 | r.Uint32()&31<<5
+			}
+			return w | uint32(6+r.Intn(2))<<16 | r.Uint32()&31<<5
+		case 5: // fixed point
+			return 0x1ec00000 | uint32(r.Intn(2))<<31 | pick(2, 3, 24, 25)<<16 | uint32(32+r.Intn(32))<<10 | fr()<<5 | rd
+		case 6, 7: // three same of halves, of vectors and scalars
+			w := 0x0e400400 | q | uint32(r.Intn(2))<<29 | uint32(r.Intn(2))<<23 | fr()<<16 | uint32(r.Intn(8))<<11 | fr()<<5 | rd
+			if r.Intn(3) == 0 {
+				w |= 0x50000000
+			}
+			return w
+		case 8: // two-register miscellaneous of halves
+			w := 0x0e780800 | q | uint32(r.Intn(2))<<29 | uint32(r.Intn(2))<<23 | pick(0x0c, 0x0d, 0x0e, 0x0f, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1f)<<12 | fr()<<5 | rd
+			if r.Intn(3) == 0 {
+				w |= 0x50000000
+			}
+			return w
+		case 9: // by element of halves
+			w := 0x0f000000 | q | uint32(r.Intn(2))<<29 | r.Uint32()&0x00300800 | fr()<<16 | pick(1, 5, 9)<<12 | fr()<<5 | rd
+			if r.Intn(3) == 0 {
+				w |= 0x50000000
+			}
+			return w
+		case 10: // across lanes of halves; pairwise of a scalar
+			if r.Intn(2) == 0 {
+				return 0x0e300800 | q | uint32(r.Intn(2))<<23 | pick(0x0c, 0x0f)<<12 | fr()<<5 | rd
+			}
+			return 0x5e300800 | uint32(r.Intn(2))<<23 | pick(0x0c, 0x0d, 0x0f)<<12 | fr()<<5 | rd
+		case 11: // FMLAL, FMLSL, FMLAL2, FMLSL2
+			if r.Intn(2) == 0 {
+				return pick(0x0e20ec00, 0x0ea0ec00, 0x2e20cc00, 0x2ea0cc00) | q | fr()<<16 | fr()<<5 | rd
+			}
+			return 0x0f800000 | q | r.Uint32()&0x00300800 | fr()<<16 | pick(0, 4, 0x18, 0x1c)<<12&0xf000 | pick(0, 1)<<29 | fr()<<5 | rd
+		case 12: // BFCVT, BFCVTN
+			if r.Intn(2) == 0 {
+				return 0x1e634000 | fr()<<5 | rd
+			}
+			return 0x0ea16800 | q | fr()<<5 | rd
+		case 13: // FCVTN, FCVTL of halves
+			return pick(0x0e216800, 0x0e217800) | q | fr()<<5 | rd
+		case 14: // fixed point of vectors of halves
+			return pick(0x0f00e400, 0x2f00e400, 0x0f00fc00, 0x2f00fc00) | q | uint32(0x10+r.Intn(16))<<16 | fr()<<5 | rd
+		}
+		return 0x1ee20000 | uint32(r.Intn(4))<<19 | fr()<<5 | rd // FCVT*S of a half
 	case 36: // FMADD, FMSUB, FNMADD, FNMSUB; fixed point; MRS, MSR of FPCR and FPSR
 		switch r.Intn(4) {
 		case 0:
@@ -342,7 +421,7 @@ func anyALUWord(r *rand.Rand) uint32 {
 		}
 		return w
 	case 38: // AdvSIMD two-register miscellaneous of floating point
-		w := 0x0e200800 | uint32(r.Intn(2))<<30 | r.Uint32()&0x20c00000 | pick(0x0c, 0x0d, 0x0e, 0x0f, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d)<<12 | fr()<<5 | r.Uint32()&31
+		w := 0x0e200800 | uint32(r.Intn(2))<<30 | r.Uint32()&0x20c00000 | pick(0x0c, 0x0d, 0x0e, 0x0f, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f)<<12 | fr()<<5 | r.Uint32()&31
 		if r.Intn(3) == 0 {
 			w |= 0x50000000
 		}
@@ -435,7 +514,7 @@ func anyALUWord(r *rand.Rand) uint32 {
 		case 3:
 			return 0x1e201000 | ty | r.Uint32()&0x1fe01f
 		}
-		return 0x1e204000 | ty | pick(1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 14, 15)<<15 | fr()<<5 | r.Uint32()&31
+		return 0x1e204000 | ty | pick(1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19)<<15 | fr()<<5 | r.Uint32()&31
 	case 28: // FCVT[NPMZ][SU], SCVTF, UCVTF
 		w := 0x1e200000 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<22 | r.Uint32()&31
 		if r.Intn(2) == 0 {
@@ -469,12 +548,23 @@ func anyALUWord(r *rand.Rand) uint32 {
 			return 0x5e280800 | r.Uint32()&0x3ff | uint32(r.Intn(3))<<12
 		}
 		return 0x5ef1b800 | r.Uint32()&0x3ff
-	case 0: // two sources
-		ops := []uint32{2, 3, 8, 9, 10, 11}
+	case 0: // two sources; CRC32, CRC32C; PACGA
+		ops := []uint32{2, 3, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21, 22, 23}
 		return 0x1ac00000 | uint32(r.Intn(2))<<31 | r.Uint32()&0x1f03ff | ops[r.Intn(len(ops))]<<10
-	case 1: // one source
+	case 1: // one source; PACIA to AUTDB, XPACI, XPACD
+		if r.Intn(3) == 0 {
+			op := uint32(r.Intn(18))
+			n := r.Uint32() & 31
+			if op >= 8 {
+				n = 31
+			}
+			return 0xdac10000 | op<<10 | n<<5 | r.Uint32()&31
+		}
 		return 0x5ac00000 | uint32(r.Intn(2))<<31 | r.Uint32()&0x3ff | uint32(r.Intn(6))<<10
-	case 2: // MRS, MSR of NZCV and TPIDR_EL0, MRS of constants
+	case 2: // MRS, MSR of NZCV and TPIDR_EL0, MRS of constants; hints of pointer authentication
+		if r.Intn(3) == 0 {
+			return 0xd503201f | pick(7, 8, 10, 12, 14, 24, 25, 26, 27, 28, 29, 30, 31)<<5
+		}
 		return []uint32{0xd53b4200, 0xd51b4200, 0xd53bd040, 0xd51bd040, 0xd53b0020, 0xd53b00e0}[r.Intn(6)] | r.Uint32()&31
 	case 3: // AdvSIMD copy
 		return 0x0e000400 | r.Uint32()&0x401f7bff
@@ -528,6 +618,10 @@ func anyMemWord(r *rand.Rand) uint32 {
 		rt = 31
 	}
 	base := []uint32{1, 1, 1, 2, 3, 31}[r.Intn(6)]
+	if r.Intn(24) == 0 { // LDRAA, LDRAB, now and then pre-indexed
+		off := uint32(r.Intn(64)-32) & 0x3ff
+		return 0xf8200400 | uint32(r.Intn(2))<<23 | off>>9<<22 | off&0x1ff<<12 | uint32(r.Intn(2))<<11 | base<<5 | rt
+	}
 	size, opc := uint32(r.Intn(4)), uint32(r.Intn(4))
 	v := uint32(0)
 	if r.Intn(4) == 0 {
@@ -628,6 +722,25 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 	// V0 to V7 have numbers of single or double precision, and now and
 	// then FPCR is not the default and FPSR has flags.
 	for v := range 8 {
+		if r.Intn(3) == 0 {
+			// Halves: mostly normal numbers, now and then denormal ones,
+			// infinities and NaNs, of few bits or many.
+			for e := range 8 {
+				ex := uint16(1 + r.Intn(30))
+				switch r.Intn(16) {
+				case 0:
+					ex = 0
+				case 1:
+					ex = 31
+				}
+				frac := uint16(r.Intn(1 << 10))
+				if r.Intn(2) == 0 {
+					frac &= 0x3c0
+				}
+				le.PutUint16(m.ram[wtRegs+regV+16*v+2*e:], uint16(r.Intn(2))<<15|ex<<10|frac)
+			}
+			continue
+		}
 		single := r.Intn(2) == 0
 		for e := range 4 {
 			at := wtRegs + regV + 16*v + 4*e
@@ -647,7 +760,7 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 		}
 	}
 	if r.Intn(8) == 0 {
-		le.PutUint32(m.ram[wtRegs+regFPCR:], []uint32{fpcrFZ, 1 << 22, 2 << 22, fpcrDN, fpcrAH, fpcrNEP}[r.Intn(6)])
+		le.PutUint32(m.ram[wtRegs+regFPCR:], []uint32{fpcrFZ, 1 << 22, 2 << 22, fpcrDN, fpcrAH, fpcrNEP, fpcrFZ16, fpcrAHP}[r.Intn(8)])
 	}
 	if r.Intn(4) == 0 {
 		le.PutUint32(m.ram[wtRegs+regFPSR:], r.Uint32()&fpsrMask)
