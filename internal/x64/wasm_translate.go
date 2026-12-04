@@ -1177,7 +1177,7 @@ func (t *xwtr) one() (ok, end bool) {
 		t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultSyscall)
 		return true, true
 	}
-	if t.sse() || t.avx() {
+	if t.sse() || t.avx() || t.try(t.vex) {
 		return true, false
 	}
 	switch op := i.Op; {

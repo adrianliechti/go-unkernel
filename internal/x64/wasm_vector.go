@@ -179,7 +179,7 @@ func (t *xwtr) sse() (ok bool) {
 	case x.PXOR, x.XORPD, x.XORPS, x.PAND, x.ANDPD, x.ANDPS, x.POR, x.ORPD, x.ORPS, x.PANDN, x.ANDNPD, x.ANDNPS,
 		x.PCMPEQB, x.PCMPEQW, x.PCMPEQD, x.PSHUFB:
 		d, isX := xmmOf(a)
-		if !isX || op == x.PSHUFB && (t.cpu == nil || t.cpu.isa&isaSSSE3 == 0) {
+		if !isX || op == x.PSHUFB && !t.has(isaSSSE3) {
 			return false
 		}
 		s, ok := t.v128(b, true)

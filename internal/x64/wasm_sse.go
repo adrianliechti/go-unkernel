@@ -196,6 +196,10 @@ func (t *xwtr) sseFloat() bool {
 		x.HADDPS: {wasmfp.Single, true, "hadd"}, x.HADDPD: {wasmfp.Double, true, "hadd"},
 		x.HSUBPS: {wasmfp.Single, true, "hsub"}, x.HSUBPD: {wasmfp.Double, true, "hsub"},
 	}
+	switch op {
+	case x.RCPSS, x.RCPPS, x.RSQRTSS, x.RSQRTPS:
+		return t.sseReciprocal()
+	}
 	f, ok := forms[op]
 	if !ok {
 		return t.sseConvert()
@@ -974,7 +978,7 @@ func (t *xwtr) sseInt() bool {
 		x.PMINSB: isaSSE41, x.PMINSD: isaSSE41, x.PMINUW: isaSSE41, x.PMINUD: isaSSE41,
 		x.PMAXSB: isaSSE41, x.PMAXSD: isaSSE41, x.PMAXUW: isaSSE41, x.PMAXUD: isaSSE41,
 		x.PMULLD: isaSSE41, x.PMULDQ: isaSSE41, x.PCMPEQQ: isaSSE41, x.PCMPGTQ: isaSSE42, x.PACKUSDW: isaSSE41,
-		x.PBLENDW: isaSSE41, x.PBLENDVB: isaSSE41,
+		x.PBLENDW: isaSSE41, x.PBLENDVB: isaSSE41, x.MPSADBW: isaSSE41, x.PHMINPOSUW: isaSSE41,
 		x.PMOVSXBW: isaSSE41, x.PMOVSXBD: isaSSE41, x.PMOVSXBQ: isaSSE41, x.PMOVSXWD: isaSSE41, x.PMOVSXWQ: isaSSE41, x.PMOVSXDQ: isaSSE41,
 		x.PMOVZXBW: isaSSE41, x.PMOVZXBD: isaSSE41, x.PMOVZXBQ: isaSSE41, x.PMOVZXWD: isaSSE41, x.PMOVZXWQ: isaSSE41, x.PMOVZXDQ: isaSSE41,
 	}
@@ -1064,7 +1068,7 @@ func (t *xwtr) sseInt() bool {
 	case x.PABSB, x.PABSW, x.PABSD, x.PSIGNB, x.PSIGNW, x.PSIGND, x.PHADDW, x.PHADDD, x.PHSUBW, x.PHSUBD,
 		x.PHADDSW, x.PHSUBSW, x.PMADDUBSW, x.PMULHW, x.PMULHUW, x.PMULHRSW, x.PSADBW, x.PALIGNR,
 		x.PMINSB, x.PMINSD, x.PMINUW, x.PMINUD, x.PMAXSB, x.PMAXSD, x.PMAXUW, x.PMAXUD,
-		x.PMULLD, x.PCMPEQQ, x.PCMPGTQ, x.PACKUSDW, x.PMULDQ, x.PBLENDW, x.PBLENDVB:
+		x.PMULLD, x.PCMPEQQ, x.PCMPGTQ, x.PACKUSDW, x.PMULDQ, x.PBLENDW, x.PBLENDVB, x.MPSADBW, x.PHMINPOSUW:
 	default:
 		return false
 	}
@@ -1255,8 +1259,151 @@ func (t *xwtr) sseInt() bool {
 			c.I32Const(7)
 			c.SIMD(sShrS[0])
 			c.SIMD(sBitselect)
+		case x.MPSADBW:
+			// Eight sums of |d - s| of four bytes: d's from each of eight
+			// on, s's four that the constant chooses.
+			from, at := imm&4, imm&3*4
+			for k := range 4 {
+				var dl, sl [16]byte
+				for j := range 16 {
+					dl[j], sl[j] = byte(from+k+j%8), byte(at+k)
+				}
+				dk, sk := t.local(w.V128), t.local(w.V128)
+				t.xget(d)
+				t.xget(d)
+				c.Shuffle(dl)
+				c.LocalSet(dk)
+				src()
+				src()
+				c.Shuffle(sl)
+				c.LocalSet(sk)
+				c.LocalGet(dk)
+				c.LocalGet(sk)
+				c.SIMD(sMaxU[0])
+				c.LocalGet(dk)
+				c.LocalGet(sk)
+				c.SIMD(sMinU[0])
+				c.SIMD(sSub[0])
+				c.SIMD(sExtend[1] + 2) // i16x8.extend_low_i8x16_u
+				if k > 0 {
+					c.SIMD(sAdd[1])
+				}
+			}
+		case x.PHMINPOSUW:
+			// The least word, and the index of the first such.
+			v, least := t.local(w.V128), t.local(w.V128)
+			src()
+			c.LocalTee(v)
+			c.LocalSet(least)
+			for _, span := range []int{8, 4, 2} {
+				var lanes [16]byte
+				for j := range lanes {
+					lanes[j] = byte(j&^(2*span-1) | (j+span)&(2*span-1))
+				}
+				c.LocalGet(least)
+				c.LocalGet(least)
+				c.Shuffle(lanes)
+				c.LocalGet(least)
+				c.SIMD(sMinU[1])
+				c.LocalSet(least)
+			}
+			c.V128Const([16]byte{})
+			c.LocalGet(least)
+			c.SIMDLane(sI16Extract, 0)
+			c.LocalGet(v)
+			c.LocalGet(least)
+			c.SIMD(sEq[1])
+			c.SIMD(0x84) // i16x8.bitmask
+			c.Op(w.I32Ctz)
+			c.I32Const(16)
+			c.Op(w.I32Shl, w.I32Or, w.I64ExtendI32U)
+			c.SIMDLane(sI64Replace, 0)
 		}
 	})
+	return true
+}
+
+// sseReciprocal translates RCPSS, RCPPS, RSQRTSS and RSQRTPS as the
+// interpreter's reciprocal approximates them: 1/x or 1/sqrt(x) in double
+// precision, rounded to single; a denormal is a zero, and a denormal
+// result one too. They leave MXCSR as it is.
+func (t *xwtr) sseReciprocal() bool {
+	c := &t.c
+	i := &t.inst
+	op := i.Op
+	d, isX := xmmOf(i.Args[0])
+	if !isX {
+		return false
+	}
+	packed := op == x.RCPPS || op == x.RSQRTPS
+	sqrt := op == x.RSQRTSS || op == x.RSQRTPS
+	elems := 1
+	if packed {
+		elems = 4
+	}
+	src, ok := t.fsrc(wasmfp.Single, i.Args[1], 4*elems, packed && t.lane == nil)
+	if !ok {
+		return false
+	}
+	results := make([]uint32, elems)
+	for el := range results {
+		v, mag, r := t.local(w.I32), t.local(w.I32), t.local(w.I32)
+		src(el)
+		c.Op(w.I32ReinterpretF32)
+		c.LocalTee(v)
+		c.I32Const(0x7fffffff)
+		c.Op(w.I32And)
+		c.LocalSet(mag)
+		choose := func(alt func(), cond func()) {
+			alt()
+			c.LocalGet(r)
+			cond()
+			c.Select()
+			c.LocalSet(r)
+		}
+		sign := func() {
+			c.LocalGet(v)
+			c.I32Const(-0x80000000)
+			c.Op(w.I32And)
+		}
+		c.F64Const(1)
+		c.LocalGet(v)
+		c.Op(w.F32ReinterpretI32, w.F64PromoteF32)
+		if sqrt {
+			c.Op(w.F32Sqrt + w.F64Delta)
+		}
+		c.Op(w.F32Div+w.F64Delta, w.F32DemoteF64, w.I32ReinterpretF32)
+		c.LocalSet(r)
+		choose(sign, func() { // a result too small for a normal number
+			c.LocalGet(r)
+			c.I32Const(0x7f800000)
+			c.Op(w.I32And, w.I32Eqz)
+		})
+		if sqrt {
+			choose(func() { c.I32Const(-0x400000) }, func() { // of a negative number
+				c.LocalGet(v)
+				c.I32Const(0)
+				c.Op(w.I32LtS)
+			})
+		}
+		choose(func() { sign(); c.I32Const(0x7f800000); c.Op(w.I32Or) }, func() { // of a denormal, or zero
+			c.LocalGet(mag)
+			c.I32Const(0x00800000)
+			c.Op(w.I32LtU)
+		})
+		choose(func() { c.LocalGet(v); c.I32Const(0x400000); c.Op(w.I32Or) }, func() { // of a NaN, quiet
+			c.LocalGet(mag)
+			c.I32Const(0x7f800000)
+			c.Op(w.I32GtU)
+		})
+		results[el] = t.flocal(wasmfp.Single, func() {
+			c.LocalGet(r)
+			c.Op(w.F32ReinterpretI32)
+		})
+	}
+	for el, l := range results {
+		t.xsetFloat(wasmfp.Single, d, el, l)
+	}
 	return true
 }
 
