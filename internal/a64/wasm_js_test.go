@@ -588,8 +588,14 @@ func TestWasmFlush(t *testing.T) {
 		js.CopyBytesToGo(b[:], g.view.Call("subarray", wtRegs, wtRegs+8))
 		return le.Uint64(b[:])
 	}
-	for round, want := range []uint64{42, 42, 7, 7} {
-		if round == 2 {
+	for round, want := range []uint64{42, 42, 42, 7, 7} {
+		switch round {
+		case 2:
+			// A flush that changes nothing: the runtime finds the page
+			// good by its hash, without the JIT.
+			g.jit.Flush(wtCode, wtCode+0x1000)
+		}
+		if round == 3 {
 			// The kernel writes the page and flushes it.
 			var b [4]byte
 			le.PutUint32(b[:], 0xd28000e0) // mov x0, #7
@@ -610,6 +616,9 @@ func TestWasmFlush(t *testing.T) {
 	}
 	if g.jit.Stats.Changed != 1 {
 		t.Errorf("%d pages found changed, want 1", g.jit.Stats.Changed)
+	}
+	if g.jit.Stats.Compares != 1 {
+		t.Errorf("the JIT compared the page %d times, want 1 (after it changed)", g.jit.Stats.Compares)
 	}
 }
 

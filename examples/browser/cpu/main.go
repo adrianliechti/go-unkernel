@@ -36,6 +36,19 @@ type host struct {
 	isa    uint64 // the features the AArch64 blocks were made for, once set
 }
 
+// flushed forgets what the interpreters and the translators know of the
+// mappings, if v is true: the worker flushed the runtimes since this module
+// last ran.
+func (h *host) flushed(v js.Value) {
+	if !v.Truthy() {
+		return
+	}
+	h.cpu.Flush(0, 0)
+	for _, j := range h.jits() {
+		j.Flushed()
+	}
+}
+
 // jits are the translators there are.
 func (h *host) jits() []*wasmjit.JS {
 	var j []*wasmjit.JS
@@ -120,13 +133,37 @@ func main() {
 			}
 			for _, j := range h.jits() {
 				j.Timed = args[1].String() == "timed"
+				if len(args) > 3 {
+					if hot := args[2].Int(); hot > 0 {
+						j.Hot = uint32(hot)
+					}
+					if spec := args[3].Int(); spec >= 0 {
+						j.Spec = spec
+					}
+				}
 			}
-			return js.ValueOf(map[string]any{"run": h.jit.Run, "runX64": h.x86.Run, "clear": h.jit.Clear})
+			rt := func(j *wasmjit.JS) map[string]any {
+				return map[string]any{"run": j.Run, "flush": j.FlushRuntime, "exports": j.Runtime, "slots": j.Slots}
+			}
+			return js.ValueOf(map[string]any{"a64": rt(h.jit), "x64": rt(h.x86), "clear": h.jit.Clear})
 		}),
-		// miss(cpu, regs, why) and missX64 are what the translators' run
-		// left: why is what it returned.
-		"miss":    fn(func(a []js.Value) any { return h.jit.Miss(uint32(a[0].Int()), uint32(a[1].Int()), a[2].Int()) }),
-		"missX64": fn(func(a []js.Value) any { return h.x86.Miss(uint32(a[0].Int()), uint32(a[1].Int()), a[2].Int()) }),
+		// miss(isa, cpu, regs, why, flushed, pcLo, pcHi, hp, spaces,
+		// budgetLo, budgetHi) is what a translator's run left (isa 0 for
+		// AArch64, 1 for x86-64): why is what run returned, and hp and
+		// spaces what it left in its memory. flushed says that the worker
+		// called the runtimes' flush since it last called this module:
+		// what this module knows of the mappings goes. It returns
+		// wasmjit.JIT.MissAt's result.
+		"miss": fn(func(a []js.Value) any {
+			h.flushed(a[4])
+			j := h.jit
+			if a[0].Int() == 1 {
+				j = h.x86
+			}
+			word := func(lo, hi js.Value) uint64 { return uint64(lo.Float()) | uint64(hi.Float())<<32 }
+			return j.MissAt(uint32(a[1].Int()), uint32(a[2].Int()), a[3].Int(), word(a[5], a[6]), int64(a[7].Int()), uint32(a[8].Int()), word(a[9], a[10]))
+		}),
+		"flushed": fn(func(a []js.Value) any { h.flushed(js.ValueOf(true)); return nil }),
 		"jitStats": js.FuncOf(func(js.Value, []js.Value) any {
 			if h.jit == nil {
 				return nil

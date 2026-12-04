@@ -58,6 +58,8 @@ worker.postMessage({
   memoryMiB: Number(params.get("mem") || 256),
   cmdline: params.get("cmdline") || "console=hvc0 rdinit=/init",
   jit: params.get("jit") === "0" ? false : params.get("jit") || true,
+  hot: Number(params.get("hot") || 0),
+  spec: Number(params.get("spec") ?? -1),
 });
 
 // For scripts that drive the page: roomette.send("ls\r"), roomette.text(),

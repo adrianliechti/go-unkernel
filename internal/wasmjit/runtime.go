@@ -11,15 +11,20 @@ import w "github.com/adrianliechti/roomette/internal/wasmgen"
 //	                          event of kw_run, or for the host to go on
 //	                          from the pc in the registers (JIT.Miss) one
 //	                          of runMiss, runStep and runShort
-//	fill(va i64, size, write i32) i32
-//	                          puts the page of an access in the table, if
-//	                          the page tables allow it and it is in one page
+//	fill(va i64, size, access i32) i32
+//	                          puts the page of an access (Load, Store or
+//	                          Modify) in the table, if the page tables allow
+//	                          it and it is in one page
 //	jcput(lo, hi, index i32)  the block of pc lo|hi<<32 is at index
 //	xput(lo, hi, page i32)    code may run from guest page lo|hi<<32, which
 //	                          is page of the kernel's memory, whose blocks
 //	                          are good
 //	xclear()                  forgets those
 //	bput(key, index i32)      the block at key (hp<<12 | off) is at index
+//	phash(page, lo, hi, good i32)
+//	                          the page's blocks are good while it hashes to
+//	                          lo|hi<<32 (PageHash), or not
+//	phclear()                 forgets those
 //	flush(lo, hi, endLo, endHi i32)
 //	                          forgets the mappings of [start, end)
 //	protect(page i32)         stores to the page of the kernel's memory go
@@ -40,10 +45,13 @@ const (
 	cpuBudget   = 24
 	cpuICount   = 32
 	cpuEvent    = 40
+	cpuEvAcc    = 44
+	cpuEvAddr   = 48
 	cpuEvBytes  = 24
 
 	evBudget    = 0
 	evSyscall   = 1
+	evFault     = 2
 	evInterrupt = 6
 )
 
@@ -96,6 +104,17 @@ const (
 	wjPhys   = 8  // i64: struct kw_cpu's physical base that the tables are for
 	wjPGD    = 16 // i64: and its page tables
 	wjExcl   = 24 // i64: the exclusive monitor (exclKey), or all ones
+	// What run leaves for the host when it returns runMiss: the page of
+	// the kernel's memory that has the code at the pc, or -1 if the page
+	// tables give none (i32); and how often the address space changed
+	// (i32).
+	wjMissHP = 32
+	wjSpaces = 36
+	// A page fault that fill found, for run to report: its address
+	// (i64), its access (i32), and whether there is one (i32).
+	wjFaultVA  = 40
+	wjFaultAcc = 48
+	wjFault    = 52
 
 	// A page's entry: the guest page for reads (i64) and for writes
 	// (i64), and what to add to a guest address of it for the kernel's
@@ -126,7 +145,16 @@ const (
 	wjBHBits = 16
 	wjBHN    = 1 << wjBHBits
 
-	wjBytes = wjBH + wjBHN*8
+	// The pages whose blocks the host found good, by their number in the
+	// kernel's memory (i32, -1 where none was ever put), with whether
+	// they still are (i32) and the hash of their contents then (i64,
+	// PageHash): a page that still has them is good again after a flush
+	// without the host's looking at it.
+	wjPH     = wjBH + wjBHN*8
+	wjPHBits = 13
+	wjPHN    = 1 << wjPHBits
+
+	wjBytes = wjPH + wjPHN*16
 
 	// What run returns for the host to go on: no block in the jump
 	// cache, a block's instruction that translated code could not run,
@@ -173,6 +201,7 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 		fTLBClear = iota
 		fJCClear
 		fXClear
+		fWalk
 		fFill
 		fRun
 		fJCPut
@@ -181,7 +210,12 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 		fUnprotect
 		fReset
 		fXPut
+		fClear
 		fBPut
+		fPageHash
+		fPCheck
+		fPHash
+		fPHClear
 	)
 
 	clearFn := func(at, n int32) *rfn {
@@ -202,8 +236,9 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 	add(tVoid, clearFn(wjTLB, wjTLBN*32), "tlbclear")
 	add(tVoid, clearFn(wjJC, wjJCN*16), "jcclear")
 	add(tVoid, clearFn(wjX, wjXN*16), "xclear")
-	add(tFill, rtFill(), "fill")
-	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear, pc, guard, align), "run")
+	add(m.Type([]byte{w.I64, w.I64}, []byte{w.I64}), rtWalk(), "")
+	add(tFill, rtFill(fWalk), "fill")
+	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, pc, guard, align), "run")
 	add(tJC, rtJCPut(), "jcput")
 	add(tFlush, rtFlush(fTLBClear, fJCClear, fXClear), "flush")
 	add(tPage, rtProtect(true, fTLBClear), "protect")
@@ -216,6 +251,10 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 	reset.I32Const(-1)
 	reset.I32Const(wjBHN * 8)
 	reset.MemoryFill(1)
+	reset.I32Const(wjPH)
+	reset.I32Const(-1)
+	reset.I32Const(wjPHN * 16)
+	reset.MemoryFill(1)
 	reset.I32Const(wjCode)
 	reset.I32Const(0)
 	reset.I32Const((1 << 20) / 8)
@@ -225,6 +264,9 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 		reset.I64Const(-1)
 		reset.Mem(w.I64Store, 1, 3, uint32(at))
 	}
+	reset.I32Const(0)
+	reset.I32Const(0)
+	reset.Mem(w.I32Store, 1, 2, wjFault)
 	reset.End()
 	add(tVoid, reset, "reset")
 	add(tJC, rtXPut(), "xput")
@@ -235,7 +277,166 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 	clear.End()
 	add(tVoid, clear, "clear")
 	add(m.Type([]byte{w.I32, w.I32}, nil), rtBPut(), "bput")
+	add(m.Type([]byte{w.I32}, []byte{w.I64}), rtPageHash(), "")
+	add(m.Type([]byte{w.I32}, []byte{w.I32}), rtPCheck(fPageHash), "")
+	add(m.Type([]byte{w.I32, w.I32, w.I32, w.I32}, nil), rtPHash(), "phash")
+	add(tVoid, clearFn(wjPH, wjPHN*16), "phclear")
 	return m.Bytes()
+}
+
+// PageHash is the hash of a page's contents that the runtime compares,
+// for the host to give it (phash).
+func PageHash(page []byte) uint64 {
+	h := uint64(pageHashSeed)
+	for i := 0; i < 4096; i += 8 {
+		h = (h ^ le.Uint64(page[i:])) * pageHashMul
+		h ^= h >> 29
+	}
+	return h
+}
+
+const (
+	pageHashSeed = 0x243f6a8885a308d3
+	pageHashMul  = 0x9e3779b97f4a7c15
+)
+
+func phSlot(f *rfn, hp uint32) {
+	f.LocalGet(hp)
+	f.I32Const(-1640531535)
+	f.Op(w.I32Mul)
+	f.I32Const(32 - wjPHBits)
+	f.Op(w.I32ShrU)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+}
+
+// rtPageHash is pagehash(hp i32) i64: PageHash of page hp of the kernel's
+// memory.
+func rtPageHash() *rfn {
+	f := &rfn{params: 1}
+	at, end, h := f.local(w.I32), f.local(w.I32), f.local(w.I64)
+	f.LocalGet(0)
+	f.I32Const(12)
+	f.Op(w.I32Shl)
+	f.LocalTee(at)
+	f.I32Const(4096)
+	f.Op(w.I32Add)
+	f.LocalSet(end)
+	f.I64Const(pageHashSeed)
+	f.LocalSet(h)
+	f.Loop(w.Void)
+	f.LocalGet(h)
+	f.LocalGet(at)
+	f.Mem(w.I64Load, 0, 3, 0)
+	f.Op(w.I64Xor)
+	f.I64Const(bitsOf(pageHashMul))
+	f.Op(w.I64Mul)
+	f.LocalTee(h)
+	f.LocalGet(h)
+	f.I64Const(29)
+	f.Op(w.I64ShrU, w.I64Xor)
+	f.LocalSet(h)
+	f.LocalGet(at)
+	f.I32Const(8)
+	f.Op(w.I32Add)
+	f.LocalTee(at)
+	f.LocalGet(end)
+	f.Op(w.I32LtU)
+	f.BrIf(0)
+	f.End()
+	f.LocalGet(h)
+	f.End()
+	return f
+}
+
+func bitsOf(v uint64) int64 { return int64(v) }
+
+// rtPCheck is pcheck(hp i32) i32: whether the host found the blocks of page
+// hp good, and the page has the contents it had then.
+func rtPCheck(fPageHash uint32) *rfn {
+	f := &rfn{params: 1}
+	at := f.local(w.I32)
+	phSlot(f, 0)
+	f.LocalSet(at)
+	f.Loop(w.Void)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjPH)
+	f.I32Const(-1)
+	f.Op(w.I32Eq)
+	f.If(w.Void)
+	f.I32Const(0)
+	f.Return()
+	f.End()
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjPH)
+	f.LocalGet(0)
+	f.Op(w.I32Ne)
+	f.If(w.Void)
+	f.LocalGet(at)
+	f.I32Const(16)
+	f.Op(w.I32Add)
+	f.I32Const(wjPHN*16 - 1)
+	f.Op(w.I32And)
+	f.LocalSet(at)
+	f.Br(1)
+	f.End()
+	f.End()
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjPH+4)
+	f.If(w.I32)
+	f.LocalGet(0)
+	f.Call(fPageHash)
+	f.LocalGet(at)
+	f.Mem(w.I64Load, 1, 3, wjPH+8)
+	f.Op(w.I64Eq)
+	f.Else()
+	f.I32Const(0)
+	f.End()
+	f.End()
+	return f
+}
+
+// rtPHash is phash(hp, lo, hi, good i32).
+func rtPHash() *rfn {
+	f := &rfn{params: 4}
+	at := f.local(w.I32)
+	phSlot(f, 0)
+	f.LocalSet(at)
+	f.Loop(w.Void)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjPH)
+	f.LocalGet(0)
+	f.Op(w.I32Ne)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjPH)
+	f.I32Const(-1)
+	f.Op(w.I32Ne, w.I32And)
+	f.If(w.Void)
+	f.LocalGet(at)
+	f.I32Const(16)
+	f.Op(w.I32Add)
+	f.I32Const(wjPHN*16 - 1)
+	f.Op(w.I32And)
+	f.LocalSet(at)
+	f.Br(1)
+	f.End()
+	f.End()
+	f.LocalGet(at)
+	f.LocalGet(0)
+	f.Mem(w.I32Store, 1, 2, wjPH)
+	f.LocalGet(at)
+	f.LocalGet(3)
+	f.Mem(w.I32Store, 1, 2, wjPH+4)
+	f.LocalGet(at)
+	f.LocalGet(1)
+	f.Op(w.I64ExtendI32U)
+	f.LocalGet(2)
+	f.Op(w.I64ExtendI32U)
+	f.I64Const(32)
+	f.Op(w.I64Shl, w.I64Or)
+	f.Mem(w.I64Store, 1, 3, wjPH+8)
+	f.End()
+	return f
 }
 
 // bhSlot pushes the first place of key (in local k) in the block hash, as
@@ -315,38 +516,24 @@ func rtXPut() *rfn {
 	return f
 }
 
-func rtFill() *rfn {
-	f := &rfn{params: 3}
-	const va, size, write = 0, 1, 2
+// rtWalk is walk(va, need i64) i64: the address in the kernel's memory of
+// the page of guest address va, if the page tables allow an access that
+// needs need of it; otherwise -1.
+func rtWalk() *rfn {
+	f := &rfn{params: 2}
+	const va, need = 0, 1
 	table, level, at, pte := f.local(w.I64), f.local(w.I32), f.local(w.I64), f.local(w.I64)
-	ppn, need, e, host := f.local(w.I64), f.local(w.I64), f.local(w.I32), f.local(w.I64)
-	phys, top, pva := f.local(w.I64), f.local(w.I64), f.local(w.I64)
-	fail := func() { f.I32Const(0); f.Return() }
-	// One page, and an address that user code can have.
-	f.LocalGet(va)
-	f.Op(w.I32WrapI64)
-	f.I32Const(0xfff)
-	f.Op(w.I32And)
-	f.LocalGet(size)
-	f.Op(w.I32Add)
-	f.I32Const(4096)
-	f.Op(w.I32GtU)
-	f.If(w.Void)
-	fail()
-	f.End()
+	ppn, host, phys, top := f.local(w.I64), f.local(w.I64), f.local(w.I64), f.local(w.I64)
+	// An address that user code can have.
 	f.LocalGet(va)
 	f.I64Const(48)
 	f.Op(w.I64ShrU)
 	f.I64Const(0)
 	f.Op(w.I64Ne)
 	f.If(w.Void)
-	fail()
+	f.I64Const(-1)
+	f.Return()
 	f.End()
-	f.I64Const(int64(accessPerms[accWrite]))
-	f.I64Const(int64(accessPerms[accRead]))
-	f.LocalGet(write)
-	f.Select()
-	f.LocalSet(need)
 	f.I32Const(0)
 	f.Mem(w.I64Load, 1, 3, wjPhys)
 	f.LocalSet(phys)
@@ -440,6 +627,66 @@ func rtFill() *rfn {
 	f.I64Const(pteW)
 	f.Op(w.I64Eq)
 	f.BrIf(0)
+	f.LocalGet(host)
+	f.Return()
+	f.End() // fail
+	f.I64Const(-1)
+	f.End()
+	return f
+}
+
+func rtFill(fWalk uint32) *rfn {
+	f := &rfn{params: 3}
+	const va, size, write = 0, 1, 2
+	need, e, host, pva := f.local(w.I64), f.local(w.I32), f.local(w.I64), f.local(w.I64)
+	fail := func() { f.I32Const(0); f.Return() }
+	// One page.
+	f.LocalGet(va)
+	f.Op(w.I32WrapI64)
+	f.I32Const(0xfff)
+	f.Op(w.I32And)
+	f.LocalGet(size)
+	f.Op(w.I32Add)
+	f.I32Const(4096)
+	f.Op(w.I32GtU)
+	f.If(w.Void)
+	fail()
+	f.End()
+	f.I64Const(int64(accessPerms[accWrite]))
+	f.I64Const(int64(accessPerms[accRead]))
+	f.LocalGet(write)
+	f.Select()
+	f.LocalSet(need)
+	f.LocalGet(va)
+	f.LocalGet(need)
+	f.Call(fWalk)
+	f.LocalTee(host)
+	f.I64Const(-1)
+	f.Op(w.I64Eq)
+	f.If(w.Void)
+	// A page fault, which run reports as the interpreter would: for a
+	// load or a store of an address in the lower half.
+	f.LocalGet(write)
+	f.I32Const(Modify)
+	f.Op(w.I32Ne)
+	f.LocalGet(va)
+	f.I64Const(48)
+	f.Op(w.I64ShrU, w.I64Eqz, w.I32And)
+	f.If(w.Void)
+	f.I32Const(0)
+	f.LocalGet(va)
+	f.Mem(w.I64Store, 1, 3, wjFaultVA)
+	f.I32Const(0)
+	f.LocalGet(write)
+	f.Mem(w.I32Store, 1, 2, wjFaultAcc)
+	f.I32Const(0)
+	f.I32Const(1)
+	f.Mem(w.I32Store, 1, 2, wjFault)
+	f.End()
+	fail()
+	f.End()
+
+	f.Block(w.Void) // fail
 	// A store to a page that blocks were made from is the host's.
 	f.LocalGet(write)
 	f.If(w.Void)
@@ -502,12 +749,13 @@ func rtFill() *rfn {
 	return f
 }
 
-func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int32, align uint64) *rfn {
+func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC uint32, guard int32, align uint64) *rfn {
 	f := &rfn{params: 2}
 	const cpu, regs = 0, 1
 	pc, e, r, irq := f.local(w.I64), f.local(w.I32), f.local(w.I32), f.local(w.I32)
 	b0, s0, used := f.local(w.I64), f.local(w.I64), f.local(w.I64)
 	x, key, at := f.local(w.I32), f.local(w.I32), f.local(w.I32)
+	host := f.local(w.I64)
 
 	// Another address space: nothing in the tables is good for it.
 	f.LocalGet(cpu)
@@ -524,6 +772,12 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int3
 	f.Call(fTLBClear)
 	f.Call(fJCClear)
 	f.Call(fXClear)
+	f.I32Const(0)
+	f.I32Const(0)
+	f.Mem(w.I32Load, 1, 2, wjSpaces)
+	f.I32Const(1)
+	f.Op(w.I32Add)
+	f.Mem(w.I32Store, 1, 2, wjSpaces)
 	for _, at := range [][2]uint32{{wjPhys, cpuPhysBase}, {wjPGD, cpuPGD}} {
 		f.I32Const(0)
 		f.LocalGet(cpu)
@@ -603,12 +857,20 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int3
 	// Not in the jump cache: the block may still be known, at a page
 	// that code ran from.
 	f.Block(w.Void) // miss
+	missHP := func(v func()) {
+		f.I32Const(0)
+		v()
+		f.Mem(w.I32Store, 1, 2, wjMissHP)
+	}
 	if align == 4 {
 		f.LocalGet(pc)
 		f.Op(w.I32WrapI64)
 		f.I32Const(3)
 		f.Op(w.I32And)
-		f.BrIf(0)
+		f.If(w.Void)
+		missHP(func() { f.I32Const(-1) })
+		f.Br(1)
+		f.End()
 	}
 	f.LocalGet(pc)
 	f.I64Const(12)
@@ -622,7 +884,52 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int3
 	f.LocalGet(pc)
 	f.I64Const(12)
 	f.Op(w.I64ShrU, w.I64Ne)
-	f.BrIf(0)
+	f.If(w.Void)
+	// A page that code did not run from since a flush: good again if its
+	// contents are those that the host found good, and otherwise the
+	// host's to look at, at the page of the kernel's memory that the walk
+	// finds.
+	missHP(func() {
+		f.LocalGet(pc)
+		f.I64Const(int64(accessPerms[accExec]))
+		f.Call(fWalk)
+		f.LocalTee(host)
+		f.I64Const(-1)
+		f.Op(w.I64Eq)
+		f.If(w.I32)
+		f.I32Const(-1)
+		f.Else()
+		f.LocalGet(host)
+		f.I64Const(12)
+		f.Op(w.I64ShrU, w.I32WrapI64)
+		f.End()
+	})
+	f.LocalGet(host)
+	f.I64Const(-1)
+	f.Op(w.I64Eq)
+	f.BrIf(1)
+	f.LocalGet(host)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.Call(fPCheck)
+	f.Op(w.I32Eqz)
+	f.BrIf(1)
+	// Good: among the pages that code runs from.
+	f.LocalGet(x)
+	f.LocalGet(pc)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.Mem(w.I64Store, 1, 3, wjX)
+	f.LocalGet(x)
+	f.LocalGet(host)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.Mem(w.I32Store, 1, 2, wjX+8)
+	f.End()
+	missHP(func() {
+		f.LocalGet(x)
+		f.Mem(w.I32Load, 1, 2, wjX+8)
+	})
 	f.LocalGet(x)
 	f.Mem(w.I32Load, 1, 2, wjX+8)
 	f.I32Const(12)
@@ -683,7 +990,22 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int3
 	f.LocalTee(r)
 	f.Op(w.I32Eqz)
 	f.BrIf(0)
-	// wbSyscall is the event, wbHost runStep and wbShort runShort.
+	// A page fault that fill found is the event; otherwise wbSyscall is
+	// the event, wbHost runStep and wbShort runShort.
+	f.LocalGet(r)
+	f.I32Const(wbHost)
+	f.Op(w.I32Eq)
+	f.I32Const(0)
+	f.Mem(w.I32Load, 1, 2, wjFault)
+	f.Op(w.I32And)
+	f.If(w.Void)
+	f.I32Const(0)
+	f.I32Const(0)
+	f.Mem(w.I32Store, 1, 2, wjFault)
+	f.I32Const(evFault)
+	f.LocalSet(r)
+	f.Br(2)
+	f.End()
 	f.I32Const(evSyscall)
 	f.I32Const(-1)
 	f.LocalGet(r)
@@ -728,6 +1050,19 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, regPC uint32, guard int3
 	f.LocalGet(cpu)
 	f.LocalGet(r)
 	f.Mem(w.I32Store, 0, 2, cpuEvent)
+	f.LocalGet(r)
+	f.I32Const(evFault)
+	f.Op(w.I32Eq)
+	f.If(w.Void)
+	f.LocalGet(cpu)
+	f.I32Const(0)
+	f.Mem(w.I32Load, 1, 2, wjFaultAcc)
+	f.Mem(w.I32Store, 0, 2, cpuEvAcc)
+	f.LocalGet(cpu)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjFaultVA)
+	f.Mem(w.I64Store, 0, 3, cpuEvAddr)
+	f.End()
 	f.End()
 	f.LocalGet(r)
 	f.End()
@@ -915,12 +1250,21 @@ func rtProtect(on bool, fTLBClear uint32) *rfn {
 	return f
 }
 
+// How an access that Lookup emits uses memory: a load, a store, or both,
+// of which a fault is the interpreter's to report (it reads first).
+const (
+	Load = iota
+	Store
+	Modify
+)
+
 // Lookup emits the look-up of a guest access of size bytes at the address
 // in local va (i64): it leaves the address in the kernel's memory on the
 // stack (i32), after it put the page in the table with fill if it was not
-// there. If fill cannot, fail emits what leaves the block. e is an i32
-// local that it uses.
-func Lookup(c *w.Code, va, e uint32, size int, write bool, fill uint32, fail func()) {
+// there. If fill cannot, fail emits what leaves the block for the host
+// (ResultHost), which the runtime turns into a page fault where fill found
+// one. e is an i32 local that it uses.
+func Lookup(c *w.Code, va, e uint32, size int, access int, fill uint32, fail func()) {
 	c.LocalGet(va)
 	c.I64Const(12)
 	c.Op(w.I64ShrU, w.I32WrapI64)
@@ -930,7 +1274,7 @@ func Lookup(c *w.Code, va, e uint32, size int, write bool, fill uint32, fail fun
 	c.Op(w.I32Shl)
 	c.LocalTee(e)
 	tag := uint32(wjTLB)
-	if write {
+	if access != Load {
 		tag += 8
 	}
 	c.Mem(w.I64Load, 1, 3, tag)
@@ -944,11 +1288,7 @@ func Lookup(c *w.Code, va, e uint32, size int, write bool, fill uint32, fail fun
 	c.If(w.Void)
 	c.LocalGet(va)
 	c.I32Const(int32(size))
-	if write {
-		c.I32Const(1)
-	} else {
-		c.I32Const(0)
-	}
+	c.I32Const(int32(access))
 	c.Call(fill)
 	c.Op(w.I32Eqz)
 	c.If(w.Void)

@@ -1586,7 +1586,11 @@ func constSysreg(reg uint32) int64 {
 // guest address in va on the stack, or leaves the block for the host to run
 // the instruction if the table and the page tables do not give one.
 func (t *wtr) host(size int, write bool) {
-	wasmjit.Lookup(&t.c, t.va, t.e, size, write, t.fill, func() { t.exitAt(t.i, wbHost) })
+	access := wasmjit.Load
+	if write {
+		access = wasmjit.Store
+	}
+	wasmjit.Lookup(&t.c, t.va, t.e, size, access, t.fill, func() { t.exitAt(t.i, wbHost) })
 }
 
 // Loads of a register: how the value is extended.

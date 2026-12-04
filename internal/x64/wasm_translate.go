@@ -588,9 +588,9 @@ func (t *xwtr) address(m x.Mem, seg bool) bool {
 
 // lookup leaves in h the kernel's address of n bytes at the guest address
 // on the stack, or leaves the block for the interpreter.
-func (t *xwtr) lookup(n int, write bool) {
+func (t *xwtr) lookup(n int, access int) {
 	t.c.LocalSet(t.va)
-	wasmjit.Lookup(&t.c, t.va, t.e, n, write, t.fill, t.exitHere)
+	wasmjit.Lookup(&t.c, t.va, t.e, n, access, t.fill, t.exitHere)
 	t.c.LocalSet(t.h)
 }
 
@@ -639,9 +639,11 @@ type xopnd struct {
 	set func(v func())
 }
 
-// operand prepares a, n bytes wide, to be read and, with write, written.
-// A memory operand is looked up once, for both.
-func (t *xwtr) operand(a x.Arg, n int, write bool) (o xopnd, ok bool) {
+// operand prepares a, n bytes wide, to be read (access wasmjit.Load),
+// written (Store) or both (Modify). A memory operand is looked up once, for
+// both.
+func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
+	write := access != wasmjit.Load
 	c := &t.c
 	switch v := a.(type) {
 	case x.Reg:
@@ -658,7 +660,7 @@ func (t *xwtr) operand(a x.Arg, n int, write bool) (o xopnd, ok bool) {
 		if !t.address(v, true) {
 			return o, false
 		}
-		t.lookup(n, write)
+		t.lookup(n, access)
 		h := t.local(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(h)
@@ -745,21 +747,21 @@ func (t *xwtr) one() (ok, end bool) {
 				return false, false
 			}
 		}
-		src, ok := t.operand(b, n, false)
+		src, ok := t.operand(b, n, wasmjit.Load)
 		if !ok {
 			return false, false
 		}
 		if _, mem := a.(x.Mem); mem {
 			src.get()
 			c.LocalSet(t.t0)
-			dst, ok := t.operand(a, n, true)
+			dst, ok := t.operand(a, n, wasmjit.Store)
 			if !ok {
 				return false, false
 			}
 			dst.set(func() { c.LocalGet(t.t0) })
 			return true, false
 		}
-		dst, ok := t.operand(a, n, true)
+		dst, ok := t.operand(a, n, wasmjit.Store)
 		if !ok {
 			return false, false
 		}
@@ -767,11 +769,11 @@ func (t *xwtr) one() (ok, end bool) {
 		return true, false
 	case x.MOVZX, x.MOVSX, x.MOVSXD:
 		sw := t.width(b)
-		src, ok := t.operand(b, sw, false)
+		src, ok := t.operand(b, sw, wasmjit.Load)
 		if !ok {
 			return false, false
 		}
-		dst, ok := t.operand(a, n, true)
+		dst, ok := t.operand(a, n, wasmjit.Store)
 		if !ok {
 			return false, false
 		}
@@ -792,11 +794,15 @@ func (t *xwtr) one() (ok, end bool) {
 		return t.writeReg(a.(x.Reg), func() { c.LocalGet(t.t0); t.mask(n) }), false
 	case x.ADD, x.SUB, x.CMP, x.AND, x.OR, x.XOR, x.TEST:
 		write := op != x.CMP && op != x.TEST
-		dst, ok := t.operand(a, n, write)
+		access := wasmjit.Load
+		if write {
+			access = wasmjit.Modify
+		}
+		dst, ok := t.operand(a, n, access)
 		if !ok {
 			return false, false
 		}
-		src, ok := t.operand(b, n, false)
+		src, ok := t.operand(b, n, wasmjit.Load)
 		if !ok {
 			return false, false
 		}
@@ -829,7 +835,7 @@ func (t *xwtr) one() (ok, end bool) {
 		}
 		return true, false
 	case x.INC, x.DEC, x.NEG, x.NOT:
-		dst, ok := t.operand(a, n, true)
+		dst, ok := t.operand(a, n, wasmjit.Modify)
 		if !ok {
 			return false, false
 		}
@@ -914,7 +920,7 @@ func (t *xwtr) one() (ok, end bool) {
 		var src xopnd
 		switch b := a.(type) {
 		case x.Reg, x.Imm:
-			src, ok = t.operand(b, 8, false)
+			src, ok = t.operand(b, 8, wasmjit.Load)
 			if !ok {
 				return false, false
 			}
@@ -927,7 +933,7 @@ func (t *xwtr) one() (ok, end bool) {
 		c.I64Const(8)
 		c.Op(w.I64Sub)
 		c.LocalTee(t.t1)
-		t.lookup(8, true)
+		t.lookup(8, wasmjit.Store)
 		t.storeH(8, func() { c.LocalGet(t.t0) })
 		c.LocalGet(t.t1)
 		t.set(4)
@@ -941,7 +947,7 @@ func (t *xwtr) one() (ok, end bool) {
 			return false, false
 		}
 		t.get(4)
-		t.lookup(8, false)
+		t.lookup(8, wasmjit.Load)
 		t.loadH(8)
 		c.LocalSet(t.t0)
 		t.get(4)
@@ -956,7 +962,7 @@ func (t *xwtr) one() (ok, end bool) {
 		}
 		t.get(5)
 		c.LocalTee(t.t1)
-		t.lookup(8, false)
+		t.lookup(8, wasmjit.Load)
 		t.loadH(8)
 		c.LocalSet(t.t0)
 		c.LocalGet(t.t1)
@@ -976,7 +982,7 @@ func (t *xwtr) one() (ok, end bool) {
 		c.I64Const(8)
 		c.Op(w.I64Sub)
 		c.LocalTee(t.t1)
-		t.lookup(8, true)
+		t.lookup(8, wasmjit.Store)
 		t.storeH(8, func() { t.pushPC(t.next()) })
 		c.LocalGet(t.t1)
 		t.set(4)
@@ -986,7 +992,7 @@ func (t *xwtr) one() (ok, end bool) {
 	case x.RET:
 		t.get(4)
 		c.LocalTee(t.t1)
-		t.lookup(8, false)
+		t.lookup(8, wasmjit.Load)
 		t.loadH(8)
 		c.LocalSet(t.t0)
 		c.LocalGet(t.t1)
@@ -1025,7 +1031,7 @@ func (t *xwtr) one() (ok, end bool) {
 	switch op := i.Op; {
 	case op >= x.CMOVA && op <= x.CMOVS:
 		cc, _ := ccOf(op)
-		src, ok := t.operand(b, n, false)
+		src, ok := t.operand(b, n, wasmjit.Load)
 		if !ok {
 			return false, false
 		}
@@ -1043,7 +1049,7 @@ func (t *xwtr) one() (ok, end bool) {
 		}), false
 	case op >= x.SETA && op <= x.SETS:
 		cc, _ := ccOf(op)
-		dst, ok := t.operand(a, 1, true)
+		dst, ok := t.operand(a, 1, wasmjit.Store)
 		if !ok {
 			return false, false
 		}
@@ -1087,7 +1093,7 @@ func (t *xwtr) branchTarget(a x.Arg) bool {
 		if !t.address(v, true) {
 			return false
 		}
-		t.lookup(8, false)
+		t.lookup(8, wasmjit.Load)
 		t.loadH(8)
 		return true
 	}
@@ -1110,7 +1116,7 @@ func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
 	if k >= bits {
 		return false
 	}
-	dst, ok := t.operand(a, n, true)
+	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
 		return false
 	}
@@ -1211,11 +1217,11 @@ func (t *xwtr) imul(n int) bool {
 	if !isReg {
 		return false
 	}
-	lo, ok := t.operand(l, n, false)
+	lo, ok := t.operand(l, n, wasmjit.Load)
 	if !ok {
 		return false
 	}
-	ro, ok := t.operand(r, n, false)
+	ro, ok := t.operand(r, n, wasmjit.Load)
 	if !ok {
 		return false
 	}

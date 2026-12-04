@@ -18,7 +18,21 @@ type JS struct {
 	// Clear is cpu_clear with the translator: it clears the exclusive
 	// monitor, which the interpreter takes from the runtime.
 	Clear js.Value
+	// FlushRuntime is the runtime's flush(lo, hi, endLo, endHi), for a
+	// host that tells the JIT of it later (Flushed).
+	FlushRuntime js.Value
+	// Runtime has the runtime's exports and, as slots, an Int32Array of
+	// its memory: slots[MissHPSlot] and slots[SpacesSlot] are what MissAt
+	// takes.
+	Runtime, Slots js.Value
 }
+
+// Where in the runtime's memory, in 32-bit words, run leaves what MissAt
+// takes.
+const (
+	MissHPSlot = wjMissHP / 4
+	SpacesSlot = wjSpaces / 4
+)
 
 type jsHost struct {
 	rt, table, imports js.Value
@@ -49,7 +63,8 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
 	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}
-	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear")}, nil
+	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear"), FlushRuntime: rt.Get("flush"),
+		Runtime: rt, Slots: js.Global().Get("Int32Array").New(mem.Get("buffer"))}, nil
 }
 
 func (h *jsHost) Load(module []byte, base, n int) {

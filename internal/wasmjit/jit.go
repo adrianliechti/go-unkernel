@@ -90,14 +90,20 @@ type JIT struct {
 	// compared in another epoch is compared again.
 	epoch         uint64
 	physBase, pgd uint64
-	next          int // the next free index of the table
-	hashed        int // places of the runtime's block hash in use
+	spaces        uint32 // the runtime's count of address spaces, for MissAt
+	next          int    // the next free index of the table
+	hashed        int    // places of the runtime's block hash in use
+	pageHashes    int    // and of its page hashes
 	// visits counts how often code that is not translated was reached at
 	// a place, by hp<<12 | offset: it is translated the Hot'th time.
 	visits map[uint64]uint32
 	// Hot is how often a block runs in the interpreter before it is
 	// translated (hotVisits).
 	Hot uint32
+	// Spec is what else a module has of the page of a block that is to be
+	// translated: 0 nothing, 1 the blocks it branches to that ran before,
+	// 2 all those it branches to, and theirs (DefaultSpec).
+	Spec int
 	// Timed has the JIT measure the times in Stats, which takes time.
 	Timed bool
 
@@ -128,6 +134,7 @@ type wpage struct {
 	stale   bool
 	code    bool // translated blocks were made from the page: it is protected
 	loose   bool // the interpreter stored into it: it is not
+	hashed  bool // the runtime has its hash, to find it good by itself
 }
 
 type wblock struct {
@@ -141,7 +148,7 @@ type wblock struct {
 // read (a64.Mirror's Touch). The JIT has to hear of the interpreter's
 // stores (Written).
 func New(ram []byte, touch func(off, n uint64, write bool), isa ISA, host Host) *JIT {
-	j := &JIT{ram: ram, touch: touch, isa: isa, host: host, Hot: hotVisits}
+	j := &JIT{ram: ram, touch: touch, isa: isa, host: host, Hot: hotVisits, Spec: DefaultSpec}
 	j.Stats.Untranslated = map[uint32]uint64{}
 	j.Reset()
 	return j
@@ -152,8 +159,11 @@ func New(ram []byte, touch func(off, n uint64, write bool), isa ISA, host Host) 
 // costs less to interpret than to translate.
 const hotVisits = DefaultHot
 
-// DefaultHot is a JIT's Hot to begin with.
-const DefaultHot = 3
+// DefaultHot and DefaultSpec are a JIT's Hot and Spec to begin with.
+const (
+	DefaultHot  = 3
+	DefaultSpec = 2
+)
 
 // coldRun is the most instructions the interpreter runs at once for code
 // that is not translated yet.
@@ -164,7 +174,7 @@ const coldRun = 4096
 func (j *JIT) Reset() {
 	j.pages = map[uint64]*wpage{}
 	j.visits = map[uint64]uint32{}
-	j.next, j.hashed = 0, 0
+	j.next, j.hashed, j.pageHashes = 0, 0, 0
 	j.host.Call("reset")
 }
 
@@ -179,12 +189,18 @@ func (j *JIT) forgetCode() {
 
 // Flush forgets the mappings of [start, end), or all if end is 0.
 func (j *JIT) Flush(start, end uint64) {
-	j.epoch++
-	j.Stats.Flushes++
+	j.Flushed()
 	if end == 0 || end <= start || (end-1)>>12-start>>12 >= 16 {
 		j.Stats.FullFlushes++
 	}
 	j.host.Call("flush", uint32(start), uint32(start>>32), uint32(end), uint32(end>>32))
+}
+
+// Flushed is Flush for a host that called the runtime's flush itself, for
+// one flush or for several: what the JIT knows of pages is compared again.
+func (j *JIT) Flushed() {
+	j.epoch++
+	j.Stats.Flushes++
 }
 
 // Written hears of the interpreter's stores to page, a slice of ram.
@@ -198,6 +214,10 @@ func (j *JIT) Written(page []byte) {
 	pg.loose, pg.stale = true, true
 	if pg.code {
 		j.host.Call("unprotect", uint32(hp))
+	}
+	if pg.hashed {
+		pg.hashed = false
+		j.host.Call("phash", uint32(hp), 0, 0, 0)
 	}
 	j.forgetCode()
 }
@@ -271,17 +291,64 @@ func (j *JIT) now() time.Time {
 // interpreter run from the pc. It returns an event of kw_run, or -1 for run
 // to go on.
 func (j *JIT) Miss(cpu, regs uint32, why int) int {
-	defer j.since(j.now(), &j.Stats.MissMS)
-	j.Stats.Misses++
-	j.Stats.Why[min(-why, 4)]++
 	phys, pgd := j.u64(uint64(cpu)+cpuPhysBase), j.u64(uint64(cpu)+cpuPGD)
 	if phys != j.physBase || pgd != j.pgd {
 		j.physBase, j.pgd = phys, pgd
-		j.epoch++
-		j.Stats.Spaces++
+		j.newSpace()
 	}
 	budget := j.u64(uint64(cpu) + cpuBudget)
 	pc := j.u64(uint64(regs) + uint64(j.isa.PC()))
+	if g := j.isa.Guard(); g >= 0 && why == runMiss {
+		if j.touch != nil {
+			j.touch(uint64(regs)+uint64(g), 4, false)
+		}
+		if le.Uint32(j.ram[uint64(regs)+uint64(g):]) != 0 {
+			why = runShort
+		}
+	}
+	hp := int64(-1)
+	if why == runMiss && pc&(j.isa.Align()-1) == 0 {
+		if h, ok := j.walk(pc); ok {
+			hp = int64(h)
+		}
+	}
+	r := j.miss(cpu, regs, why, pc, hp, budget)
+	if r <= missPut {
+		j.host.Call("xput", uint32(pc), uint32(pc>>32), uint32(hp))
+		if r < missPut {
+			j.host.Call("jcput", uint32(pc), uint32(pc>>32), uint32(missPut-1-r))
+		}
+		return -1
+	}
+	return r
+}
+
+// What MissAt returns besides events of kw_run and -1 for run to go on:
+// missPut for the host to call the runtime's xput(pc, hp) first, and from
+// missPut-1 down, for it to call jcput(pc, missPut-1-r) too.
+const missPut = -2
+
+// MissAt is Miss for a host that passes what the runtime's run left in its
+// memory: the page of the pc (hp), how often the address space changed
+// (spaces), and with them the pc and the budget. It returns an event, -1,
+// or what the host has to give the runtime (missPut) before run goes on.
+func (j *JIT) MissAt(cpu, regs uint32, why int, pc uint64, hp int64, spaces uint32, budget uint64) int {
+	if spaces != j.spaces {
+		j.spaces = spaces
+		j.newSpace()
+	}
+	return j.miss(cpu, regs, why, pc, hp, budget)
+}
+
+func (j *JIT) newSpace() {
+	j.epoch++
+	j.Stats.Spaces++
+}
+
+func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64) int {
+	defer j.since(j.now(), &j.Stats.MissMS)
+	j.Stats.Misses++
+	j.Stats.Why[min(-why, 4)]++
 	interp := func(limit uint64, stop func(uint64) bool, first []byte) int {
 		j.Stats.Interpreted++
 		if len(first) >= 4 {
@@ -300,46 +367,49 @@ func (j *JIT) Miss(cpu, regs uint32, why int) int {
 		return -1
 	}
 	if budget == 0 || why == runStep {
-		return interp(1, nil, nil)
+		var first []byte
+		if j.Timed && why == runStep {
+			if page := j.isa.ExecPage(pc); page != nil {
+				first = page[pc&0xfff:]
+			}
+		}
+		return interp(1, nil, first)
 	}
 	if why == runShort {
 		return interp(budget, nil, nil)
 	}
-	if g := j.isa.Guard(); g >= 0 {
-		if j.touch != nil {
-			j.touch(uint64(regs)+uint64(g), 4, false)
-		}
-		if le.Uint32(j.ram[uint64(regs)+uint64(g):]) != 0 {
-			return interp(budget, nil, nil)
-		}
-	}
-	hp, ok := j.walk(pc)
-	if !ok || pc&(j.isa.Align()-1) != 0 {
+	if hp < 0 {
 		return interp(1, nil, nil)
 	}
 	began := j.now()
-	pg := j.page(hp)
+	pg := j.page(uint64(hp))
 	j.since(began, &j.Stats.PageMS)
-	j.host.Call("xput", uint32(pc), uint32(pc>>32), uint32(hp))
+	// The page is good now: the runtime may find its blocks.
+	put := func(r int) int {
+		if r == -1 {
+			return missPut
+		}
+		return r
+	}
 	off := pc & 0xfff
 	b := pg.blocks[uint16(off)]
 	if b == nil {
-		if j.visits[hp<<12|off]++; j.visits[hp<<12|off] < j.Hot {
+		key := uint64(hp)<<12 | off
+		if j.visits[key]++; j.visits[key] < j.Hot {
 			// Cold: the interpreter runs on until it reaches code that
 			// is translated or about to be.
-			return interp(min(budget, coldRun), j.stopAt, nil)
+			return put(interp(min(budget, coldRun), j.stopAt, nil))
 		}
-		j.translate(pg, hp, off)
+		j.translate(pg, uint64(hp), off)
 		b = pg.blocks[uint16(off)]
 	}
 	if b.n == 0 {
-		return interp(min(uint64(b.steps), budget), nil, pg.was[off:])
+		return put(interp(min(uint64(b.steps), budget), nil, pg.was[off:]))
 	}
 	if budget < uint64(b.n) {
-		return interp(budget, nil, nil)
+		return put(interp(budget, nil, nil))
 	}
-	j.host.Call("jcput", uint32(pc), uint32(pc>>32), uint32(b.idx))
-	return -1
+	return missPut - 1 - b.idx
 }
 
 // stopAt says whether the interpreter, running cold code, should stop at
@@ -361,15 +431,14 @@ func (j *JIT) stopAt(pc uint64) bool {
 }
 
 // page returns what is known of page hp, with its blocks compared with its
-// contents if they may differ.
+// contents if they may differ. The runtime gets the page's hash, to find it
+// good without the JIT the next time.
 func (j *JIT) page(hp uint64) *wpage {
 	pg := j.pages[hp]
 	if pg == nil {
 		pg = &wpage{was: bytes.Clone(j.pageBytes(hp)), blocks: map[uint16]*wblock{}, checked: j.epoch}
 		j.pages[hp] = pg
-		return pg
-	}
-	if pg.checked != j.epoch || pg.stale {
+	} else if pg.checked != j.epoch || pg.stale {
 		j.Stats.Compares++
 		if now := j.pageBytes(hp); !bytes.Equal(now, pg.was) {
 			j.revalidate(pg, hp, now)
@@ -381,6 +450,19 @@ func (j *JIT) page(hp uint64) *wpage {
 		if pg.code {
 			j.host.Call("protect", uint32(hp))
 		}
+	}
+	if !pg.hashed {
+		if j.pageHashes >= wjPHN*3/4 {
+			j.host.Call("phclear")
+			for _, p := range j.pages {
+				p.hashed = false
+			}
+			j.pageHashes = 0
+		}
+		h := PageHash(pg.was)
+		j.host.Call("phash", uint32(hp), uint32(h), uint32(h>>32), 1)
+		pg.hashed = true
+		j.pageHashes++
 	}
 	return pg
 }
@@ -404,6 +486,7 @@ func (j *JIT) revalidate(pg *wpage, hp uint64, now []byte) {
 		}
 	}
 	copy(pg.was, now)
+	pg.hashed = false
 	j.forgetCode()
 }
 
@@ -434,7 +517,11 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 		funcs = append(funcs, f)
 		made = append(made, b)
 		j.Stats.Insts += uint64(n)
-		queue = append(queue, targets...)
+		for _, at := range targets {
+			if j.Spec == 2 || j.Spec == 1 && j.visits[hp<<12|at] > 0 {
+				queue = append(queue, at)
+			}
+		}
 	}
 	if len(funcs) == 0 {
 		return

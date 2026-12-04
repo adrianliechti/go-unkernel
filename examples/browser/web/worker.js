@@ -17,6 +17,11 @@
 
 importScripts("wasm_exec.js");
 
+// Where the translators' runtimes leave, in 32-bit words of their memory,
+// what the guest CPU's miss takes (wasmjit.MissHPSlot, SpacesSlot).
+const MISS_HP = 8;
+const SPACES = 9;
+
 const WASI = { ok: 0, again: 6, badf: 8, fault: 21, inval: 28, io: 29, noent: 44 };
 const ENODEV = -19;
 
@@ -69,7 +74,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true }) {
+async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1 }) {
   // The guest CPU first: its main registers globalThis.roometteCPU.
   const go = new Go();
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
@@ -81,9 +86,38 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
   const pages = (memoryMiB << 20) >> 16;
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
-  const translator = cpu.attach(memory, jit);
-  const jitRun = translator?.run;
-  const jitRunX64 = translator?.runX64;
+  const translator = cpu.attach(memory, jit, hot, spec);
+  // Whether the runtimes were flushed since the guest CPU last ran.
+  let flushedSince = false;
+  const takeFlushed = () => {
+    const f = flushedSince;
+    flushedSince = false;
+    return f;
+  };
+  // cpu_run and cpu_x64_run with the translators: run the runtime until it
+  // leaves something to the guest CPU, give it that, and go on.
+  const runtimes = translator && [translator.a64, translator.x64];
+  const pcAt = [256, 128]; // where struct kw_regs and kw_x64_regs have the pc
+  const lo = (v) => Number(v & 0xffffffffn);
+  const hi = (v) => Number(v >> 32n);
+  function jitRun(isa, c, regs) {
+    const rt = runtimes[isa];
+    for (;;) {
+      let ev = rt.run(c, regs);
+      if (ev >= 0) return ev;
+      const d = data();
+      const pc = d.getBigUint64(regs + pcAt[isa], true);
+      const budget = d.getBigUint64(c + 24, true);
+      const hp = rt.slots[MISS_HP], spaces = rt.slots[SPACES];
+      ev = cpu.miss(isa, c, regs, ev, takeFlushed(), lo(pc), hi(pc), hp, spaces, lo(budget), hi(budget));
+      if (ev >= 0) return ev;
+      if (ev <= -2) {
+        rt.exports.xput(lo(pc), hi(pc), hp);
+        if (ev < -2) rt.exports.jcput(lo(pc), hi(pc), -3 - ev);
+      }
+    }
+  }
+  jit = !!translator;
   globalThis.roometteStats = () => cpu.jitStats();
 
   const args = ["vmlinux", cmdline].map((a) => new TextEncoder().encode(a + "\0"));
@@ -292,34 +326,25 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
     wasm_driver_vsock_keep: zero.i32,
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.
-    cpu_run: (c, regs) => {
-      c = num(c);
-      regs = num(regs);
-      if (!jitRun) return cpu.run(c, regs);
-      for (;;) {
-        let ev = jitRun(c, regs);
-        if (ev >= 0) return ev;
-        ev = cpu.miss(c, regs, ev);
-        if (ev >= 0) return ev;
-      }
+    cpu_run: (c, regs) => (jit ? jitRun(0, num(c), num(regs)) : cpu.run(num(c), num(regs))),
+    cpu_x64_run: (c, regs) => (jit ? jitRun(1, num(c), num(regs)) : cpu.runX64(num(c), num(regs))),
+    cpu_flush: (_c, start, end) => {
+      if (!translator) return cpu.flush(String(start), String(end));
+      // The runtimes forget the range now; the guest CPU, when it next
+      // runs (takeFlushed).
+      const a = [Number(start & 0xffffffffn), Number(start >> 32n), Number(end & 0xffffffffn), Number(end >> 32n)];
+      translator.a64.flush(...a);
+      translator.x64.flush(...a);
+      flushedSince = true;
     },
-    cpu_x64_run: (c, regs) => {
-      c = num(c);
-      regs = num(regs);
-      if (!jitRunX64) return cpu.runX64(c, regs);
-      for (;;) {
-        let ev = jitRunX64(c, regs);
-        if (ev >= 0) return ev;
-        ev = cpu.missX64(c, regs, ev);
-        if (ev >= 0) return ev;
-      }
-    },
-    cpu_flush: (_c, start, end) => cpu.flush(String(start), String(end)),
     cpu_clear: () => (translator ? translator.clear() : cpu.clear()),
     cpu_set_isa: (_c, mask) => BigInt(cpu.setISA(String(mask))),
     cpu_x64_isa_supported: () => BigInt(cpu.x64ISA()),
     cpu_x64_set_isa: (_c, mask) => BigInt(cpu.setX64ISA(String(mask))),
-    cpu_x64_load_segment: (regs, seg, sel) => BigInt(cpu.loadSegment(num(regs), seg, sel)),
+    cpu_x64_load_segment: (regs, seg, sel) => {
+      if (takeFlushed()) cpu.flushed();
+      return BigInt(cpu.loadSegment(num(regs), seg, sel));
+    },
   };
 
   const instance = await WebAssembly.instantiate(kernel, {
