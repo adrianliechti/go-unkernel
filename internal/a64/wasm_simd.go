@@ -72,6 +72,8 @@ func (t *wtr) simd(inst uint32) bool {
 		return t.vint(inst)
 	case inst>>28 == 5 || inst>>28 == 7:
 		return t.vscalar(inst)
+	case inst>>28 == 0xc:
+		return t.cryptoWide(inst)
 	}
 	return t.fmov(inst) || inst>>28&1 == 1 && inst>>30&1 == 0 && t.fpScalar(inst)
 }

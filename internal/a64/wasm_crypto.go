@@ -590,3 +590,171 @@ func (t *wtr) sha(inst uint32) bool {
 	}
 	return true
 }
+
+// cryptoWide translates SHA512H, SHA512H2, SHA512SU0, SHA512SU1, RAX1,
+// EOR3, BCAX and XAR (cryptoWide), the SHA512 ones on the 64-bit halves in
+// i64 locals.
+func (t *wtr) cryptoWide(inst uint32) bool {
+	c := &t.c
+	d, n, m := rd(inst), rn(inst), rm(inst)
+	sha512, sha3 := t.isa&isaSHA512 != 0, t.isa&isaSHA3 != 0
+	switch {
+	case inst&0xff808000 == 0xce000000: // EOR3, BCAX
+		if !sha3 || inst>>21&3 > 1 {
+			return false
+		}
+		t.vget(n)
+		t.vget(m)
+		if inst>>21&3 == 1 {
+			t.vget(ra(inst))
+			c.SIMD(w.V128AndNot)
+		} else {
+			c.SIMD(w.V128Xor)
+			t.vget(ra(inst))
+		}
+		c.SIMD(w.V128Xor)
+		t.vput(d, 1)
+		return true
+	case inst&0xffe00000 == 0xce800000: // XAR
+		if !sha3 {
+			return false
+		}
+		k := int32(inst >> 10 & 63)
+		x := t.vtmp(0)
+		t.vget(n)
+		t.vget(m)
+		c.SIMD(w.V128Xor)
+		c.LocalTee(x)
+		c.I32Const(k)
+		c.SIMD(sShrU[3])
+		c.LocalGet(x)
+		c.I32Const(64 - k)
+		c.SIMD(sShl[3])
+		c.SIMD(w.V128Or)
+		t.vput(d, 1)
+		return true
+	}
+	var op uint32
+	switch {
+	case inst&0xffe0f000 == 0xce608000:
+		op = inst >> 10 & 3
+		if op < 3 && !sha512 || op == 3 && !sha3 {
+			return false
+		}
+	case inst&0xfffff000 == 0xcec08000:
+		if !sha512 || inst>>10&3 != 0 {
+			return false
+		}
+		op = 4 // SHA512SU0
+	default:
+		return false
+	}
+	x0, x1, y0, y1 := t.t0, t.t1, t.t2, t.t3
+	w0, w1 := t.local(w.I64), t.local(w.I64)
+	for k, l := range [6]uint32{x0, x1, y0, y1, w0, w1} {
+		t.vHalf([3]uint32{n, m, d}[k/2], uint32(k%2))
+		c.LocalSet(l)
+	}
+	ror := func(l uint32, k int64) {
+		c.LocalGet(l)
+		c.I64Const(k)
+		c.Op(w.I64Rotr)
+	}
+	shr := func(l uint32, k int64) {
+		c.LocalGet(l)
+		c.I64Const(k)
+		c.Op(w.I64ShrU)
+	}
+	sigma := func(l uint32, a, b, k int64, shift bool) {
+		ror(l, a)
+		ror(l, b)
+		c.Op(w.I64Xor)
+		if shift {
+			shr(l, k)
+		} else {
+			ror(l, k)
+		}
+		c.Op(w.I64Xor)
+	}
+	and3 := func(a, b, k uint32) { // a&b ^ a&k ^ b&k
+		c.LocalGet(a)
+		c.LocalGet(b)
+		c.Op(w.I64And)
+		c.LocalGet(a)
+		c.LocalGet(k)
+		c.Op(w.I64And, w.I64Xor)
+		c.LocalGet(b)
+		c.LocalGet(k)
+		c.Op(w.I64And, w.I64Xor)
+	}
+	choose := func(a, b, k uint32) { // a&b ^ ^a&k
+		c.LocalGet(a)
+		c.LocalGet(b)
+		c.Op(w.I64And)
+		c.LocalGet(a)
+		c.I64Const(-1)
+		c.Op(w.I64Xor)
+		c.LocalGet(k)
+		c.Op(w.I64And, w.I64Xor)
+	}
+	lo, hi := t.va, t.base
+	switch op {
+	case 0: // SHA512H
+		choose(y1, x0, x1)
+		sigma(y1, 14, 18, 41, false)
+		c.Op(w.I64Add)
+		c.LocalGet(w1)
+		c.Op(w.I64Add)
+		c.LocalTee(hi)
+		c.LocalGet(y0)
+		c.Op(w.I64Add)
+		c.LocalSet(lo) // t
+		choose(lo, y1, x0)
+		sigma(lo, 14, 18, 41, false)
+		c.Op(w.I64Add)
+		c.LocalGet(w0)
+		c.Op(w.I64Add)
+		c.LocalSet(lo)
+	case 1: // SHA512H2
+		and3(x0, y1, y0)
+		sigma(y0, 28, 34, 39, false)
+		c.Op(w.I64Add)
+		c.LocalGet(w1)
+		c.Op(w.I64Add)
+		c.LocalSet(hi)
+		and3(hi, y0, y1)
+		sigma(hi, 28, 34, 39, false)
+		c.Op(w.I64Add)
+		c.LocalGet(w0)
+		c.Op(w.I64Add)
+		c.LocalSet(lo)
+	case 2: // SHA512SU1
+		for k, l := range [2]uint32{lo, hi} {
+			c.LocalGet([2]uint32{w0, w1}[k])
+			sigma([2]uint32{x0, x1}[k], 19, 61, 6, true)
+			c.Op(w.I64Add)
+			c.LocalGet([2]uint32{y0, y1}[k])
+			c.Op(w.I64Add)
+			c.LocalSet(l)
+		}
+	case 3: // RAX1
+		for k, l := range [2]uint32{lo, hi} {
+			c.LocalGet([2]uint32{x0, x1}[k])
+			c.LocalGet([2]uint32{y0, y1}[k])
+			c.I64Const(1)
+			c.Op(w.I64Rotl, w.I64Xor)
+			c.LocalSet(l)
+		}
+	default: // SHA512SU0
+		c.LocalGet(w1)
+		sigma(x0, 1, 8, 7, true)
+		c.Op(w.I64Add)
+		c.LocalSet(hi)
+		c.LocalGet(w0)
+		sigma(w1, 1, 8, 7, true)
+		c.Op(w.I64Add)
+		c.LocalSet(lo)
+	}
+	t.putV(d, 1, func() { c.LocalGet(lo) }, func() { c.LocalGet(hi) })
+	return true
+}

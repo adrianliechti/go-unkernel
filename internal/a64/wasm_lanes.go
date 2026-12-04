@@ -1140,6 +1140,8 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 		if eb == 64 || scalar && op < 0x12 && u == 0 {
 			return false
 		}
+	case 0x1c, 0x1f:
+		return t.fixedVec(inst, scalar, eb, right)
 	default:
 		return false
 	}

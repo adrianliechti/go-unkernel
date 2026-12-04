@@ -637,6 +637,9 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 	if !(op >= 0x0c && op < 0x12 || op >= 0x15) {
 		return false
 	}
+	if key == 0x16 || key == 0x56 || key == 0x17 {
+		return t.fpConvertVec(inst, scalar, key)
+	}
 	switch key {
 	case 0x2c, 0x6c, 0x2d, 0x6d, 0x2e,
 		0x1a, 0x1b, 0x1c, 0x3a, 0x3b, 0x5a, 0x5b, 0x5c, 0x7a, 0x7b,
@@ -746,6 +749,157 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 		t.vput(d, 1)
 	} else {
 		t.vput(d, q)
+	}
+	return true
+}
+
+// fixedVec translates SCVTF, UCVTF, FCVTZS and FCVTZU of fixed point of
+// vectors and scalars (fixedVector's rules, but of half precision).
+func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
+	c := &t.c
+	q, u, op := inst>>30&1, inst>>29&1 != 0, inst>>11&31
+	var k wfp
+	switch eb {
+	case 32:
+		k = wSingle
+	case 64:
+		if !scalar && q == 0 {
+			return false
+		}
+		k = wDouble
+	default:
+		return false
+	}
+	elems := int(64 << q / eb)
+	if scalar {
+		elems = 1
+	}
+	n, d := rn(inst), rd(inst)
+	t.fbegin()
+	t.lanes(eb, 0, elems, t.zeros, func(e int) {
+		if op == 0x1c { // SCVTF, UCVTF: the integer, then divided
+			r := t.ftmp(k)
+			t.fromInt(k, func() {
+				t.elem(n, e, eb, false)
+				if eb == 32 {
+					c.Op(w.I32WrapI64)
+				}
+			}, int(eb), u, r)
+			c.LocalGet(r)
+			t.fconst(k, math.Ldexp(1, -int(fbits)))
+			c.Op(k.op(w.F32Mul))
+			c.LocalTee(r)
+			c.Op(k.op(w.F32Abs))
+			if k.dbl {
+				c.F64Const(0x1p-1000)
+			} else {
+				c.F32Const(0x1p-120)
+			}
+			c.Op(k.cmp(w.F32Lt))
+			c.LocalGet(r)
+			t.fconst(k, 0)
+			c.Op(k.cmp(w.F32Ne), w.I32And)
+			t.bail()
+			t.fbits(k, r)
+			return
+		}
+		// FCVTZS, FCVTZU: multiplied, exactly, then the integer.
+		x := t.felem(k, n, e)
+		xd := t.ftmp(wDouble)
+		c.LocalGet(x)
+		if !k.dbl {
+			c.Op(w.F64PromoteF32)
+		}
+		c.F64Const(math.Ldexp(1, int(fbits)))
+		c.Op(w.F32Mul + w.F64Delta)
+		c.LocalSet(xd)
+		t.ftoInt(wDouble, xd, int(eb), u, fmZ)
+	})
+	if scalar {
+		t.vput(d, 1)
+	} else {
+		t.vput(d, q)
+	}
+	return true
+}
+
+// fpConvertVec translates FCVTN, FCVTXN and FCVTL between double and single
+// precision (convertVector's rules, but of half precision).
+func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
+	c := &t.c
+	q, sz := inst>>30&1, inst>>22&1
+	n, d := rn(inst), rd(inst)
+	if sz == 0 {
+		return false // of half precision
+	}
+	switch key {
+	case 0x16, 0x56: // FCVTN, FCVTXN: doubles to singles, to half q
+		if scalar && key == 0x16 {
+			return false
+		}
+		elems, at := 2, 2*int(q)
+		start := t.zeros
+		if scalar {
+			elems, at = 1, 0
+		} else if q == 1 {
+			start = func() { t.vget(d) }
+		}
+		t.fbegin()
+		t.lanes(32, at, elems, start, func(e int) {
+			x := t.felem(wDouble, n, e)
+			r := t.ftmp(wSingle)
+			c.LocalGet(x)
+			c.Op(w.F32DemoteF64)
+			c.LocalSet(r)
+			t.notFinite(wSingle, r)
+			t.absLess(wDouble, x, 0x1p-126)
+			c.LocalGet(x)
+			c.F64Const(0)
+			c.Op(w.F32Ne+w.F64CmpDelta, w.I32And, w.I32Or)
+			t.bail()
+			ex := t.itmp()
+			c.LocalGet(r)
+			c.Op(w.F64PromoteF32)
+			c.LocalGet(x)
+			c.Op(w.F32Ne + w.F64CmpDelta)
+			c.LocalTee(ex)
+			t.inexact()
+			if key == 0x16 {
+				t.fbits(wSingle, r)
+				return
+			}
+			// Rounded to odd: an inexact even single moves toward x.
+			c.LocalGet(r)
+			c.Op(w.I32ReinterpretF32)
+			c.I32Const(1)
+			c.I32Const(-1)
+			c.LocalGet(x)
+			c.Op(w.F32Abs + w.F64Delta)
+			c.LocalGet(r)
+			c.Op(w.F64PromoteF32, w.F32Abs+w.F64Delta, w.F32Gt+w.F64CmpDelta)
+			c.Select()
+			c.LocalGet(ex)
+			c.LocalGet(r)
+			c.Op(w.I32ReinterpretF32)
+			c.I32Const(1)
+			c.Op(w.I32And, w.I32Eqz, w.I32And, w.I32Mul, w.I32Add, w.I64ExtendI32U)
+		})
+		t.vput(d, 1)
+	case 0x17: // FCVTL: singles of half q to doubles, exactly
+		if scalar {
+			return false
+		}
+		t.fbegin()
+		t.lanes(64, 0, 2, t.zeros, func(e int) {
+			x := t.felem(wSingle, n, 2*int(q)+e)
+			t.isNaN(wSingle, x)
+			t.bail()
+			c.LocalGet(x)
+			c.Op(w.F64PromoteF32, w.I64ReinterpretF64)
+		})
+		t.vput(d, 1)
+	default:
+		return false
 	}
 	return true
 }

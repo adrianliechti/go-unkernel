@@ -326,7 +326,7 @@ func aluWord(r *rand.Rand) uint32 {
 func anyALUWord(r *rand.Rand) uint32 {
 	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
 	fr := func() uint32 { return uint32(r.Intn(8)) } // the registers of wtFloats
-	switch r.Intn(41) {
+	switch r.Intn(43) {
 	case 36: // FMADD, FMSUB, FNMADD, FNMSUB; fixed point; MRS, MSR of FPCR and FPSR
 		switch r.Intn(4) {
 		case 0:
@@ -354,6 +354,26 @@ func anyALUWord(r *rand.Rand) uint32 {
 			w |= 0x50000000
 		}
 		return w
+	case 41: // SHA512H, SHA512H2, SHA512SU1, RAX1; SHA512SU0; EOR3, BCAX; XAR
+		switch r.Intn(4) {
+		case 0:
+			return 0xce608000 | r.Uint32()&0x001f0fff
+		case 1:
+			return 0xcec08000 | r.Uint32()&0x3ff
+		case 2:
+			return 0xce000000 | r.Uint32()&0x003f7fff
+		}
+		return 0xce800000 | r.Uint32()&0x001fffff
+	case 42: // fixed point of vectors and scalars; FCVTN, FCVTXN, FCVTL
+		if r.Intn(2) == 0 {
+			w := 0x0f00e400 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<29 | uint32(4+r.Intn(12))<<19 | uint32(r.Intn(8))<<16 |
+				uint32(r.Intn(2))<<11 | fr()<<5 | r.Uint32()&31
+			if r.Intn(3) == 0 {
+				w |= 0x50000000
+			}
+			return w
+		}
+		return 0x0e216800 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<29 | uint32(r.Intn(2))<<22 | uint32(r.Intn(2))<<12 | fr()<<5 | r.Uint32()&31
 	case 40: // FADDP and its kin of a scalar; FMAXV and its kin
 		if r.Intn(2) == 0 {
 			return 0x6e300800 | uint32(r.Intn(2))<<23 | pick(0x0c, 0x0f)<<12 | fr()<<5 | r.Uint32()&31
