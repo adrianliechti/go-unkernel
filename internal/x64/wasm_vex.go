@@ -16,7 +16,7 @@ import (
 // avx translates the AVX moves and VZEROUPPER, which the guest may run
 // only if XCR0 enables the YMM registers: otherwise the interpreter says.
 func (t *xwtr) avx() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	if t.cpu == nil || !isVEX(i) || !t.cpu.vexEnabled(i) {
 		return false
@@ -73,7 +73,7 @@ func (t *xwtr) avx() bool {
 			return false
 		}
 		// Both halves are read before either is written.
-		lo, hi := t.local(w.V128), t.local(w.V128)
+		lo, hi := t.Tmp(w.V128), t.Tmp(w.V128)
 		halves[0]()
 		c.LocalSet(lo)
 		if size == 32 {
@@ -112,7 +112,7 @@ func (t *xwtr) avx() bool {
 // vector register's, or the memory's that the instruction says how much
 // of, zeros past it.
 func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
-	c := &t.c
+	c := &t.C
 	if n, size, isV := vectorReg(a); isV {
 		for k := range 2 {
 			off := ymmOff(n) + 16*uint32(k)
@@ -166,7 +166,7 @@ func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
 // register, an XMM register with zeros above, or memory, as much as the
 // instruction says.
 func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
-	c := &t.c
+	c := &t.C
 	if n, size, isV := vectorReg(a); isV {
 		c.LocalGet(xlRegs)
 		c.LocalGet(lo)
@@ -213,9 +213,9 @@ func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
 
 // v128Local is a new v128 local, set to what push pushes.
 func (t *xwtr) v128Local(push func()) uint32 {
-	l := t.local(w.V128)
+	l := t.Tmp(w.V128)
 	push()
-	t.c.LocalSet(l)
+	t.C.LocalSet(l)
 	return l
 }
 
@@ -230,7 +230,7 @@ var vexOwnOps = []x.Op{
 // vex translates a VEX instruction that it takes, which the guest may run
 // only if its features and XCR0 allow it: otherwise the interpreter says.
 func (t *xwtr) vex() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	if t.cpu == nil || !isVEX(i) || !t.cpu.vexEnabled(i) {
 		return false
@@ -291,7 +291,7 @@ func (t *xwtr) laneOp(op x.Op, args x.Args, m, d, s func()) (uint32, bool) {
 // vexLanes translates an instruction of vexSSE, with the operands that
 // vexLanes gives its lanes.
 func (t *xwtr) vexLanes(f sseForm) bool {
-	c := &t.c
+	c := &t.C
 	saved := t.inst
 	a := saved.Args
 	_, size, isV := vectorReg(a[0])
@@ -378,7 +378,7 @@ func (t *xwtr) vexLanes(f sseForm) bool {
 // vexFMA translates an instruction of FMA, element by element with
 // wasmfp's fused multiply-add.
 func (t *xwtr) vexFMA(sh fmaShape) bool {
-	c := &t.c
+	c := &t.C
 	a := t.inst.Args
 	_, size, isV := vectorReg(a[0])
 	if !isV {
@@ -442,7 +442,7 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 		if subtract {
 			ad = neg(ad)
 		}
-		r := t.local(k.Ty())
+		r := t.Tmp(k.Ty())
 		e.FMA(k, ad, ma, mb, r)
 		rs = append(rs, r)
 	}

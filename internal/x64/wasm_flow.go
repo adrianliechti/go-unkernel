@@ -11,7 +11,7 @@ import (
 // SYSCALL, and PUSHFQ and POPFQ.
 
 func (t *xwtr) push() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	_, a, _, _ := t.args()
 	if stackWidth(i) != 8 {
@@ -29,20 +29,20 @@ func (t *xwtr) push() (ok, end bool) {
 	}
 	src.get()
 	c.LocalSet(t.t0)
-	t.get(4)
+	t.Get(4)
 	c.I64Const(8)
 	c.Op(w.I64Sub)
 	c.LocalTee(t.t1)
 	t.lookup(8, wasmjit.Store)
 	t.storeH(8, func() { c.LocalGet(t.t0) })
 	c.LocalGet(t.t1)
-	t.set(4)
+	t.Set(4)
 	return true, false
 }
 
 // pop translates POP to a register.
 func (t *xwtr) pop() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	_, a, _, _ := t.args()
 	r, isReg := a.(x.Reg)
@@ -52,26 +52,26 @@ func (t *xwtr) pop() (ok, end bool) {
 	if _, rn, _ := regInfo(r); rn != 8 {
 		return false, false
 	}
-	t.get(4)
+	t.Get(4)
 	t.lookup(8, wasmjit.Load)
 	t.loadH(8)
 	c.LocalSet(t.t0)
-	t.get(4)
+	t.Get(4)
 	c.I64Const(8)
 	c.Op(w.I64Add)
-	t.set(4)
+	t.Set(4)
 	t.writeReg(r, func() { c.LocalGet(t.t0) })
 	return true, false
 }
 
 // leaveFrame translates LEAVE.
 func (t *xwtr) leaveFrame() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	if stackWidth(i) != 8 {
 		return false, false
 	}
-	t.get(5)
+	t.Get(5)
 	c.LocalTee(t.t1)
 	t.lookup(8, wasmjit.Load)
 	t.loadH(8)
@@ -79,39 +79,39 @@ func (t *xwtr) leaveFrame() (ok, end bool) {
 	c.LocalGet(t.t1)
 	c.I64Const(8)
 	c.Op(w.I64Add)
-	t.set(4)
+	t.Set(4)
 	c.LocalGet(t.t0)
-	t.set(5)
+	t.Set(5)
 	return true, false
 }
 
 // call translates CALL, which ends the block.
 func (t *xwtr) call() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	_, a, _, _ := t.args()
 	// The target first, then the return address on the stack.
 	if !t.branchTarget(a) {
 		return false, false
 	}
 	c.LocalSet(t.t0)
-	t.get(4)
+	t.Get(4)
 	c.I64Const(8)
 	c.Op(w.I64Sub)
 	c.LocalTee(t.t1)
 	t.lookup(8, wasmjit.Store)
 	t.storeH(8, func() { t.pushPC(t.next()) })
 	c.LocalGet(t.t1)
-	t.set(4)
+	t.Set(4)
 	t.target(t.next())
-	t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
 	return true, true
 }
 
 // ret translates RET, which ends the block.
 func (t *xwtr) ret() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	_, a, _, _ := t.args()
-	t.get(4)
+	t.Get(4)
 	c.LocalTee(t.t1)
 	t.lookup(8, wasmjit.Load)
 	t.loadH(8)
@@ -123,15 +123,15 @@ func (t *xwtr) ret() (ok, end bool) {
 	}
 	c.I64Const(8 + pop)
 	c.Op(w.I64Add)
-	t.set(4)
-	t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.Set(4)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
 	return true, true
 }
 
 // jmp translates JMP: back to the block's start, on in the block at a
 // target ahead in the page, or out of it.
 func (t *xwtr) jmp() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	_, a, _, _ := t.args()
 	if rel, ok := a.(x.Rel); ok {
 		to := int64(t.next()) + int64(rel)
@@ -148,32 +148,32 @@ func (t *xwtr) jmp() (ok, end bool) {
 		return false, false
 	}
 	c.LocalSet(t.t0)
-	t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
+	t.ExitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
 	return true, true
 }
 
 // syscall translates SYSCALL, which ends the block for the kernel.
 func (t *xwtr) syscall() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	t.materialize()
 	t.pushPC(t.next())
-	t.set(1)
+	t.Set(1)
 	c.LocalGet(xlRegs)
 	c.Mem(w.I64Load, 0, 3, xrFlags)
 	c.I64Const(bitsOf(^xArith))
 	c.Op(w.I64And)
 	c.LocalGet(t.fl)
 	c.Op(w.I64Or)
-	t.set(11)
+	t.Set(11)
 	next := t.next()
 	t.target(next)
-	t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultSyscall)
+	t.ExitIn(-1, int64(next), wasmjit.ResultSyscall)
 	return true, true
 }
 
 // jcc translates Jcc, LOOP, LOOPE, LOOPNE, JRCXZ and JECXZ.
 func (t *xwtr) jcc() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op, a, _, _ := t.args()
 	rel, ok := a.(x.Rel)
@@ -213,7 +213,7 @@ func (t *xwtr) jcc() (ok, end bool) {
 	}
 	c.If(w.Void)
 	if !t.again(to) {
-		t.exit(t.k+1, func() { t.pushPC(uint64(to)) }, wasmjit.ResultContinue)
+		t.ExitIn(t.k+1, to, wasmjit.ResultContinue)
 	}
 	c.End()
 	if to >= 0 {
@@ -223,7 +223,7 @@ func (t *xwtr) jcc() (ok, end bool) {
 		// A branch back to the start ends the block, which is then a
 		// loop of WebAssembly.
 		next := t.next()
-		t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultContinue)
+		t.ExitIn(-1, int64(next), wasmjit.ResultContinue)
 		t.target(next)
 		return true, true
 	}
@@ -261,7 +261,7 @@ func (t *xwtr) branchTarget(a x.Arg) bool {
 // interpreter to set.
 func (t *xwtr) pushPopFlags() bool {
 	op := t.inst.Op
-	c := &t.c
+	c := &t.C
 	if stackWidth(&t.inst) != 8 {
 		return false
 	}
@@ -275,27 +275,27 @@ func (t *xwtr) pushPopFlags() bool {
 		c.LocalGet(t.fl)
 		c.Op(w.I64Or)
 		c.LocalSet(t.t0)
-		t.get(4)
+		t.Get(4)
 		c.I64Const(8)
 		c.Op(w.I64Sub)
 		c.LocalTee(t.t1)
 		t.lookup(8, wasmjit.Store)
 		t.storeH(8, func() { c.LocalGet(t.t0) })
 		c.LocalGet(t.t1)
-		t.set(4)
+		t.Set(4)
 		return true
 	}
-	t.get(4)
+	t.Get(4)
 	t.lookup(8, wasmjit.Load)
 	t.loadH(8)
 	c.LocalTee(t.t0)
 	c.I64Const(tf)
 	c.Op(w.I64And, w.I64Eqz, w.I32Eqz)
 	t.bail()
-	t.get(4)
+	t.Get(4)
 	c.I64Const(8)
 	c.Op(w.I64Add)
-	t.set(4)
+	t.Set(4)
 	c.LocalGet(xlRegs)
 	c.LocalGet(xlRegs)
 	c.Mem(w.I64Load, 0, 3, xrFlags)

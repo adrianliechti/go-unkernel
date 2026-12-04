@@ -15,7 +15,7 @@ import (
 // comparison, the other arithmetic flags clear. A NaN or a denormal
 // operand, which may raise an exception, is the interpreter's.
 func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
-	c := &t.c
+	c := &t.C
 	n := 8
 	if op == x.UCOMISS || op == x.COMISS {
 		n = 4
@@ -28,7 +28,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 	if n == 4 {
 		ty, load, cmp, abs = w.F32, w.F32Load, 0, w.F32Abs
 	}
-	l, r := t.local(ty), t.local(ty)
+	l, r := t.Tmp(ty), t.Tmp(ty)
 	t.xfloat(fpKind(n), da, 0)
 	c.LocalSet(l)
 	switch v := b.(type) {
@@ -126,7 +126,7 @@ var sseFPs = map[x.Op]sseFP{
 
 // sseFloat translates the floating point of SSE that it takes.
 func (t *xwtr) sseFloat() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	a, b := i.Args[0], i.Args[1]
@@ -184,7 +184,7 @@ func (t *xwtr) sseFloat() bool {
 			xl = t.flocal(k, func() { t.xfloat(k, d, el) })
 			yl = t.flocal(k, func() { src(el) })
 		}
-		r := t.local(k.Ty())
+		r := t.Tmp(k.Ty())
 		arith := f.arith
 		switch arith {
 		case "addsub":
@@ -215,7 +215,7 @@ func (t *xwtr) sseFloat() bool {
 			e.Operands(k, xl, yl)
 			if arith == "cmp" {
 				// All ones where the predicate holds, of numbers.
-				ri := t.local(w.I64)
+				ri := t.Tmp(w.I64)
 				// Of numbers, the predicates from 16 on are those below.
 				switch p := imm & 15; p {
 				case 3, 11: // UNORD, FALSE
@@ -265,7 +265,7 @@ func (t *xwtr) sseFloat() bool {
 // sseConvert translates the conversions of SSE and its moves and shuffles
 // of floating point.
 func (t *xwtr) sseConvert() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	a, b := i.Args[0], i.Args[1]
@@ -282,10 +282,10 @@ func (t *xwtr) sseConvert() bool {
 			return false
 		}
 		e := t.fp()
-		v := t.local(w.I64)
+		v := t.Tmp(w.I64)
 		src.get()
 		c.LocalSet(v)
-		r := t.local(k.Ty())
+		r := t.Tmp(k.Ty())
 		e.FromInt(k, func() {
 			c.LocalGet(v)
 			if bits == 4 {
@@ -315,7 +315,7 @@ func (t *xwtr) sseConvert() bool {
 		if op == x.CVTTSS2SI || op == x.CVTTSD2SI {
 			mode = wasmfp.RoundZero
 		}
-		v := t.local(w.I64)
+		v := t.Tmp(w.I64)
 		e.ToInt(k, xl, 8*bytes, false, mode)
 		c.LocalSet(v)
 		return t.writeReg(r, func() { c.LocalGet(v) })
@@ -348,7 +348,7 @@ func (t *xwtr) sseConvert() bool {
 			e.IsNaN(from, xl)
 			t.bail()
 			e.Operands(from, xl)
-			r := t.local(to.Ty())
+			r := t.Tmp(to.Ty())
 			c.LocalGet(xl)
 			if widen {
 				c.Op(w.F64PromoteF32)
@@ -373,7 +373,7 @@ func (t *xwtr) sseConvert() bool {
 		}
 		if op == x.CVTPD2PS {
 			// Two singles, and zeros above them.
-			zero := t.local(w.I64)
+			zero := t.Tmp(w.I64)
 			c.I64Const(0)
 			c.LocalSet(zero)
 			t.xsetBits(d, 1, 8, zero)
@@ -419,7 +419,7 @@ func (t *xwtr) sseConvert() bool {
 		var rs []uint32
 		for el := range elems {
 			if toFloat {
-				r := t.local(k.Ty())
+				r := t.Tmp(k.Ty())
 				e.FromInt(k, func() { ints(el) }, 32, false, r)
 				rs = append(rs, r)
 				continue
@@ -429,7 +429,7 @@ func (t *xwtr) sseConvert() bool {
 			if op == x.CVTTPS2DQ || op == x.CVTTPD2DQ {
 				mode = wasmfp.RoundZero
 			}
-			v := t.local(w.I64)
+			v := t.Tmp(w.I64)
 			e.ToInt(k, xl, 32, false, mode)
 			c.LocalSet(v)
 			rs = append(rs, v)
@@ -441,7 +441,7 @@ func (t *xwtr) sseConvert() bool {
 			return true
 		}
 		if k.Dbl { // two integers, and zeros above them
-			zero := t.local(w.I64)
+			zero := t.Tmp(w.I64)
 			c.I64Const(0)
 			c.LocalSet(zero)
 			t.xsetBits(d, 1, 8, zero)
@@ -459,7 +459,7 @@ func (t *xwtr) sseConvert() bool {
 // it.
 func (t *xwtr) sseRound() bool {
 	op := t.inst.Op
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	if !t.has(isaSSE41) {
 		return false
@@ -496,7 +496,7 @@ func (t *xwtr) sseRound() bool {
 		if !k.Dbl {
 			xd = t.flocal(wasmfp.Double, func() { c.LocalGet(xl); c.Op(w.F64PromoteF32) })
 		}
-		rd := t.local(w.F64)
+		rd := t.Tmp(w.F64)
 		e.Round(xd, mode)
 		c.LocalSet(rd)
 		if imm&8 == 0 {
@@ -521,7 +521,7 @@ func (t *xwtr) sseRound() bool {
 // floating-point data, which compute nothing: shuffles of the destination
 // and the source.
 func (t *xwtr) sseShuffleFP() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	a, b := i.Args[0], i.Args[1]
@@ -724,7 +724,7 @@ func (t *xwtr) sseShuffleFP() bool {
 // precision, rounded to single; a denormal is a zero, and a denormal
 // result one too. They leave MXCSR as it is.
 func (t *xwtr) sseReciprocal() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	d, isX := xmmOf(i.Args[0])
@@ -743,7 +743,7 @@ func (t *xwtr) sseReciprocal() bool {
 	}
 	results := make([]uint32, elems)
 	for el := range results {
-		v, mag, r := t.local(w.I32), t.local(w.I32), t.local(w.I32)
+		v, mag, r := t.Tmp(w.I32), t.Tmp(w.I32), t.Tmp(w.I32)
 		src(el)
 		c.Op(w.I32ReinterpretF32)
 		c.LocalTee(v)
@@ -830,12 +830,12 @@ func (t *xwtr) sseDot() bool {
 		if imm&(0x10<<j) != 0 {
 			xl := t.flocal(k, func() { t.xfloat(k, d, j) })
 			yl := t.flocal(k, func() { src(j) })
-			terms[j] = t.local(k.Ty())
+			terms[j] = t.Tmp(k.Ty())
 			e.Mul(k, xl, yl, terms[j])
 		}
 	}
 	sum := func(a, b uint32) uint32 {
-		r := t.local(k.Ty())
+		r := t.Tmp(k.Ty())
 		e.Add(k, a, b, r)
 		return r
 	}

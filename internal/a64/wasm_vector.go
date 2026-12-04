@@ -22,34 +22,17 @@ func bytes16(b byte) (v [16]byte) {
 	return v
 }
 
-// vtmp is v128 scratch local k; vput has the last.
-func (t *wtr) vtmp(k int) uint32 {
-	if t.vl[k] == 0 {
-		t.vl[k] = t.local(w.V128) + 1
-	}
-	return t.vl[k] - 1
-}
-
-// itmp is an i32 scratch local, another each time in one instruction.
-func (t *wtr) itmp() uint32 {
-	if t.iln == len(t.il) {
-		t.il = append(t.il, t.local(w.I32))
-	}
-	t.iln++
-	return t.il[t.iln-1]
-}
-
 // vget pushes Vn as a v128.
 func (t *wtr) vget(n uint32) {
-	t.c.LocalGet(lRegs)
-	t.c.V128Load(0, vOff(n))
+	t.C.LocalGet(lRegs)
+	t.C.V128Load(0, vOff(n))
 }
 
 // vput writes the v128 on the stack to Vd, with zeros above the low 64
 // bits if q is 0.
 func (t *wtr) vput(d, q uint32) {
-	c := &t.c
-	r := t.vtmp(3)
+	c := &t.C
+	r := t.TmpV(3)
 	c.LocalSet(r)
 	c.LocalGet(lRegs)
 	c.LocalGet(r)
@@ -64,7 +47,7 @@ func (t *wtr) vput(d, q uint32) {
 func (t *wtr) vshuffle(a, b uint32, lanes [16]byte) {
 	t.vget(a)
 	t.vget(b)
-	t.c.Shuffle(lanes)
+	t.C.Shuffle(lanes)
 }
 
 // vint translates the AdvSIMD instructions of integers on vectors that it
@@ -119,10 +102,10 @@ func (t *wtr) vint(inst uint32) bool {
 // vcmp compares the two vectors on the stack, lanes of 8<<size bits: greater
 // than, or greater or equal; signed or not.
 func (t *wtr) vcmp(size uint32, unsigned, gt bool) {
-	c := &t.c
+	c := &t.C
 	if unsigned && size == 3 {
 		// With the sign bits flipped, a signed comparison is an unsigned one.
-		b := t.vtmp(2)
+		b := t.TmpV(2)
 		sign := [16]byte{7: 0x80, 15: 0x80}
 		c.LocalSet(b)
 		c.V128Const(sign)
@@ -147,7 +130,7 @@ func (t *wtr) vcmp(size uint32, unsigned, gt bool) {
 // vsame translates the AdvSIMD instructions of three registers of the same
 // size that it takes (threeSame).
 func (t *wtr) vsame(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1 != 0, inst>>22&3, inst>>11&31
 	n, m, d := rn(inst), rm(inst), rd(inst)
 	switch op {
@@ -226,7 +209,7 @@ func (t *wtr) vsame(inst uint32) bool {
 			c.SIMD(w.VMinS[size])
 		}
 	case 0x0e: // SABD, UABD: the greater less the lesser
-		a, b := t.vtmp(0), t.vtmp(1)
+		a, b := t.TmpV(0), t.TmpV(1)
 		c.LocalSet(b)
 		c.LocalTee(a)
 		c.LocalGet(b)
@@ -245,7 +228,7 @@ func (t *wtr) vsame(inst uint32) bool {
 		c.SIMD(w.VSub[size])
 	case 0x12: // MLA, MLS
 		c.SIMD(w.VMul[size])
-		p := t.vtmp(0)
+		p := t.TmpV(0)
 		c.LocalSet(p)
 		t.vget(d)
 		c.LocalGet(p)
@@ -266,7 +249,7 @@ func (t *wtr) vsame(inst uint32) bool {
 // vmisc translates the AdvSIMD instructions of two registers that it takes
 // (twoMisc).
 func (t *wtr) vmisc(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&31
 	n, d := rn(inst), rd(inst)
 	eb := 1 << size
@@ -303,7 +286,7 @@ func (t *wtr) vmisc(inst uint32) bool {
 			for k := range rev {
 				rev[k] = byte(bits.Reverse8(uint8(k)) >> 4)
 			}
-			x := t.vtmp(0)
+			x := t.TmpV(0)
 			t.vget(n)
 			c.LocalSet(x)
 			c.V128Const(rev)
@@ -361,7 +344,7 @@ func (t *wtr) vmisc(inst uint32) bool {
 // on the stack to half q of Vd: the low half, with zeros above, or the
 // high half, which keeps the low one.
 func (t *wtr) narrow(d, q, size uint32) {
-	c := &t.c
+	c := &t.C
 	eb := 1 << size
 	var lanes [16]byte
 	for e := range 8 / eb {
@@ -369,7 +352,7 @@ func (t *wtr) narrow(d, q, size uint32) {
 			lanes[8*q+uint32(e*eb+b)] = byte(16 + 2*e*eb + b)
 		}
 	}
-	v := t.vtmp(0)
+	v := t.TmpV(0)
 	c.LocalSet(v)
 	if q == 0 {
 		// The high half from the zeros of the first vector.
@@ -391,7 +374,7 @@ func (t *wtr) narrow(d, q, size uint32) {
 // vacross translates ADDV, SADDLV, UADDLV and the maxima and minima of the
 // lanes of a vector.
 func (t *wtr) vacross(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&31
 	n, d := rn(inst), rd(inst)
 	switch op {
@@ -422,7 +405,7 @@ func (t *wtr) vacross(inst uint32) bool {
 	if size == 3 || size == 2 && q == 0 {
 		return false
 	}
-	v := t.vtmp(0)
+	v := t.TmpV(0)
 	t.vget(n)
 	if op == 0x03 {
 		// Sums of pairs to 32 bits, then the four of them.
@@ -485,7 +468,7 @@ func down(by int) (lanes [16]byte) {
 // vshift translates the shifts of vectors by an immediate that it takes
 // (shiftImmediate): SSHR, USHR, SSRA, USRA, SHL, SHRN, SSHLL and USHLL.
 func (t *wtr) vshift(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, immh, op := inst>>30&1, inst>>29&1, inst>>19&15, inst>>11&31
 	immhb := inst >> 16 & 127
 	size := uint32(31 - bits.LeadingZeros32(immh))
@@ -510,7 +493,7 @@ func (t *wtr) vshift(inst uint32) bool {
 			c.SIMD(w.VShrS[size])
 		}
 		if op == 0x02 {
-			r := t.vtmp(0)
+			r := t.TmpV(0)
 			c.LocalSet(r)
 			t.vget(d)
 			c.LocalGet(r)
@@ -614,13 +597,13 @@ func (t *wtr) vext(inst uint32) bool {
 // vtable translates TBL and TBX: a swizzle of each register of the table,
 // which gives zero where the index is not in it.
 func (t *wtr) vtable(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	if inst>>22&3 != 0 {
 		return false
 	}
 	q, regs, tbx := inst>>30&1, uint32(inst>>13&3)+1, inst>>12&1 != 0
 	n, d := rn(inst), rd(inst)
-	ix := t.vtmp(0)
+	ix := t.TmpV(0)
 	t.vget(rm(inst))
 	c.LocalSet(ix)
 	for k := range regs {
@@ -652,7 +635,7 @@ func (t *wtr) vpair(inst uint32) bool {
 	if inst&0xfffffc00 != 0x5ef1b800 {
 		return false
 	}
-	c := &t.c
+	c := &t.C
 	t.putV(rd(inst), 0, func() {
 		t.vHalf(rn(inst), 0)
 		t.vHalf(rn(inst), 1)

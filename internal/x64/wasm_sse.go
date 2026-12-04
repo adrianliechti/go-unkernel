@@ -18,7 +18,7 @@ import (
 // a reserved bit set is the interpreter's to fault on.
 func (t *xwtr) mxcsr() bool {
 	op, a := t.inst.Op, t.inst.Args[0]
-	c := &t.c
+	c := &t.C
 	m, isMem := a.(x.Mem)
 	if !isMem || !t.address(m, true) {
 		return false
@@ -32,7 +32,7 @@ func (t *xwtr) mxcsr() bool {
 		return true
 	}
 	t.lookup(4, wasmjit.Load)
-	v := t.local(w.I32)
+	v := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.Mem(w.I32Load, 0, 0, 0)
 	c.LocalTee(v)
@@ -65,7 +65,7 @@ func xmmOf(a x.Arg) (int, bool) {
 // the kernel's address in a local of its own that it returns. aligned
 // leaves a misaligned address to the interpreter, which faults (#GP).
 func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) {
-	c := &t.c
+	c := &t.C
 	if !t.address(m, true) {
 		return 0, false
 	}
@@ -80,7 +80,7 @@ func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) 
 		c.LocalGet(t.va)
 	}
 	t.lookup(size, access)
-	h := t.local(w.I32)
+	h := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(h)
 	return h, true
@@ -89,7 +89,7 @@ func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) 
 // v128 prepares the 16 bytes of operand a, an XMM register or memory, to
 // be pushed.
 func (t *xwtr) v128(a x.Arg, aligned bool) (func(), bool) {
-	c := &t.c
+	c := &t.C
 	if n, ok := xmmOf(a); ok {
 		return func() { t.xget(n) }, true
 	}
@@ -108,12 +108,12 @@ func (t *xwtr) v128(a x.Arg, aligned bool) (func(), bool) {
 func (t *xwtr) putXMM(n int, v func()) {
 	if t.lane != nil {
 		v()
-		t.c.LocalSet(t.lane[n])
+		t.C.LocalSet(t.lane[n])
 		return
 	}
-	t.c.LocalGet(xlRegs)
+	t.C.LocalGet(xlRegs)
 	v()
-	t.c.V128Store(0, ymmOff(n))
+	t.C.V128Store(0, ymmOff(n))
 }
 
 // sseLogic are the instructions of WebAssembly that are the bitwise
@@ -127,7 +127,7 @@ var sseLogic = map[x.Op]uint32{
 
 // sse translates the SSE instructions that it takes.
 func (t *xwtr) sseBasic() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	a, b := i.Args[0], i.Args[1]
 	switch op := i.Op; op {
@@ -297,18 +297,18 @@ const xrMXCSR = 284
 // xget pushes XMM n.
 func (t *xwtr) xget(n int) {
 	if t.lane != nil {
-		t.c.LocalGet(t.lane[n])
+		t.C.LocalGet(t.lane[n])
 		return
 	}
-	t.c.LocalGet(xlRegs)
-	t.c.V128Load(0, ymmOff(n))
+	t.C.LocalGet(xlRegs)
+	t.C.V128Load(0, ymmOff(n))
 }
 
 func fpKind(n int) wasmfp.K { return wasmfp.K{Dbl: n == 8} }
 
 // xfloat pushes element e of format k of XMM n.
 func (t *xwtr) xfloat(k wasmfp.K, n, e int) {
-	c := &t.c
+	c := &t.C
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
 		if k.Dbl {
@@ -328,7 +328,7 @@ func (t *xwtr) xfloat(k wasmfp.K, n, e int) {
 
 // xsetFloat writes local l, of format k, to element e of XMM n.
 func (t *xwtr) xsetFloat(k wasmfp.K, n, e int, l uint32) {
-	c := &t.c
+	c := &t.C
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
 		c.LocalGet(l)
@@ -357,8 +357,8 @@ func (t *xwtr) has(feature uint64) bool {
 
 // precision pops an i32 that is 0 or 1 and adds it to MXCSR as PE.
 func (t *xwtr) precision() {
-	c := &t.c
-	v := t.local(w.I32)
+	c := &t.C
+	v := t.Tmp(w.I32)
 	c.LocalSet(v)
 	c.LocalGet(xlRegs)
 	c.LocalGet(xlRegs)
@@ -373,7 +373,7 @@ func (t *xwtr) precision() {
 // interpreter unless MXCSR masks every exception and rounds to nearest,
 // without FTZ or DAZ.
 func (t *xwtr) fp() *wasmfp.Emitter {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(xlRegs)
 	c.Mem(w.I32Load, 0, 2, xrMXCSR)
 	c.I32Const(0xffc0)
@@ -387,7 +387,7 @@ func (t *xwtr) fp() *wasmfp.Emitter {
 // fsrc is how an instruction's source of floating point is read: element
 // e of format k, of a register or of memory (aligned if packed).
 func (t *xwtr) fsrc(k wasmfp.K, b x.Arg, size int, aligned bool) (func(e int), bool) {
-	c := &t.c
+	c := &t.C
 	if s, isX := xmmOf(b); isX {
 		return func(e int) { t.xfloat(k, s, e) }, true
 	}
@@ -411,16 +411,16 @@ func (t *xwtr) fsrc(k wasmfp.K, b x.Arg, size int, aligned bool) (func(e int), b
 
 // local is a new local of the format, set to what push pushes.
 func (t *xwtr) flocal(k wasmfp.K, push func()) uint32 {
-	l := t.local(k.Ty())
+	l := t.Tmp(k.Ty())
 	push()
-	t.c.LocalSet(l)
+	t.C.LocalSet(l)
 	return l
 }
 
 // xsetBits writes the low size bytes of the i64 in local l to element e
 // of XMM n.
 func (t *xwtr) xsetBits(n, e, size int, l uint32) {
-	c := &t.c
+	c := &t.C
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
 		c.LocalGet(l)

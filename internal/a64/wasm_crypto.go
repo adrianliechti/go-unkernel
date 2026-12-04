@@ -11,12 +11,12 @@ import (
 
 // aes translates AESE, AESD, AESMC and AESIMC (exec_crypto.go).
 func (t *wtr) aes(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	if t.isa&isaAES == 0 || inst>>22&3 != 0 {
 		return false
 	}
 	d, n := rd(inst), rn(inst)
-	v, r := t.local(w.V128), t.local(w.V128)
+	v, r := t.Local(w.V128), t.Local(w.V128)
 	vreg := func(k uint32) { c.LocalGet(lRegs); c.V128Load(0, vOff(k)) }
 	switch op := inst >> 12 & 31; op {
 	case 4, 5: // AESE, AESD: AddRoundKey, (Inv)ShiftRows, (Inv)SubBytes
@@ -71,7 +71,7 @@ func (t *wtr) aes(inst uint32) bool {
 // each byte of a column is the sum of coef[j] times the byte j rows below
 // it, which is coef[j] times v with its columns' bytes rotated by j.
 func (t *wtr) mixColumns(v, r uint32, coef [4]byte) {
-	c := &t.c
+	c := &t.C
 	// v times 2, 4 and 8 in GF(2^8).
 	var x [4]uint32 // x[k] is v times 2^k
 	x[0] = v
@@ -80,7 +80,7 @@ func (t *wtr) mixColumns(v, r uint32, coef [4]byte) {
 		poly[k] = 0x1b
 	}
 	for k := 1; k < 4; k++ {
-		x[k] = t.local(w.V128)
+		x[k] = t.Local(w.V128)
 		c.LocalGet(x[k-1])
 		c.I32Const(1)
 		c.SIMD(w.I8x16Shl)
@@ -108,7 +108,7 @@ func (t *wtr) mixColumns(v, r uint32, coef [4]byte) {
 			first = false
 		}
 		if j != 0 {
-			tmp := t.local(w.V128)
+			tmp := t.Local(w.V128)
 			c.LocalTee(tmp)
 			c.LocalGet(tmp)
 			var lanes [16]byte
@@ -128,7 +128,7 @@ func (t *wtr) mixColumns(v, r uint32, coef [4]byte) {
 // structures translates LD1 and ST1 of one to four registers, whose
 // elements are not interleaved (exec_mem.go's structures).
 func (t *wtr) structures(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, load, size := inst>>30&1, inst>>22&1 != 0, inst>>10&3
 	var rpt, selem int
 	switch inst >> 12 & 15 {
@@ -190,7 +190,7 @@ func (t *wtr) structures(inst uint32) bool {
 // bytes, the last perhaps of 8, and a register or a chunk is made of the
 // others with a shuffle of each one it takes bytes from.
 func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint32, load bool) {
-	c := &t.c
+	c := &t.C
 	regBytes := 8 << q
 	total := selem * regBytes
 	chunks := (total + 15) / 16
@@ -256,7 +256,7 @@ func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint3
 	if load {
 		var ins []func()
 		for k := range chunks {
-			l := t.vtmp(4 + k)
+			l := t.TmpV(4 + k)
 			c.LocalGet(h)
 			if 16*(k+1) <= total {
 				c.V128Load(0, uint32(16*k))
@@ -293,7 +293,7 @@ func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint3
 			unit := at / eb
 			return unit % selem, unit/selem*eb + at%eb
 		})
-		l := t.vtmp(4)
+		l := t.TmpV(4)
 		c.LocalSet(l)
 		c.LocalGet(h)
 		c.LocalGet(l)
@@ -309,7 +309,7 @@ func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint3
 // structure translates LD1 to LD4 and ST1 to ST4 of one element, and LD1R
 // to LD4R (exec_mem.go's structure).
 func (t *wtr) structure(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, load, size, sbit := inst>>30&1, inst>>22&1 != 0, inst>>10&3, inst>>12&1
 	selem := int(inst>>13&1<<1|inst>>21&1) + 1
 	scale := inst >> 14 & 3
@@ -372,7 +372,7 @@ func (t *wtr) structure(inst uint32) bool {
 // store of structures, has move move them with their address in a local,
 // and adds to the base after, if the instruction says.
 func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32)) bool {
-	c := &t.c
+	c := &t.C
 	post := inst>>23&1 != 0
 	if !post && inst>>16&31 != 0 {
 		return false
@@ -399,9 +399,9 @@ func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32
 
 // words loads the four 32-bit words of Vk into i32 scratch locals.
 func (t *wtr) words(k uint32) (l [4]uint32) {
-	c := &t.c
+	c := &t.C
 	for j := range l {
-		l[j] = t.itmp()
+		l[j] = t.TmpI32()
 		c.LocalGet(lRegs)
 		c.Mem(w.I32Load, 0, 2, vOff(k)+4*uint32(j))
 		c.LocalSet(l[j])
@@ -414,7 +414,7 @@ func (t *wtr) words(k uint32) (l [4]uint32) {
 // locals: each word a round makes is a new local, and the rotation of the
 // state from round to round only renames them.
 func (t *wtr) sha(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	three := inst&0xff208c00 == 0x5e000000
 	op := inst >> 12 & 31
 	if three {
@@ -427,7 +427,7 @@ func (t *wtr) sha(inst uint32) bool {
 	case sha1 && t.isa&isaSHA1 == 0, !sha1 && t.isa&isaSHA2 == 0:
 		return false
 	}
-	t.iln = 0
+	t.ResetI32()
 	d := rd(inst)
 	x, y := t.words(d), t.words(rn(inst))
 	var m [4]uint32
@@ -481,7 +481,7 @@ func (t *wtr) sha(inst uint32) bool {
 		op2(w.I32Or)
 	}
 	parity := func(a, b, d uint32) { get(a); get(b); op2(w.I32Xor); get(d); op2(w.I32Xor) }
-	set := func() uint32 { l := t.itmp(); c.LocalSet(l); return l }
+	set := func() uint32 { l := t.TmpI32(); c.LocalSet(l); return l }
 	switch {
 	case three && op <= 2: // SHA1C, SHA1P, SHA1M
 		f := [3]func(a, b, d uint32){choose, parity, majority}[op]
@@ -595,7 +595,7 @@ func (t *wtr) sha(inst uint32) bool {
 // EOR3, BCAX and XAR (cryptoWide), the SHA512 ones on the 64-bit halves in
 // i64 locals.
 func (t *wtr) cryptoWide(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	d, n, m := rd(inst), rn(inst), rm(inst)
 	sha512, sha3 := t.isa&isaSHA512 != 0, t.isa&isaSHA3 != 0
 	switch {
@@ -620,7 +620,7 @@ func (t *wtr) cryptoWide(inst uint32) bool {
 			return false
 		}
 		k := int32(inst >> 10 & 63)
-		x := t.vtmp(0)
+		x := t.TmpV(0)
 		t.vget(n)
 		t.vget(m)
 		c.SIMD(w.V128Xor)
@@ -650,7 +650,7 @@ func (t *wtr) cryptoWide(inst uint32) bool {
 		return false
 	}
 	x0, x1, y0, y1 := t.t0, t.t1, t.t2, t.t3
-	w0, w1 := t.local(w.I64), t.local(w.I64)
+	w0, w1 := t.Local(w.I64), t.Local(w.I64)
 	for k, l := range [6]uint32{x0, x1, y0, y1, w0, w1} {
 		t.vHalf([3]uint32{n, m, d}[k/2], uint32(k%2))
 		c.LocalSet(l)

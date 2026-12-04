@@ -11,7 +11,7 @@ func (t *wtr) aligned(bytes int) {
 	if bytes == 1 {
 		return
 	}
-	c := &t.c
+	c := &t.C
 	c.LocalGet(t.va)
 	c.Op(w.I32WrapI64)
 	c.I32Const(int32(bytes - 1))
@@ -25,7 +25,7 @@ func (t *wtr) aligned(bytes int) {
 // LDEOR, LDSET, the maxima and minima, and SWP) and LDAPR. The guest has
 // one processor here, so an operation is a load and a store.
 func (t *wtr) atomic(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	bytes := 1 << (inst >> 30)
 	o3, opc := inst>>15&1, inst>>12&7
 	n, rs, rt := rn(inst), rm(inst), rd(inst)
@@ -120,7 +120,7 @@ func (t *wtr) atomic(inst uint32) bool {
 // goes there; Rs gets what was there. The page has to allow a write either
 // way.
 func (t *wtr) compareSwap(bytes int, rs, rt uint32) {
-	c := &t.c
+	c := &t.C
 	t.aligned(bytes)
 	// Rt is read first: a register is loaded the first time it is read,
 	// which must not be on only one of the paths.
@@ -149,7 +149,7 @@ func (t *wtr) compareSwap(bytes int, rs, rt uint32) {
 // exclusivePair translates LDXP and STXP, and their acquire and release
 // forms, of two registers of el bytes, as exclusive2 runs them.
 func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
-	c := &t.c
+	c := &t.C
 	total := 2 * el
 	t.aligned(total)
 	key := int64(exclKey(0, uint8(total)))
@@ -215,7 +215,7 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 // elements of el bytes at the address in va; if they are equal, Rt, Rt+1
 // go there. Rs, Rs+1 get what was there.
 func (t *wtr) compareSwapPair(el int, rs, rt uint32) {
-	c := &t.c
+	c := &t.C
 	t.aligned(2 * el)
 	vals := [4]uint32{t.t0, t.t1, t.t2, t.t3} // Rt, Rt+1, Rs, Rs+1
 	for k, reg := range [4]uint32{rt, rt + 1, rs, rs + 1} {

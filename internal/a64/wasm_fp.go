@@ -59,17 +59,7 @@ func fkind(inst uint32) (wfp, bool) {
 
 // ftmp is a scratch local of format k, another each time in one
 // instruction.
-func (t *wtr) ftmp(k wfp) uint32 {
-	j := 0
-	if k.Dbl {
-		j = 1
-	}
-	if t.fln[j] == len(t.fl[j]) {
-		t.fl[j] = append(t.fl[j], t.local(k.Ty()))
-	}
-	t.fln[j]++
-	return t.fl[j][t.fln[j]-1]
-}
+func (t *wtr) ftmp(k wfp) uint32 { return t.TmpF(k.Dbl) }
 
 // fbegin starts an instruction of floating point: it leaves the block for
 // the interpreter unless FPCR is the default.
@@ -78,8 +68,8 @@ func (t *wtr) fbegin() { t.fbeginWith(0) }
 // fbeginWith is fbegin, of which the bits extra of FPCR have to be clear
 // too.
 func (t *wtr) fbeginWith(extra int32) {
-	c := &t.c
-	t.iln, t.fln, t.jln = 0, [2]int{}, 0
+	c := &t.C
+	t.ResetTmp()
 	mask := int32(fpcrPlain) | extra
 	if t.half {
 		mask |= fpcrFZ16
@@ -94,15 +84,15 @@ func (t *wtr) fbeginWith(extra int32) {
 // bail pops an i32 and leaves the block for the interpreter to run the
 // instruction if it is not zero.
 func (t *wtr) bail() {
-	t.c.If(w.Void)
+	t.C.If(w.Void)
 	t.exitAt(t.i, wbHost)
-	t.c.End()
+	t.C.End()
 }
 
 // raise pops an i32 of exception bits and adds them to FPSR.
 func (t *wtr) raise() {
-	c := &t.c
-	x := t.itmp()
+	c := &t.C
+	x := t.TmpI32()
 	c.LocalSet(x)
 	c.LocalGet(lRegs)
 	c.LocalGet(lRegs)
@@ -114,14 +104,14 @@ func (t *wtr) raise() {
 
 // inexact pops an i32 that is 0 or 1 and raises Inexact if it is 1.
 func (t *wtr) inexact() {
-	t.c.I32Const(4)
-	t.c.Op(w.I32Shl)
+	t.C.I32Const(4)
+	t.C.Op(w.I32Shl)
 	t.raise()
 }
 
 // fload loads the scalar of format k in Vn into a new local.
 func (t *wtr) fload(k wfp, n uint32) uint32 {
-	c := &t.c
+	c := &t.C
 	if t.half {
 		return t.halfElem(n, 0)
 	}
@@ -138,9 +128,9 @@ func (t *wtr) fload(k wfp, n uint32) uint32 {
 
 // fput writes local l of format k to Vd, with zeros above it.
 func (t *wtr) fput(k wfp, d, l uint32) {
-	c := &t.c
+	c := &t.C
 	if t.half {
-		v := t.jtmp()
+		v := t.TmpI64()
 		t.halfStore(l)
 		c.LocalSet(v)
 		t.putV(d, 0, func() { c.LocalGet(v) }, nil)
@@ -191,7 +181,7 @@ func (t *wtr) fpScalar(inst uint32) bool {
 // fp2 translates FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM and
 // FNMUL.
 func (t *wtr) fp2(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	k, ok := t.fkindH(inst)
 	op := inst >> 12 & 15
 	if !ok || inst>>31 != 0 || op > 8 {
@@ -234,7 +224,7 @@ func (t *wtr) fp2(inst uint32) bool {
 // fp1 translates FABS, FNEG, FSQRT, FCVT between single and double, and
 // FRINTN, FRINTP, FRINTM, FRINTZ, FRINTX and FRINTI. FMOV is fmov's.
 func (t *wtr) fp1(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	op := inst >> 15 & 63
 	if inst>>31 == 0 && (op == 4 || op == 5 || op == 7) && (op == 7 || inst>>22&3 == 3) {
 		return t.fcvtHalf(inst)
@@ -362,7 +352,7 @@ func (t *wtr) fp1(inst uint32) bool {
 
 // fcompare pushes the NZCV of comparing a with b, which are numbers.
 func (t *wtr) fcompare(k wfp, a, b uint32) {
-	c := &t.c
+	c := &t.C
 	c.I32Const(-1 << 31) // less: N
 	c.I32Const(6 << 28)  // equal: Z, C
 	c.I32Const(2 << 28)  // greater: C
@@ -378,7 +368,7 @@ func (t *wtr) fcompare(k wfp, a, b uint32) {
 
 // fcmp translates FCMP and FCMPE, of a register or zero.
 func (t *wtr) fcmp(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 || inst>>14&3 != 0 || inst&7 != 0 {
 		return false
@@ -404,7 +394,7 @@ func (t *wtr) fcmp(inst uint32) bool {
 
 // fccmp translates FCCMP and FCCMPE.
 func (t *wtr) fccmp(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
@@ -427,7 +417,7 @@ func (t *wtr) fccmp(inst uint32) bool {
 
 // fcsel translates FCSEL.
 func (t *wtr) fcsel(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
@@ -473,7 +463,7 @@ func (t *wtr) fimm(inst uint32) bool {
 // fpInt translates the conversions between floating point and integers:
 // FCVTNS, FCVTPS, FCVTMS, FCVTZS and the unsigned ones, SCVTF and UCVTF.
 func (t *wtr) fpInt(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	sf, rmode, op := inst>>31, inst>>19&3, inst>>16&7
 	k, ok := t.fkindH(inst)
 	if !ok || op >= 6 || op >= 2 && rmode != 0 {
@@ -589,7 +579,7 @@ func (t *wtr) fpInt(inst uint32) bool {
 // integer conversions and a scaling by a power of two, which is exact but
 // for what is tiny (fpFixed's rules).
 func (t *wtr) fpFixed(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	sf, scale, op := inst>>31, inst>>10&63, inst>>16&31
 	k, ok := t.fkindH(inst)
 	if !ok || sf == 0 && scale < 32 {
@@ -646,15 +636,15 @@ func (t *wtr) fpFixed(inst uint32) bool {
 
 // fpe is the emitter of floating point for the instruction.
 func (t *wtr) fpe() *wasmfp.Emitter {
-	return &wasmfp.Emitter{C: &t.c, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact}
+	return &wasmfp.Emitter{C: &t.C, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact}
 }
 
 func (t *wtr) fpTemp(ty byte) uint32 {
 	switch ty {
 	case w.I32:
-		return t.itmp()
+		return t.TmpI32()
 	case w.I64:
-		return t.jtmp()
+		return t.TmpI64()
 	case w.F64:
 		return t.ftmp(wDouble)
 	}
@@ -693,7 +683,7 @@ func (t *wtr) fromInt(k wfp, push func(), bits int, unsigned bool, r uint32) {
 // mode, as FRINT32 and FRINT64 do: what is out of the range of an integer
 // of bits bits, or a NaN, is the interpreter's.
 func (t *wtr) frintN(k wfp, x uint32, mode, bits int) uint32 {
-	c := &t.c
+	c := &t.C
 	xd := x
 	if !k.Dbl {
 		xd = t.ftmp(wDouble)

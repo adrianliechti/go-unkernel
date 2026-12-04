@@ -22,16 +22,16 @@ func (t *wtr) elem(n uint32, e int, eb uint32, signed bool) {
 	if signed {
 		ext = extSign64
 	}
-	t.c.LocalGet(lRegs)
-	t.c.Mem(loadOp(int(eb/8), ext), 0, 0, vOff(n)+uint32(e)*eb/8)
+	t.C.LocalGet(lRegs)
+	t.C.Mem(loadOp(int(eb/8), ext), 0, 0, vOff(n)+uint32(e)*eb/8)
 }
 
 // lanes pushes a vector that start pushes with lanes at to at+elems-1 of
 // eb bits replaced: f pushes lane at+e, an i64 of which the low eb bits
 // count.
 func (t *wtr) lanes(eb uint32, at, elems int, start func(), f func(e int)) {
-	c := &t.c
-	r := t.vtmp(1)
+	c := &t.C
+	r := t.TmpV(1)
 	start()
 	c.LocalSet(r)
 	for e := range elems {
@@ -46,19 +46,19 @@ func (t *wtr) lanes(eb uint32, at, elems int, start func(), f func(e int)) {
 	c.LocalGet(r)
 }
 
-func (t *wtr) zeros() { t.c.V128Const([16]byte{}) }
+func (t *wtr) zeros() { t.C.V128Const([16]byte{}) }
 
 // qcStart is an i32 local of whether an element saturated; qcEnd adds it
 // to FPSR as QC.
 func (t *wtr) qcStart() uint32 {
-	q := t.itmp()
-	t.c.I32Const(0)
-	t.c.LocalSet(q)
+	q := t.TmpI32()
+	t.C.I32Const(0)
+	t.C.LocalSet(q)
 	return q
 }
 
 func (t *wtr) qcEnd(q uint32) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(lRegs)
 	c.LocalGet(lRegs)
 	c.Mem(w.I32Load, 0, 2, regFPSR)
@@ -70,15 +70,15 @@ func (t *wtr) qcEnd(q uint32) {
 
 // qcOr ORs the i32 on the stack into q.
 func (t *wtr) qcOr(q uint32) {
-	t.c.LocalGet(q)
-	t.c.Op(w.I32Or)
-	t.c.LocalSet(q)
+	t.C.LocalGet(q)
+	t.C.Op(w.I32Or)
+	t.C.LocalSet(q)
 }
 
 // clamp pushes the i64 in local x clamped to [lo, hi], signed, and ORs
 // into q whether it had to be.
 func (t *wtr) clamp(x uint32, lo, hi int64, q uint32) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(x)
 	c.I64Const(lo)
 	c.Op(w.I64LtS)
@@ -119,16 +119,16 @@ func (t *wtr) sat(x uint32, eb uint32, signed bool, q uint32) {
 // mask pushes the i64 on the stack masked to eb bits.
 func (t *wtr) maskTo(eb uint32) {
 	if eb < 64 {
-		t.c.I64Const(int64(ones(eb)))
-		t.c.Op(w.I64And)
+		t.C.I64Const(int64(ones(eb)))
+		t.C.Op(w.I64And)
 	}
 }
 
 // qadd64 pushes the saturating sum or difference of the 64-bit elements in
 // locals a and b.
 func (t *wtr) qadd64(a, b uint32, signed, sub bool, q uint32) {
-	c := &t.c
-	r, o := t.t3, t.itmp()
+	c := &t.C
+	r, o := t.t3, t.TmpI32()
 	c.LocalGet(a)
 	c.LocalGet(b)
 	if sub {
@@ -189,7 +189,7 @@ func (t *wtr) qadd64(a, b uint32, signed, sub bool, q uint32) {
 // by the i64 in local k, 1 or more: arithmetically if signed, rounded if
 // round, as shiftRight.
 func (t *wtr) shiftRightBy(x, k uint32, eb uint32, signed, round bool) {
-	c := &t.c
+	c := &t.C
 	v := t.t3
 	c.LocalGet(x)
 	if signed {
@@ -230,11 +230,11 @@ func (t *wtr) shiftRightBy(x, k uint32, eb uint32, signed, round bool) {
 func (t *wtr) sextTo(eb uint32) {
 	switch eb {
 	case 8:
-		t.c.Op(w.I64Extend8S)
+		t.C.Op(w.I64Extend8S)
 	case 16:
-		t.c.Op(w.I64Extend16S)
+		t.C.Op(w.I64Extend16S)
 	case 32:
-		t.c.Op(w.I64Extend32S)
+		t.C.Op(w.I64Extend32S)
 	}
 }
 
@@ -242,7 +242,7 @@ func (t *wtr) sextTo(eb uint32) {
 // signed byte at the bottom of the i64 in local s, as shiftBy: left if it
 // is positive, saturated if saturate.
 func (t *wtr) shiftBy(x, s uint32, eb uint32, signed, round, saturate bool, q uint32) {
-	c := &t.c
+	c := &t.C
 	n := t.t2
 	c.LocalGet(s)
 	c.Op(w.I64Extend8S)
@@ -284,8 +284,8 @@ func (t *wtr) shiftBy(x, s uint32, eb uint32, signed, round, saturate bool, q ui
 // result signed (out) or not, as shiftLeftSat. Saturation counts only where
 // when pushes a non-zero i32 (for shiftBy, whose shift may be right).
 func (t *wtr) shiftLeftSat(x, n uint32, eb uint32, in, out bool, q uint32, when func()) {
-	c := &t.c
-	v, o := t.t3, t.itmp()
+	c := &t.C
+	v, o := t.t3, t.TmpI32()
 	c.LocalGet(x)
 	if in {
 		t.sextTo(eb)
@@ -378,7 +378,7 @@ func (t *wtr) shiftLeftSat(x, n uint32, eb uint32, in, out bool, q uint32, when 
 // are made element by element (sameInt), of eb bits, with a and b in t0
 // and t1.
 func (t *wtr) sameLane(op uint32, u bool, eb uint32, n, m, d uint32, e int, q uint32) bool {
-	c := &t.c
+	c := &t.C
 	sg := !u
 	a, b := t.t0, t.t1
 	load := func(signed bool) {
@@ -487,7 +487,7 @@ func (t *wtr) sameLane(op uint32, u bool, eb uint32, n, m, d uint32, e int, q ui
 
 // absDiff pushes |a - b| of the extended elements in locals a and b.
 func (t *wtr) absDiff(a, b uint32, signed bool) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(a)
 	c.LocalGet(b)
 	c.Op(w.I64Sub)
@@ -507,7 +507,7 @@ func (t *wtr) absDiff(a, b uint32, signed bool) {
 // doublingHigh pushes the high half of 2*a*b of the sign-extended elements
 // in locals a and b, of 16 or 32 bits, rounded if round, saturated.
 func (t *wtr) doublingHigh(a, b uint32, eb uint32, round bool, q uint32) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(a)
 	c.LocalGet(b)
 	c.Op(w.I64Mul)
@@ -535,11 +535,11 @@ func (t *wtr) vsameLanes(inst uint32, scalar bool) bool {
 			return false
 		}
 		if u { // PMUL
-			a, b := t.vtmp(0), t.vtmp(2)
+			a, b := t.TmpV(0), t.TmpV(2)
 			t.vget(rn(inst))
-			t.c.LocalSet(a)
+			t.C.LocalSet(a)
 			t.vget(rm(inst))
-			t.c.LocalSet(b)
+			t.C.LocalSet(b)
 			t.clmul8(a, b, 0)
 			t.vput(rd(inst), q)
 			return true
@@ -564,7 +564,7 @@ func (t *wtr) vsameLanes(inst uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	t.iln = 0
+	t.ResetI32()
 	qc := t.qcStart()
 	n, m, d := rn(inst), rm(inst), rd(inst)
 	t.lanes(eb, 0, elems, t.zeros, func(e int) { t.sameLane(op, u, eb, n, m, d, e, qc) })
@@ -584,7 +584,7 @@ func (t *wtr) vsameLanes(inst uint32, scalar bool) bool {
 // SQABS, SQNEG, SQXTN, UQXTN, SQXTUN, and the comparisons with zero, ABS
 // and NEG of scalars (twoMisc's rules).
 func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1 != 0, inst>>22&3, inst>>12&31
 	eb := uint32(8) << size
 	n, d := rn(inst), rd(inst)
@@ -593,7 +593,7 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 		if size == 3 || op == 0x12 && !u {
 			return false
 		}
-		t.iln = 0
+		t.ResetI32()
 		qc := t.qcStart()
 		elems, at := 64/int(eb), int(q)*64/int(eb)
 		start := t.zeros
@@ -666,14 +666,14 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	t.iln = 0
+	t.ResetI32()
 	qc := t.qcStart()
 	x := t.t0
 	if op == 0x03 && eb == 64 {
 		// SUQADD, USQADD of 64 bits: the sum, or the bound of the range it
 		// leaves.
 		t.lanes(64, 0, elems, t.zeros, func(e int) {
-			dl, nl, sat := t.t1, t.t2, t.itmp()
+			dl, nl, sat := t.t1, t.t2, t.TmpI32()
 			t.elem(d, e, 64, false)
 			c.LocalSet(dl)
 			t.elem(n, e, 64, false)
@@ -846,7 +846,7 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 // different sizes (threeDifferent) but PMULL: with WebAssembly's extending
 // arithmetic, and the saturating ones element by element.
 func (t *wtr) vdiff(inst uint32, scalar bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&15
 	saturating := op == 9 || op == 11 || op == 13
 	switch {
@@ -871,7 +871,7 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 		if scalar {
 			elems, half = 1, 0
 		}
-		t.iln = 0
+		t.ResetI32()
 		qc := t.qcStart()
 		t.lanes(2*eb, 0, elems, t.zeros, func(e int) {
 			t.doublingLong(n, m, half+e, half+e, eb, qc)
@@ -907,7 +907,7 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 	case 5, 7: // SABAL, SABDL and the unsigned: |a - b| < 2^eb
 		t.vget(n)
 		t.vget(m)
-		a, b := t.vtmp(0), t.vtmp(2)
+		a, b := t.TmpV(0), t.TmpV(2)
 		c.LocalSet(b)
 		c.LocalTee(a)
 		c.LocalGet(b)
@@ -926,7 +926,7 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 		t.vget(m)
 		c.SIMD(w.VExtMul[size+1] + q + 2*u)
 		if op != 12 {
-			p := t.vtmp(0)
+			p := t.TmpV(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
@@ -973,7 +973,7 @@ func splatBytes(v uint64, eb uint32) (b [16]byte) {
 // doublingLong pushes 2*a*b of element ea of Vn and eb of Vm, of eb bits,
 // saturated to 2*eb (only the least number squared does not fit).
 func (t *wtr) doublingLong(n, m uint32, ea, emb int, eb uint32, q uint32) {
-	c := &t.c
+	c := &t.C
 	x := t.t0
 	t.elem(n, ea, eb, true)
 	t.elem(m, emb, eb, true)
@@ -1005,7 +1005,7 @@ func (t *wtr) doublingLong(n, m uint32, ea, emb int, eb uint32, q uint32) {
 // accumulateSat pushes element e of wb bits of Vd plus (or less, if sub)
 // the i64 on the stack, saturated signed.
 func (t *wtr) accumulateSat(d uint32, e int, wb uint32, sub bool, q uint32) {
-	c := &t.c
+	c := &t.C
 	p, acc := t.t1, t.t2
 	c.LocalSet(p)
 	t.elem(d, e, wb, true)
@@ -1029,7 +1029,7 @@ func (t *wtr) accumulateSat(d uint32, e int, wb uint32, sub bool, q uint32) {
 // element (byElement): MUL, MLA, MLS and the long ones with WebAssembly's
 // SIMD, the saturating ones element by element.
 func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&15
 	l, m1, h := inst>>21&1, inst>>20&1, inst>>11&1
 	key := u<<4 | op
@@ -1084,7 +1084,7 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 		spl()
 		c.SIMD(w.VMul[size])
 		if op != 8 {
-			p := t.vtmp(0)
+			p := t.TmpV(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
@@ -1101,7 +1101,7 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 		spl()
 		c.SIMD(w.VExtMul[size+1] + q + 2*u)
 		if op != 10 {
-			p := t.vtmp(0)
+			p := t.TmpV(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
@@ -1114,7 +1114,7 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 		t.vput(d, 1)
 		return true
 	}
-	t.iln = 0
+	t.ResetI32()
 	qc := t.qcStart()
 	switch op {
 	case 12, 13, 15: // SQDMULH, SQRDMULH, SQRDMLAH, SQRDMLSH
@@ -1164,7 +1164,7 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 // saturating ones, those that narrow, and those of scalars element by
 // element (shiftImmediate's rules).
 func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, immh, op := inst>>30&1, inst>>29&1, inst>>19&15, inst>>11&31
 	immhb := inst >> 16 & 127
 	size := uint32(31 - bits.LeadingZeros32(immh))
@@ -1192,7 +1192,7 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 	default:
 		return false
 	}
-	t.iln = 0
+	t.ResetI32()
 	qc := t.qcStart()
 	x, k := t.t0, t.t1
 	switch op {
@@ -1294,7 +1294,7 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 // insElement translates INS (element): element imm4>>size of Vn to element
 // index of Vd.
 func (t *wtr) insElement(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	imm5, imm4 := inst>>16&31, inst>>11&15
 	size := uint32(bits.TrailingZeros32(imm5))
 	if size > 3 || inst>>30&1 == 0 {
@@ -1311,7 +1311,7 @@ func (t *wtr) insElement(inst uint32) bool {
 // scalarCopy translates DUP (element) to a scalar: element index of Vn,
 // with zeros above.
 func (t *wtr) scalarCopy(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	imm5 := inst >> 16 & 31
 	size := uint32(bits.TrailingZeros32(imm5))
 	if size > 3 || inst>>29&1 != 0 || inst>>11&15 != 0 {
@@ -1366,7 +1366,7 @@ func (t *wtr) vscalar(inst uint32) bool {
 // vextension translates SQRDMLAH and SQRDMLSH, of vectors and scalars,
 // and SDOT and UDOT (threeExtension).
 func (t *wtr) vextension(inst uint32, scalar bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>11&15
 	n, m, d := rn(inst), rm(inst), rd(inst)
 	switch {
@@ -1379,7 +1379,7 @@ func (t *wtr) vextension(inst uint32, scalar bool) bool {
 		if scalar {
 			elems = 1
 		}
-		t.iln = 0
+		t.ResetI32()
 		qc := t.qcStart()
 		t.lanes(eb, 0, elems, t.zeros, func(e int) {
 			t.elem(n, e, eb, true)
@@ -1412,7 +1412,7 @@ func (t *wtr) vextension(inst uint32, scalar bool) bool {
 // half of twice the product on the stack, rounded and saturated: of the
 // interpreter's doublingHigh with an accumulator.
 func (t *wtr) rdmlah(d uint32, e int, eb uint32, sub bool, q uint32) {
-	c := &t.c
+	c := &t.C
 	x := t.t0
 	if sub {
 		c.I64Const(-1)
@@ -1431,8 +1431,8 @@ func (t *wtr) rdmlah(d uint32, e int, eb uint32, sub bool, q uint32) {
 // dot writes to Vd the sums of the products of the bytes of Vn and of the
 // vector that mv pushes, four to a 32-bit lane, added to Vd's: SDOT, UDOT.
 func (t *wtr) dot(n uint32, mv func(), d, q, u uint32) {
-	c := &t.c
-	a, b := t.vtmp(0), t.vtmp(2)
+	c := &t.C
+	a, b := t.TmpV(0), t.TmpV(2)
 	t.vget(n)
 	c.LocalSet(a)
 	mv()
@@ -1445,8 +1445,8 @@ func (t *wtr) dot(n uint32, mv func(), d, q, u uint32) {
 		c.SIMD(w.VExtMul[1] + half + 2*u)
 		c.SIMD(w.VPairs[2] + u)
 	}
-	l := t.vtmp(4)
-	h := t.vtmp(5)
+	l := t.TmpV(4)
+	h := t.TmpV(5)
 	c.LocalSet(h)
 	c.LocalSet(l)
 	var evens, odds [16]byte
@@ -1472,7 +1472,7 @@ func (t *wtr) dot(n uint32, mv func(), d, q, u uint32) {
 // of the vectors in locals a and b, whose factors are of 8 bits: for each
 // bit k of b, a shifted by k where the bit is set.
 func (t *wtr) clmul8(a, b uint32, size uint32) {
-	c := &t.c
+	c := &t.C
 	eb := int32(8) << size
 	c.V128Const([16]byte{})
 	for k := range int32(8) {
@@ -1492,9 +1492,9 @@ func (t *wtr) clmul8(a, b uint32, size uint32) {
 
 // pmull translates PMULL and PMULL2: of bytes, or of the 64-bit halves q.
 func (t *wtr) pmull(n, m, d, q, size uint32) {
-	c := &t.c
+	c := &t.C
 	if size == 0 {
-		a, b := t.vtmp(0), t.vtmp(2)
+		a, b := t.TmpV(0), t.TmpV(2)
 		for k, r := range [2]uint32{n, m} {
 			t.vget(r)
 			c.SIMD(w.VExtend[1] + q + 2)

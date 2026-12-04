@@ -16,14 +16,14 @@ func vOff(n uint32) uint32 { return regV + 16*n }
 
 // vHalf pushes the low (0) or high (1) 64 bits of Vn.
 func (t *wtr) vHalf(n, half uint32) {
-	t.c.LocalGet(lRegs)
-	t.c.Mem(w.I64Load, 0, 3, vOff(n)+8*half)
+	t.C.LocalGet(lRegs)
+	t.C.Mem(w.I64Load, 0, 3, vOff(n)+8*half)
 }
 
 // putV writes Vd from the halves that lo and hi push; with q 0 the high
 // half is zero.
 func (t *wtr) putV(d, q uint32, lo, hi func()) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(lRegs)
 	lo()
 	c.Mem(w.I64Store, 0, 3, vOff(d))
@@ -37,14 +37,14 @@ func (t *wtr) putV(d, q uint32, lo, hi func()) {
 }
 
 func (t *wtr) putVConst(d, q uint32, v uint64) {
-	k := func() { t.c.I64Const(int64(v)) }
+	k := func() { t.C.I64Const(int64(v)) }
 	t.putV(d, q, k, k)
 }
 
 // splat replicates the element of 8<<size bits in the i64 on the stack
 // across 64 bits.
 func (t *wtr) splat(size uint32) {
-	c := &t.c
+	c := &t.C
 	if size == 3 {
 		return
 	}
@@ -81,7 +81,7 @@ func (t *wtr) simd(inst uint32) bool {
 
 // copyElement translates DUP, INS (general), SMOV and UMOV.
 func (t *wtr) copyElement(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, imm4, imm5 := inst>>30&1, inst>>11&15, inst>>16&31
 	size := uint32(bits.TrailingZeros32(imm5))
 	if size > 3 {
@@ -163,11 +163,11 @@ func (t *wtr) modifiedImmediate(inst uint32) bool {
 			return func() {
 				t.vHalf(d, h)
 				if op == 0 {
-					t.c.I64Const(int64(imm))
-					t.c.Op(w.I64Or)
+					t.C.I64Const(int64(imm))
+					t.C.Op(w.I64Or)
 				} else {
-					t.c.I64Const(int64(^imm))
-					t.c.Op(w.I64And)
+					t.C.I64Const(int64(^imm))
+					t.C.Op(w.I64And)
 				}
 			}
 		}
@@ -182,7 +182,7 @@ func (t *wtr) modifiedImmediate(inst uint32) bool {
 
 // vectorLogic translates AND, BIC, ORR, ORN, EOR, BSL, BIT and BIF.
 func (t *wtr) vectorLogic(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, opc := inst>>30&1, inst>>29&1, inst>>22&3
 	n, m, d := rn(inst), rm(inst), rd(inst)
 	for h := range uint32(2) {
@@ -226,7 +226,7 @@ func (t *wtr) vectorLogic(inst uint32) bool {
 // fmov translates FMOV between general and floating-point registers, and
 // between floating-point registers.
 func (t *wtr) fmov(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	n, d := rn(inst), rd(inst)
 	switch inst & 0xfffffc00 {
 	case 0x1e260000: // FMOV Wd, Sn

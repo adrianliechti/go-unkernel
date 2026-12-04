@@ -13,7 +13,7 @@ import (
 
 // vexOwn translates the VEX instructions of their own that it takes.
 func (t *xwtr) vexOwn() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
 	imm := 0
@@ -98,7 +98,7 @@ func (t *xwtr) vexOwn() bool {
 		} else {
 			return false
 		}
-		v := t.local(w.I64)
+		v := t.Tmp(w.I64)
 		value()
 		if n == 4 {
 			t.mask(4)
@@ -293,7 +293,7 @@ var vexLegacy = map[x.Op]x.Op{
 
 // vexOthers translates an instruction of vexOther.
 func (t *xwtr) vexOthers() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	a := i.Args
 	op := i.Op
@@ -353,7 +353,7 @@ func (t *xwtr) vexOthers() bool {
 		e := t.fp()
 		lo := t.v128Local(zero)
 		for el := range ssize / 4 {
-			d, h := t.local(w.F64), t.local(w.I64)
+			d, h := t.Tmp(w.F64), t.Tmp(w.I64)
 			c.LocalGet(s[el/4])
 			c.SIMDLane(w.F32x4Extract, byte(el%4))
 			c.Op(w.F64PromoteF32)
@@ -612,7 +612,7 @@ func (t *xwtr) vexOthers() bool {
 		for k := range size / 16 {
 			out[k] = t.v128Local(func() { c.LocalGet(h[k]) })
 			for j := range per {
-				cnt := t.local(w.I64)
+				cnt := t.Tmp(w.I64)
 				c.LocalGet(s[k])
 				if wide {
 					c.SIMDLane(w.I64x2Extract, byte(j))

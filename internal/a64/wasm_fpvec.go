@@ -16,7 +16,7 @@ import (
 
 // fp3 translates FMADD, FMSUB, FNMADD and FNMSUB.
 func (t *wtr) fp3(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	k, ok := t.fkindH(inst)
 	if !ok || inst>>31 != 0 {
 		return false
@@ -43,7 +43,7 @@ func (t *wtr) fp3(inst uint32) bool {
 
 // felem loads element e of format k of Vn into a new local.
 func (t *wtr) felem(k wfp, n uint32, e int) uint32 {
-	c := &t.c
+	c := &t.C
 	if t.half {
 		return t.halfElem(n, e)
 	}
@@ -64,27 +64,27 @@ func (t *wtr) fbits(k wfp, l uint32) {
 		t.halfStore(l)
 		return
 	}
-	t.c.LocalGet(l)
+	t.C.LocalGet(l)
 	if k.Dbl {
-		t.c.Op(w.I64ReinterpretF64)
+		t.C.Op(w.I64ReinterpretF64)
 	} else {
-		t.c.Op(w.I32ReinterpretF32, w.I64ExtendI32U)
+		t.C.Op(w.I32ReinterpretF32, w.I64ExtendI32U)
 	}
 }
 
 // fnegated is a new local of -x.
 func (t *wtr) fnegated(k wfp, x uint32) uint32 {
 	l := t.ftmp(k)
-	t.c.LocalGet(x)
-	t.c.Op(k.Op(w.F32Neg))
-	t.c.LocalSet(l)
+	t.C.LocalGet(x)
+	t.C.Op(k.Op(w.F32Neg))
+	t.C.LocalSet(l)
 	return l
 }
 
 // fop pushes the bits of op (binary's, or -2 FMLA, -3 FMLS) of x and y,
 // locals of format k, acc the accumulator of FMLA and FMLS.
 func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
-	c := &t.c
+	c := &t.C
 	r := t.ftmp(k)
 	nan := func() {
 		t.isNaN(k, x)
@@ -371,8 +371,8 @@ func (t *wtr) fpReduce(inst uint32) bool {
 		pair := func(x, y uint32) uint32 {
 			t.fop(kind, k, x, y, 0)
 			r := t.ftmp(k)
-			t.c.Op(w.I32WrapI64, w.F32ReinterpretI32)
-			t.c.LocalSet(r)
+			t.C.Op(w.I32WrapI64, w.F32ReinterpretI32)
+			t.C.LocalSet(r)
 			return r
 		}
 		t.fop(kind, k, pair(v[0], v[1]), pair(v[2], v[3]), 0)
@@ -404,7 +404,7 @@ func (t *wtr) fpMiscHalf(inst uint32, scalar bool) bool {
 }
 
 func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
-	c := &t.c
+	c := &t.C
 	q, u, op := inst>>30&1, inst>>29&1 != 0, inst>>12&31
 	key := inst>>29&1<<6 | inst>>23&1<<5 | op
 	if !(op >= 0x0c && op < 0x12 || op >= 0x15) {
@@ -556,7 +556,7 @@ func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
 // fixedVec translates SCVTF, UCVTF, FCVTZS and FCVTZU of fixed point of
 // vectors and scalars (fixedVector's rules, but of half precision).
 func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, u, op := inst>>30&1, inst>>29&1 != 0, inst>>11&31
 	var k wfp
 	switch eb {
@@ -636,7 +636,7 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 // fpConvertVec translates FCVTN, FCVTXN and FCVTL between double and single
 // precision (convertVector's rules, but of half precision).
 func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, sz := inst>>30&1, inst>>22&1
 	n, d := rn(inst), rd(inst)
 	if sz == 0 {
@@ -667,7 +667,7 @@ func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 			c.F64Const(0)
 			c.Op(w.F32Ne+w.F64CmpDelta, w.I32And, w.I32Or)
 			t.bail()
-			ex := t.itmp()
+			ex := t.TmpI32()
 			c.LocalGet(r)
 			c.Op(w.F64PromoteF32)
 			c.LocalGet(x)
@@ -717,7 +717,7 @@ func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 // complexFP translates FCMLA, of vectors or by element, and FCADD: pairs of
 // a real and an imaginary part (complexBF16's and byElementFP's rules).
 func (t *wtr) complexFP(inst uint32, byElem bool) bool {
-	c := &t.c
+	c := &t.C
 	q, size := inst>>30&1, inst>>22&3
 	n, m, d := rn(inst), rm(inst), rd(inst)
 	if t.isa&isaFCMA == 0 {

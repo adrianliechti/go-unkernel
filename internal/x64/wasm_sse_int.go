@@ -41,7 +41,7 @@ var shifts = map[x.Op][2]uint32{
 // packed translates the SSE2 instructions of packed integers that it
 // takes.
 func (t *xwtr) packed() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	d, isX := xmmOf(i.Args[0])
@@ -233,7 +233,7 @@ var sseTwo = map[x.Op]uint32{
 // a register, the high halves of products, PSADBW, the inserts and
 // extracts of elements, and those of SSSE3 and SSE4.1.
 func (t *xwtr) sseInt() bool {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	op := i.Op
 	a, b := i.Args[0], i.Args[1]
@@ -250,7 +250,7 @@ func (t *xwtr) sseInt() bool {
 		}
 		size := map[x.Op]int{x.PEXTRW: 2, x.PEXTRB: 1, x.PEXTRD: 4, x.PEXTRQ: 8, x.EXTRACTPS: 4}[op]
 		e := imm & (16/size - 1)
-		v := t.local(w.I64)
+		v := t.Tmp(w.I64)
 		t.xget(s)
 		switch size {
 		case 1:
@@ -286,7 +286,7 @@ func (t *xwtr) sseInt() bool {
 			return false
 		}
 		size := map[x.Op]int{x.PINSRW: 2, x.PINSRB: 1, x.PINSRD: 4, x.PINSRQ: 8, x.INSERTPS: 4}[op]
-		v := t.local(w.I64)
+		v := t.Tmp(w.I64)
 		e := imm & (16/size - 1)
 		if op == x.INSERTPS {
 			e = imm >> 4 & 3
@@ -421,7 +421,7 @@ func (t *xwtr) sseInt() bool {
 			return false
 		}
 		bits := int64(8 * sh[0])
-		cnt := t.local(w.I64)
+		cnt := t.Tmp(w.I64)
 		src()
 		c.SIMDLane(w.I64x2Extract, 0)
 		c.LocalSet(cnt)
@@ -513,7 +513,7 @@ func (t *xwtr) sseInt() bool {
 		case x.PMADDUBSW:
 			// Unsigned bytes of d times signed bytes of s, as words, and
 			// the sums of pairs, saturated.
-			lo, hi := t.local(w.V128), t.local(w.V128)
+			lo, hi := t.Tmp(w.V128), t.Tmp(w.V128)
 			for k, l := range [2]uint32{lo, hi} {
 				t.xget(d)
 				c.SIMD(w.VExtend[1] + uint32(k) + 2)
@@ -541,7 +541,7 @@ func (t *xwtr) sseInt() bool {
 			if op == x.PMULHUW {
 				u = 2
 			}
-			lo, hi := t.local(w.V128), t.local(w.V128)
+			lo, hi := t.Tmp(w.V128), t.Tmp(w.V128)
 			for k, l := range [2]uint32{lo, hi} {
 				t.xget(d)
 				src()
@@ -567,7 +567,7 @@ func (t *xwtr) sseInt() bool {
 			c.Shuffle(lanes)
 		case x.PSADBW:
 			// |d - s| of the bytes, summed in each half.
-			ad := t.local(w.V128)
+			ad := t.Tmp(w.V128)
 			t.xget(d)
 			src()
 			c.SIMD(w.VMaxU[0])
@@ -650,7 +650,7 @@ func (t *xwtr) sseInt() bool {
 				for j := range 16 {
 					dl[j], sl[j] = byte(from+k+j%8), byte(at+k)
 				}
-				dk, sk := t.local(w.V128), t.local(w.V128)
+				dk, sk := t.Tmp(w.V128), t.Tmp(w.V128)
 				t.xget(d)
 				t.xget(d)
 				c.Shuffle(dl)
@@ -673,7 +673,7 @@ func (t *xwtr) sseInt() bool {
 			}
 		case x.PHMINPOSUW:
 			// The least word, and the index of the first such.
-			v, least := t.local(w.V128), t.local(w.V128)
+			v, least := t.Tmp(w.V128), t.Tmp(w.V128)
 			src()
 			c.LocalTee(v)
 			c.LocalSet(least)

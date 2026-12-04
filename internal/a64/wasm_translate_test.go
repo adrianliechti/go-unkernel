@@ -24,11 +24,11 @@ func TestWasmTranslateAnyWord(t *testing.T) {
 		}
 		for off := uint64(0); off < 4096; off += 4 {
 			tr := newWtr(page, off, SupportedISA, 0)
-			tr.c.Block(0x40)
+			tr.C.Block(0x40)
 			inst := le.Uint32(page[off:])
 			tr.one(inst)
-			if tr.c.Depth() != 1 {
-				t.Fatalf("%08x leaves %d blocks open", inst, tr.c.Depth())
+			if tr.C.Depth() != 1 {
+				t.Fatalf("%08x leaves %d blocks open", inst, tr.C.Depth())
 			}
 			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
 				_ = wasmjit.Module([]wasmjit.Func{f}, 4)

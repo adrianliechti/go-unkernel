@@ -15,7 +15,7 @@ import (
 // repeated one that is not done leaves the block at itself, to run again.
 func (t *xwtr) stringOp() bool {
 	op := t.inst.Op
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	if i.AddrSize != 64 {
 		return false
@@ -86,7 +86,7 @@ func (t *xwtr) stringOp() bool {
 			return 0, false
 		}
 		t.lookup(n, access)
-		h := t.local(w.I32)
+		h := t.Tmp(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(h)
 		return h, true
@@ -189,7 +189,7 @@ func (t *xwtr) stringOp() bool {
 			c.Op(w.I32And)
 		}
 		c.If(w.Void)
-		t.exit(t.k+1, func() { t.pushPC(at) }, wasmjit.ResultContinue)
+		t.ExitIn(t.k+1, int64(at), wasmjit.ResultContinue)
 		c.End()
 	}
 	return true
@@ -201,7 +201,7 @@ func (t *xwtr) stringOp() bool {
 // stringOp opened. If an element spans two pages, it goes on to one
 // element at a time.
 func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
-	c := &t.c
+	c := &t.C
 	size := int64(n)
 	room, cnt, bytes := t.newI64(), t.newI64(), t.newI64()
 	room4 := func(l uint32) { // (4096 - l&4095) / size
@@ -245,13 +245,13 @@ func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
 	if k == 0 {
 		c.LocalGet(rsi)
 		t.lookup(1, wasmjit.Load)
-		hs = t.local(w.I32)
+		hs = t.Tmp(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(hs)
 	}
 	c.LocalGet(rdi)
 	t.lookup(1, wasmjit.Store)
-	hd := t.local(w.I32)
+	hd := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(hd)
 	if k == 1 {
@@ -264,7 +264,7 @@ func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
 			c.MemoryFill(0)
 		} else {
 			// Element by element.
-			p := t.local(w.I32)
+			p := t.Tmp(w.I32)
 			c.LocalGet(hd)
 			c.LocalSet(p)
 			c.Loop(w.Void)
@@ -293,7 +293,7 @@ func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
 		c.LocalGet(bytes)
 		c.Op(w.I32WrapI64, w.I32LtU, w.I32And)
 		c.If(w.Void)
-		off := t.local(w.I32)
+		off := t.Tmp(w.I32)
 		c.I32Const(0)
 		c.LocalSet(off)
 		c.Loop(w.Void)

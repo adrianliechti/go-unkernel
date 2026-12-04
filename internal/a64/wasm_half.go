@@ -10,15 +10,6 @@ import (
 // felem, fload and their kin load halves into locals of f64 and fbits and
 // fput round doubles to half precision.
 
-// jtmp is a scratch local of i64, another each time in one instruction.
-func (t *wtr) jtmp() uint32 {
-	if t.jln == len(t.jl) {
-		t.jl = append(t.jl, t.local(w.I64))
-	}
-	t.jln++
-	return t.jl[t.jln-1]
-}
-
 // halfLoad, halfStore and ffmaHalf are wasmfp's.
 func (t *wtr) halfLoad(push func()) uint32 { return t.fpe().HalfLoad(push) }
 func (t *wtr) halfStore(l uint32)          { t.fpe().HalfStore(l) }
@@ -27,8 +18,8 @@ func (t *wtr) ffmaHalf(c0, a, b, r uint32) { t.fpe().HalfFMA(c0, a, b, r) }
 // halfElem is halfLoad of element e of Vn.
 func (t *wtr) halfElem(n uint32, e int) uint32 {
 	return t.halfLoad(func() {
-		t.c.LocalGet(lRegs)
-		t.c.Mem(w.I32Load16U, 0, 1, vOff(n)+2*uint32(e))
+		t.C.LocalGet(lRegs)
+		t.C.Mem(w.I32Load16U, 0, 1, vOff(n)+2*uint32(e))
 	})
 }
 
@@ -36,7 +27,7 @@ func (t *wtr) halfElem(n uint32, e int) uint32 {
 // (fp1's rules): what FPCR.AHP makes the alternative format is the
 // interpreter's.
 func (t *wtr) fcvtHalf(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	op, from := inst>>15&63, inst>>22&3
 	to := map[uint32]uint32{4: 0, 5: 1, 7: 3}[op]
 	if from == 2 || from == to {
@@ -59,7 +50,7 @@ func (t *wtr) fcvtHalf(inst uint32) bool {
 	}
 	switch to {
 	case 3:
-		v := t.jtmp()
+		v := t.TmpI64()
 		t.halfStore(x)
 		c.LocalSet(v)
 		t.putV(d, 0, func() { c.LocalGet(v) }, nil)
@@ -78,7 +69,7 @@ func (t *wtr) fcvtHalf(inst uint32) bool {
 // fpConvertHalf translates FCVTN of singles to halves, to half q of Vd, and
 // FCVTL of the halves of half q of Vn to singles (convertVector's rules).
 func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, n, d := inst>>30&1, rn(inst), rd(inst)
 	if scalar {
 		return false
@@ -109,7 +100,7 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 		}
 		t.fbegin()
 		t.lanes(16, 4*int(q), 4, start, func(e int) {
-			b := t.itmp()
+			b := t.TmpI32()
 			c.LocalGet(lRegs)
 			c.Mem(w.I32Load, 0, 2, vOff(n)+4*uint32(e))
 			c.LocalSet(b)
@@ -133,7 +124,7 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 // fpReduceHalf translates FMAXV, FMINV, FMAXNMV and FMINNMV of halves
 // (reduceFP's rules): of numbers, which the result is one of, exactly.
 func (t *wtr) fpReduceHalf(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	q, a := inst>>30&1, inst>>23&1
 	if t.isa&isaFP16 == 0 {
 		return false
@@ -171,7 +162,7 @@ func (t *wtr) fpReduceHalf(inst uint32) bool {
 // infinity, a NaN, a denormal number and what overflows are the
 // interpreter's.
 func (t *wtr) bfRound(b uint32) {
-	c := &t.c
+	c := &t.C
 	c.LocalGet(b)
 	c.I32Const(0x7f800000)
 	c.Op(w.I32And)
@@ -186,7 +177,7 @@ func (t *wtr) bfRound(b uint32) {
 	c.I32Const(0)
 	c.Op(w.I32Ne, w.I32And, w.I32Or)
 	t.bail()
-	r := t.itmp()
+	r := t.TmpI32()
 	c.LocalGet(b)
 	c.I32Const(0x7fff)
 	c.Op(w.I32Add)
@@ -215,12 +206,12 @@ func (t *wtr) bfRound(b uint32) {
 
 // bfcvt translates BFCVT, a single to BFloat16.
 func (t *wtr) bfcvt(inst uint32) bool {
-	c := &t.c
+	c := &t.C
 	if inst>>22&3 != 1 || inst>>31 != 0 || t.isa&isaBF16 == 0 {
 		return false
 	}
 	t.fbegin()
-	b, v := t.itmp(), t.jtmp()
+	b, v := t.TmpI32(), t.TmpI64()
 	c.LocalGet(lRegs)
 	c.Mem(w.I32Load, 0, 2, vOff(rn(inst)))
 	c.LocalSet(b)
@@ -234,7 +225,7 @@ func (t *wtr) bfcvt(inst uint32) bool {
 // element: singles plus products of halves, which a single has exactly,
 // rounded once.
 func (t *wtr) fmlal(inst uint32, byElem bool) bool {
-	c := &t.c
+	c := &t.C
 	if t.isa&isaFHM == 0 || inst>>22&1 != 0 {
 		return false
 	}

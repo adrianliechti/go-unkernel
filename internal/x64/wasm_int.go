@@ -20,7 +20,7 @@ func (t *xwtr) nop() (ok, end bool) {
 
 // mov translates MOV between general registers, memory and constants.
 func (t *xwtr) mov() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	_, a, b, n := t.args()
 	for _, arg := range i.Args[:2] {
@@ -74,7 +74,7 @@ func (t *xwtr) movExtend() (ok, end bool) {
 
 // lea translates LEA.
 func (t *xwtr) lea() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	_, a, b, n := t.args()
 	m, ok := b.(x.Mem)
 	if !ok || !t.address(m, false) {
@@ -87,7 +87,7 @@ func (t *xwtr) lea() (ok, end bool) {
 // alu translates ADD, SUB, CMP, AND, OR, XOR and TEST, whose flags are
 // kept as their operands.
 func (t *xwtr) alu() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	op, a, b, n := t.args()
 	write := op != x.CMP && op != x.TEST
 	access := wasmjit.Load
@@ -134,7 +134,7 @@ func (t *xwtr) alu() (ok, end bool) {
 
 // unary translates INC, DEC, NEG and NOT.
 func (t *xwtr) unary() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	op, a, _, n := t.args()
 	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
@@ -216,7 +216,7 @@ func (t *xwtr) widenA() (ok, end bool) {
 
 // widenAD translates CWD, CDQ and CQO.
 func (t *xwtr) widenAD() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	op, _, _, _ := t.args()
 	regs := map[x.Op][2]x.Reg{x.CWD: {x.AX, x.DX}, x.CDQ: {x.EAX, x.EDX}, x.CQO: {x.RAX, x.RDX}}[op]
 	_, w2, _ := regInfo(regs[0])
@@ -244,7 +244,7 @@ func (t *xwtr) shiftDouble() (ok, end bool) {
 
 // xchg translates XCHG, of registers or with memory.
 func (t *xwtr) xchg() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	_, a, b, n := t.args()
 	ra, oka := a.(x.Reg)
 	rb, okb := b.(x.Reg)
@@ -269,7 +269,7 @@ func (t *xwtr) xchg() (ok, end bool) {
 
 // cmov translates CMOVcc.
 func (t *xwtr) cmov() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	op, a, b, n := t.args()
 	cc, _ := ccOf(op)
 	src, ok := t.operand(b, n, wasmjit.Load)
@@ -292,7 +292,7 @@ func (t *xwtr) cmov() (ok, end bool) {
 
 // setcc translates SETcc.
 func (t *xwtr) setcc() (ok, end bool) {
-	c := &t.c
+	c := &t.C
 	op, a, _, _ := t.args()
 	cc, _ := ccOf(op)
 	dst, ok := t.operand(a, 1, wasmjit.Store)
@@ -306,7 +306,7 @@ func (t *xwtr) setcc() (ok, end bool) {
 // shift translates SHL, SHR and SAR by a constant less than the operand's
 // width.
 func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
-	c := &t.c
+	c := &t.C
 	imm, ok := b.(x.Imm)
 	if !ok {
 		return false
@@ -407,7 +407,7 @@ func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
 
 // imul translates IMUL of two and three operands: only CF and OF change.
 func (t *xwtr) imul(n int) bool {
-	c := &t.c
+	c := &t.C
 	args := t.inst.Args
 	if args[1] == nil {
 		return false
@@ -512,7 +512,7 @@ func (t *xwtr) imul(n int) bool {
 // umulh pushes the high 64 bits of the unsigned product of locals a and b,
 // using t3 and fz.
 func (t *xwtr) umulh(a, b uint32) {
-	c := &t.c
+	c := &t.C
 	const m = 0xffffffff
 	half := func(l uint32, hi bool) {
 		c.LocalGet(l)
@@ -550,7 +550,7 @@ func (t *xwtr) umulh(a, b uint32) {
 
 // shiftCL translates SHL, SHR and SAR by CL.
 func (t *xwtr) shiftCL(op x.Op, a x.Arg, n int) bool {
-	c := &t.c
+	c := &t.C
 	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
 		return false
@@ -654,7 +654,7 @@ func (t *xwtr) shiftCL(op x.Op, a x.Arg, n int) bool {
 // bswap translates BSWAP of four and eight bytes.
 func (t *xwtr) bswap() bool {
 	_, a, _, _ := t.args()
-	c := &t.c
+	c := &t.C
 	r, isReg := a.(x.Reg)
 	if !isReg {
 		return false
@@ -701,7 +701,7 @@ func (t *xwtr) bswap() bool {
 // only a source that is not changes the destination.
 func (t *xwtr) bitScan() bool {
 	op, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	r, isReg := a.(x.Reg)
 	if !isReg {
 		return false
@@ -749,7 +749,7 @@ func (t *xwtr) bitScan() bool {
 // mul1 translates MUL and IMUL of one operand: RDX:RAX (or AX) is RAX
 // times it.
 func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
-	c := &t.c
+	c := &t.C
 	src, ok := t.operand(a, n, wasmjit.Load)
 	if !ok {
 		return false
@@ -831,7 +831,7 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 // with a constant bit: CF is the bit.
 func (t *xwtr) bitTest() bool {
 	op, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	access := wasmjit.Modify
 	if op == x.BT {
 		access = wasmjit.Load
@@ -894,7 +894,7 @@ func (t *xwtr) bitTest() bool {
 // addFlags does, with the carry in.
 func (t *xwtr) carryArith() bool {
 	op, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
 		return false
@@ -964,7 +964,7 @@ func (t *xwtr) carryArith() bool {
 // that RAX alone does not have, are the interpreter's.
 func (t *xwtr) div() bool {
 	op, a, _, n := t.args()
-	c := &t.c
+	c := &t.C
 	src, ok := t.operand(a, n, wasmjit.Load)
 	if !ok {
 		return false
@@ -1068,7 +1068,7 @@ func (t *xwtr) div() bool {
 // xchgMem translates XCHG of a register and memory. The guest has one
 // processor, so the lock it implies is nothing here.
 func (t *xwtr) xchgMem(a, b x.Arg, n int) bool {
-	c := &t.c
+	c := &t.C
 	r, ok := b.(x.Reg)
 	m := a
 	if !ok {
@@ -1095,7 +1095,7 @@ func (t *xwtr) xchgMem(a, b x.Arg, n int) bool {
 // what was in before; the flags of the sum.
 func (t *xwtr) xadd() bool {
 	_, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
 		return false
@@ -1127,7 +1127,7 @@ func (t *xwtr) xadd() bool {
 // with either way.
 func (t *xwtr) cmpxchg() bool {
 	_, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	dst, ok := t.operand(a, n, wasmjit.Modify)
 	if !ok {
 		return false
@@ -1182,7 +1182,7 @@ func (t *xwtr) cmpxchg() bool {
 // bitTestMem translates BT, BTS, BTR and BTC of memory by a register: the
 // bit may be in an operand before or after the one the address names.
 func (t *xwtr) bitTestMem(op x.Op, m x.Mem, r x.Reg, n int, access int) bool {
-	c := &t.c
+	c := &t.C
 	if _, rn, _ := regInfo(r); rn != n {
 		return false
 	}
@@ -1253,8 +1253,8 @@ func (t *xwtr) count(a x.Arg, n int) (int64, bool, bool) {
 			return 0, false, false
 		}
 		t.readReg(x.CL)
-		t.c.I64Const(m)
-		t.c.Op(w.I64And)
+		t.C.I64Const(m)
+		t.C.Op(w.I64And)
 		return 0, false, true
 	}
 	return 0, false, false
@@ -1262,7 +1262,7 @@ func (t *xwtr) count(a x.Arg, n int) (int64, bool, bool) {
 
 // rotShift translates ROL, ROR, RCL, RCR, SHLD and SHRD.
 func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
-	c := &t.c
+	c := &t.C
 	dst, ok := t.operand(dstA, n, wasmjit.Modify)
 	if !ok {
 		return false
@@ -1491,7 +1491,7 @@ func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
 // bitCount translates POPCNT, LZCNT and TZCNT.
 func (t *xwtr) bitCount() bool {
 	op, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	need := map[x.Op]uint64{x.POPCNT: isaPOPCNT, x.LZCNT: isaLZCNT, x.TZCNT: isaBMI1}[op]
 	if t.cpu == nil || t.cpu.isa&need == 0 || n == 1 {
 		return false
@@ -1541,7 +1541,7 @@ func (t *xwtr) bitCount() bool {
 
 // byteSwap pushes the low n bytes of the i64 in local l, reversed.
 func (t *xwtr) byteSwap(l uint32, n int) {
-	c := &t.c
+	c := &t.C
 	switch n {
 	case 2:
 		c.LocalGet(l)
@@ -1587,7 +1587,7 @@ func (t *xwtr) byteSwap(l uint32, n int) {
 // movbe translates MOVBE.
 func (t *xwtr) movbe() bool {
 	_, a, b, n := t.args()
-	c := &t.c
+	c := &t.C
 	if t.cpu == nil || t.cpu.isa&isaMOVBE == 0 || n == 1 {
 		return false
 	}
@@ -1609,7 +1609,7 @@ func (t *xwtr) movbe() bool {
 // flagOp translates CLC, STC, CMC, CLD, STD, LAHF and SAHF.
 func (t *xwtr) flagOp() bool {
 	op := t.inst.Op
-	c := &t.c
+	c := &t.C
 	switch op {
 	case x.CLC, x.STC:
 		t.setFlagsTo(^uint64(cf), func() { c.I64Const(int64(map[x.Op]uint64{x.CLC: 0, x.STC: cf}[op])) })
@@ -1661,7 +1661,7 @@ func (t *xwtr) flagOp() bool {
 // bmi translates the instructions of BMI1 and BMI2 (bmi.go).
 func (t *xwtr) bmi() bool {
 	op := t.inst.Op
-	c := &t.c
+	c := &t.C
 	i := &t.inst
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
 	n := t.width(a)
@@ -1864,9 +1864,9 @@ func (t *xwtr) bmi() bool {
 		c.Op(w.I64And)
 		if op == opRORX && n == 4 {
 			c.Op(w.I32WrapI64)
-			c.LocalSet(t.e)
+			c.LocalSet(t.E)
 			c.Op(w.I32WrapI64)
-			c.LocalGet(t.e)
+			c.LocalGet(t.E)
 			c.Op(w.I32Rotr, w.I64ExtendI32U)
 		} else {
 			c.Op(map[x.Op]byte{opRORX: w.I64Rotr, opSARX: w.I64ShrS, opSHLX: w.I64Shl, opSHRX: w.I64ShrU}[op])
@@ -1892,7 +1892,7 @@ func (t *xwtr) bmi() bool {
 // crc32 translates CRC32 (CRC-32C), bit by bit.
 func (t *xwtr) crc32() bool {
 	_, a, b, _ := t.args()
-	c := &t.c
+	c := &t.C
 	if t.cpu == nil || t.cpu.isa&isaSSE42 == 0 {
 		return false
 	}
@@ -1935,7 +1935,7 @@ func (t *xwtr) crc32() bool {
 // interpreter raises #GP.
 func (t *xwtr) cmpxchg16b() bool {
 	a := t.inst.Args[0]
-	c := &t.c
+	c := &t.C
 	m, isMem := a.(x.Mem)
 	if !isMem || t.cpu == nil || t.cpu.isa&isaCX16 == 0 || !t.address(m, true) {
 		return false
@@ -1954,7 +1954,7 @@ func (t *xwtr) cmpxchg16b() bool {
 	}
 	c.LocalGet(t.va)
 	t.lookup(16, wasmjit.Modify)
-	h := t.local(w.I32)
+	h := t.Tmp(w.I32)
 	c.LocalGet(t.h)
 	c.LocalSet(h)
 	lo, hi, match := t.t0, t.t1, t.newI64()
@@ -1995,7 +1995,7 @@ func (t *xwtr) cmpxchg16b() bool {
 // which then goes to EDX:EAX.
 func (t *xwtr) cmpxchg8b() bool {
 	a := t.inst.Args[0]
-	c := &t.c
+	c := &t.C
 	m, isMem := a.(x.Mem)
 	if !isMem || !t.address(m, true) {
 		return false
