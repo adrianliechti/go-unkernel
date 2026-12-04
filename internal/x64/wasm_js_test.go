@@ -198,6 +198,11 @@ var xtTotal, xtInterpreted, xtCompares uint64
 
 func xcompare(t *testing.T, name string, image []byte, slice uint64) *xjsGuest {
 	t.Helper()
+	defer func() {
+		if e := recover(); e != nil {
+			t.Fatalf("%s: %v", name, e)
+		}
+	}()
 	if xtCompares++; xtCompares%16 == 0 {
 		runtime.GC()
 	}
@@ -315,7 +320,7 @@ func (a *xasm) alu() {
 	if w == 1 {
 		op8 = 1
 	}
-	switch r.Intn(12) {
+	switch r.Intn(20) {
 	case 0, 1: // ADD OR ADC SBB AND SUB XOR CMP r/m, r
 		code := []byte{0, 0x08, 0x20, 0x28, 0x30, 0x38, 0x10, 0x18}[n%8]
 		a.rr(w, []byte{code + 1 - op8}, a.any(), a.dst())
@@ -386,6 +391,80 @@ func (a *xasm) alu() {
 	case 10: // CBW CWDE CDQE CWD CDQ CQO
 		ops := [][]byte{{0x66, 0x98}, {0x98}, {0x48, 0x98}, {0x66, 0x99}, {0x99}, {0x48, 0x99}}
 		a.b = append(a.b, ops[r.Intn(len(ops))]...)
+	case 12: // shifts by CL
+		a.rr(w, []byte{0xd3 - op8}, []int{4, 5, 7}[r.Intn(3)], a.dst())
+	case 13: // BSWAP, BSF, BSR
+		switch r.Intn(3) {
+		case 0:
+			d := a.dst()
+			rex := byte(0x40) | byte(d>>3)
+			if r.Intn(2) == 0 {
+				rex |= 8
+			}
+			a.b = append(a.b, rex, 0xc8+byte(d&7))
+		default:
+			if w == 1 {
+				w = 4
+			}
+			a.rr(w, []byte{0x0f, 0xbc + byte(r.Intn(2))}, a.dst(), a.any())
+		}
+	case 14: // MUL, IMUL of one operand
+		if w == 2 || w == 1 {
+			w = []int{1, 4, 8}[r.Intn(3)]
+		}
+		op := []byte{0xf7}
+		if w == 1 {
+			op = []byte{0xf6}
+		}
+		a.rr(w, op, 4+r.Intn(2), a.any())
+	case 15: // BT, BTS, BTR, BTC of a register, by a register or a constant
+		if w == 1 {
+			w = 8
+		}
+		ext := r.Intn(4)
+		if r.Intn(2) == 0 {
+			a.rr(w, []byte{0x0f, 0xa3 + byte(ext)*8}, a.any(), a.dst())
+		} else {
+			a.rr(w, []byte{0x0f, 0xba}, 4+ext, a.dst())
+			a.b = append(a.b, byte(r.Intn(256)))
+		}
+	case 16, 17: // SSE moves, logic and byte compares between registers
+		x1, x2 := r.Intn(16), r.Intn(16)
+		ops := [][]byte{{0x0f, 0x10}, {0xf3, 0x0f, 0x6f}, {0x66, 0x0f, 0x6f}, {0x66, 0x0f, 0xef}, {0x0f, 0x57}, {0x66, 0x0f, 0xdb},
+			{0x66, 0x0f, 0xeb}, {0x66, 0x0f, 0xdf}, {0x66, 0x0f, 0x74}, {0x66, 0x0f, 0x75}, {0x66, 0x0f, 0x76}, {0xf3, 0x0f, 0x7e},
+			{0xf3, 0x0f, 0x10}, {0xf2, 0x0f, 0x10}, {0x66, 0x0f, 0x38, 0x00}}
+		op := ops[r.Intn(len(ops))]
+		pre, rest := op[:0], op
+		if op[0] == 0x66 || op[0] == 0xf3 || op[0] == 0xf2 {
+			pre, rest = op[:1], op[1:]
+		}
+		a.b = append(a.b, pre...)
+		if x1 >= 8 || x2 >= 8 {
+			a.b = append(a.b, 0x40|byte(x1>>3)<<2|byte(x2>>3))
+		}
+		a.b = append(a.b, rest...)
+		a.b = append(a.b, 0xc0|byte(x1&7)<<3|byte(x2&7))
+	case 18: // MOVD, MOVQ between general and XMM registers; PMOVMSKB
+		xr, g := r.Intn(16), a.dst()
+		wide := byte(0)
+		if r.Intn(2) == 0 {
+			wide = 8
+		}
+		code := []byte{0x6e, 0x7e, 0xd7}[r.Intn(3)]
+		reg, rm := xr, g
+		if code == 0xd7 {
+			reg, rm, wide = g, xr, 0
+		}
+		a.b = append(a.b, 0x66, 0x40|wide|byte(reg>>3)<<2|byte(rm>>3), 0x0f, code, 0xc0|byte(reg&7)<<3|byte(rm&7))
+	case 19: // VMOVDQU, VMOVDQA between registers, VZEROUPPER
+		if r.Intn(4) == 0 {
+			a.b = append(a.b, 0xc5, 0xf8, 0x77)
+			break
+		}
+		y1, y2 := r.Intn(8), r.Intn(8)
+		pp := []byte{1, 2}[r.Intn(2)] // 66: VMOVDQA, F3: VMOVDQU
+		l := byte(r.Intn(2)) << 2
+		a.b = append(a.b, 0xc5, 0xf8|l|pp, 0x6f, 0xc0|byte(y1)<<3|byte(y2))
 	case 11: // XCHG r, r; LEA
 		if r.Intn(2) == 0 {
 			a.rr(8, []byte{0x87}, a.dst(), a.dst())
@@ -404,7 +483,7 @@ func (a *xasm) mem() {
 		op8 = 1
 	}
 	seg := r.Intn(8) == 0
-	switch r.Intn(7) {
+	switch r.Intn(8) {
 	case 0: // MOV r, m
 		a.rm(w, []byte{0x8b - op8}, a.dst(), seg)
 	case 1: // MOV m, r
@@ -432,6 +511,29 @@ func (a *xasm) mem() {
 			a.b = append(a.b, 0x41)
 		}
 		a.b = append(a.b, 0x58+byte(d&7))
+	case 7: // SSE and AVX loads and stores, aligned or not
+		x1 := r.Intn(8)
+		switch r.Intn(6) {
+		case 0:
+			a.rm(4, []byte{0x0f, 0x10 + byte(r.Intn(2))}, x1, seg) // MOVUPS
+		case 1:
+			a.b = append(a.b, 0x66)
+			a.rm(4, []byte{0x0f, []byte{0x6f, 0x7f}[r.Intn(2)]}, x1, seg) // MOVDQA
+		case 2:
+			a.b = append(a.b, 0xf3)
+			a.rm(4, []byte{0x0f, []byte{0x6f, 0x7f, 0x7e}[r.Intn(3)]}, x1, seg) // MOVDQU, MOVQ
+		case 3:
+			a.b = append(a.b, 0x66)
+			a.rm(4, []byte{0x0f, []byte{0xd6, 0x6e, 0x7e, 0xef}[r.Intn(4)]}, x1, seg) // MOVQ, MOVD, PXOR
+		case 4:
+			a.b = append(a.b, []byte{0xf3, 0xf2}[r.Intn(2)])
+			a.rm(4, []byte{0x0f, 0x10 + byte(r.Intn(2))}, x1, seg) // MOVSS, MOVSD
+		default: // VMOVDQU, VMOVDQA of 128 or 256 bits
+			pp := []byte{1, 2}[r.Intn(2)]
+			l := byte(r.Intn(2)) << 2
+			a.b = append(a.b, 0xc5, 0xf8|l|pp)
+			a.b = append(a.b, []byte{0x6f, 0x7f}[r.Intn(2)], 0x43|byte(x1)<<3, byte(r.Intn(256)-128))
+		}
 	case 6: // MOV r, [rip + disp32], into the code
 		d := a.dst()
 		a.b = append(a.b, 0x48|byte(d>>3)<<2, 0x8b, 0x05|byte(d&7)<<3)
@@ -468,6 +570,9 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 	le.PutUint64(m.ram[xtRegs+xrRIP:], xtCode)
 	le.PutUint64(m.ram[xtRegs+xrFlags:], 0x202|uint64(r.Intn(1<<12))&xArith)
 	le.PutUint64(m.ram[xtRegs+xrFS:], xtData+0x400)
+	le.PutUint64(m.ram[xtRegs+xrXCR0:], 7)
+	le.PutUint32(m.ram[xtRegs+284:], 0x1f80) // MXCSR
+	r.Read(m.ram[xtRegs+xrYMM:][:512])
 	r.Read(m.ram[m.phys(xtData):][:4096])
 	r.Read(m.ram[m.phys(xtData+0x1000):][:4096])
 	return m.ram
@@ -584,4 +689,36 @@ func BenchmarkWasmLoopX86(b *testing.B) {
 			newXJSGuest(b, m.ram).run(xtBudget)
 		}
 	})
+}
+
+// TestWasmValidAnyBytes has WebAssembly validate what the translator makes
+// of random bytes, at every offset of a page.
+func TestWasmValidAnyBytes(t *testing.T) {
+	r := rand.New(rand.NewSource(6))
+	page := make([]byte, 4096)
+	cpu := New(nil, nil)
+	module := js.Global().Get("WebAssembly").Get("Module")
+	for range 2 {
+		r.Read(page)
+		var funcs []wasmjit.Func
+		for off := range uint64(4096) {
+			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
+				funcs = append(funcs, f)
+			}
+			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {
+				b := wasmjit.Module(funcs)
+				a := js.Global().Get("Uint8Array").New(len(b))
+				js.CopyBytesToJS(a, b)
+				func() {
+					defer func() {
+						if e := recover(); e != nil {
+							t.Fatalf("near offset %d: %v", off, e)
+						}
+					}()
+					module.New(a)
+				}()
+				funcs = funcs[:0]
+			}
+		}
+	}
 }

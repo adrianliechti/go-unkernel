@@ -336,6 +336,27 @@ const (
 func (c *Code) V128Load(mem, off uint32)  { c.b = append(c.b, 0xfd); c.Mem(0, mem, 0, off) }
 func (c *Code) V128Store(mem, off uint32) { c.b = append(c.b, 0xfd); c.Mem(11, mem, 0, off) }
 
+// SIMD emits the SIMD instruction op (after the 0xfd prefix), which has no
+// immediates.
+func (c *Code) SIMD(op uint32) { c.b = append(c.b, 0xfd); c.u32(op) }
+
+// V128Const pushes the vector of the 16 bytes v.
+func (c *Code) V128Const(v [16]byte) { c.b = append(c.b, 0xfd, 12); c.b = append(c.b, v[:]...) }
+
+// SIMD instructions.
+const (
+	I8x16Swizzle = 14
+	I8x16Eq      = 35
+	I16x8Eq      = 45
+	I32x4Eq      = 55
+	V128Not      = 77
+	V128And      = 78
+	V128AndNot   = 79
+	V128Or       = 80
+	V128Xor      = 81
+	I8x16Bitmask = 100
+)
+
 // MemoryFill fills memory mem: destination, value and length are on the
 // stack.
 func (c *Code) MemoryFill(mem uint32) { c.b = append(c.b, 0xfc); c.u32(11); c.u32(mem) }

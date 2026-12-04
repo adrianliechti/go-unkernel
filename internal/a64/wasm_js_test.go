@@ -720,3 +720,40 @@ func BenchmarkWasmTightLoop(b *testing.B) {
 		}
 	})
 }
+
+// TestWasmValidAnyWord has WebAssembly validate what the translator makes
+// of random words, at every offset of a page.
+func TestWasmValidAnyWord(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	page := make([]byte, 4096)
+	module := js.Global().Get("WebAssembly").Get("Module")
+	for round := range 4 {
+		for i := range 1024 {
+			w := r.Uint32()
+			if round%2 == 1 {
+				w = aluWord(r) // instructions that are allocated, mostly
+			}
+			le.PutUint32(page[4*i:], w)
+		}
+		var funcs []wasmjit.Func
+		for off := uint64(0); off < 4096; off += 4 {
+			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
+				funcs = append(funcs, f)
+			}
+			if len(funcs) == 64 || off == 4092 && len(funcs) > 0 {
+				b := wasmjit.Module(funcs)
+				a := js.Global().Get("Uint8Array").New(len(b))
+				js.CopyBytesToJS(a, b)
+				func() {
+					defer func() {
+						if e := recover(); e != nil {
+							t.Fatalf("near offset %d: %v", off, e)
+						}
+					}()
+					module.New(a)
+				}()
+				funcs = funcs[:0]
+			}
+		}
+	}
+}

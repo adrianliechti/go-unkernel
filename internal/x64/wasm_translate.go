@@ -953,9 +953,25 @@ func (t *xwtr) one() (ok, end bool) {
 		dst.set(func() { c.LocalGet(t.fr) })
 		return true, false
 	case x.SHL, x.SHR, x.SAR:
+		if b == x.CL {
+			return t.shiftCL(op, a, n), false
+		}
 		return t.shift(op, a, b, n), false
 	case x.IMUL:
+		if i.Args[1] == nil {
+			return t.mul1(op, a, n), false
+		}
 		return t.imul(n), false
+	case x.MUL:
+		return t.mul1(op, a, n), false
+	case x.BSWAP:
+		return t.bswap(a), false
+	case x.BSF, x.BSR:
+		return t.bitScan(op, a, b, n), false
+	case x.BT, x.BTS, x.BTR, x.BTC:
+		return t.bitTest(op, a, b, n), false
+	case x.ADC, x.SBB:
+		return t.carryArith(op, a, b, n), false
 	case x.CBW, x.CWDE, x.CDQE:
 		regs := map[x.Op][2]x.Reg{x.CBW: {x.AL, x.AX}, x.CWDE: {x.AX, x.EAX}, x.CDQE: {x.EAX, x.RAX}}[op]
 		_, from, _ := regInfo(regs[0])
@@ -1113,6 +1129,9 @@ func (t *xwtr) one() (ok, end bool) {
 		t.target(next)
 		t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultSyscall)
 		return true, true
+	}
+	if t.sse() || t.avx() {
+		return true, false
 	}
 	switch op := i.Op; {
 	case op >= x.CMOVA && op <= x.CMOVS:
