@@ -73,6 +73,46 @@ type machine struct {
 	hookAt  int  // the stub that asks the host with the hook in X16
 	far     bool // a branch did not reach
 	unknown byte // an instruction without a translation
+	// Where the code branches to trapAt and calls hookAt: linkStubs
+	// writes how far those are, once the code is where it stays (join).
+	traps, hooks []int
+}
+
+// grow makes room for the code of n bytes of function bodies. The room is
+// memory that nothing has written to: the code is the first to touch it.
+func (m *machine) grow(n int) {
+	if room := len(m.w) + n/2; room > cap(m.w) {
+		m.w = append(make([]uint32, 0, room), m.w...)
+	}
+}
+
+// join appends the code of o, which was made on its own, and returns where
+// it starts.
+func (m *machine) join(o *machine) int {
+	base := len(m.w)
+	m.w = append(m.w, o.w...)
+	for _, at := range o.traps {
+		m.traps = append(m.traps, base+at)
+	}
+	for _, at := range o.hooks {
+		m.hooks = append(m.hooks, base+at)
+	}
+	m.far = m.far || o.far
+	if m.unknown == 0 {
+		m.unknown = o.unknown
+	}
+	return base
+}
+
+// linkStubs makes the branches to the trap stub and the calls of the hook
+// stub reach them.
+func (m *machine) linkStubs() {
+	for _, at := range m.traps {
+		m.link(at, m.trapAt)
+	}
+	for _, at := range m.hooks {
+		m.link(at, m.hookAt)
+	}
 }
 
 func (m *machine) emit(w uint32) { m.w = append(m.w, w) }
@@ -305,7 +345,8 @@ func (m *machine) indirect(x reg, typeID uint32, at int32) {
 
 func (m *machine) trap(code int) {
 	m.emit(0xd2800010 | uint32(code)<<5) // mov x16, #code
-	m.emit(0x14000000 | uint32(m.trapAt-m.pos())&0x3ffffff)
+	m.traps = append(m.traps, m.pos())
+	m.emit(0x14000000)
 }
 
 func (m *machine) trapIf(cc cond, code int) {
@@ -643,7 +684,8 @@ func (m *machine) hook(h Hook, ft *FuncType) {
 	}
 	m.emit(0xa9bf7bfd) // stp x29, x30, [sp, #-16]!
 	m.emit(0xd2800010 | uint32(h.ID)<<5)
-	m.emit(0x94000000 | uint32(m.hookAt-m.pos())&0x3ffffff)
+	m.hooks = append(m.hooks, m.pos())
+	m.emit(0x94000000)
 	m.emit(0xa8c17bfd) // ldp x29, x30, [sp], #16
 	if h.CanReturn {
 		m.ctx(true, tmpReg, ctxExitArg, I64)

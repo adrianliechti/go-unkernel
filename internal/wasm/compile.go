@@ -4,9 +4,13 @@ package wasm
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/bits"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 // The compiler makes one pass over a function. It keeps the values of the
@@ -141,6 +145,115 @@ type compiler struct {
 	dead   bool
 	weight []uint32
 	err    error
+}
+
+// newCompiler makes a compiler for the module.
+func newCompiler(m *Module) *compiler {
+	c := &compiler{m: m, hooks: map[int]Hook{}}
+	// Types with the same signature share a number, which is what an
+	// indirect call compares.
+	for i, t := range m.Types {
+		id := uint32(i)
+		for j := range i {
+			if m.Types[j].equal(t) {
+				id = c.typeIDs[j]
+				break
+			}
+		}
+		c.typeIDs = append(c.typeIDs, id)
+	}
+	return c
+}
+
+// pieceBytes is how many bytes of function bodies a piece of the module
+// has, about: the functions of a piece are compiled together, apart from
+// the other pieces'.
+const pieceBytes = 64 << 10
+
+// module compiles the module: the machine's own routines, and then the
+// functions, whose calls of each other are linked at the end.
+//
+// A function's code does not depend on where it is, but for those calls
+// and for what it reaches of the machine's routines, so the functions are
+// compiled several at a time: in pieces of consecutive functions, each by a
+// compiler of its own, whose code is joined in the functions' order. The
+// code is the same however many compile at a time.
+func (c *compiler) module() (st stubs, err error) {
+	m := c.m
+	st = c.preamble(m.ImportedFuncs)
+	c.starts = append(c.starts, st.imports...)
+
+	type piece struct {
+		from, to, size int
+		c              *compiler
+	}
+	var pieces []piece
+	for fn := m.ImportedFuncs; fn < len(m.Funcs); {
+		p := piece{from: fn}
+		for fn < len(m.Funcs) && (p.size == 0 || p.size < pieceBytes) {
+			p.size += len(m.Codes[fn-m.ImportedFuncs].Body)
+			fn++
+		}
+		p.to = fn
+		pieces = append(pieces, p)
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), len(pieces)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				k := int(next.Add(1)) - 1
+				if k >= len(pieces) {
+					return
+				}
+				p := &pieces[k]
+				w := &compiler{m: m, typeIDs: c.typeIDs, hooks: c.hooks}
+				w.grow(p.size)
+				for fn := p.from; fn < p.to && w.err == nil; fn++ {
+					w.starts = append(w.starts, w.pos())
+					w.function(fn)
+				}
+				p.c = w
+			}
+		}()
+	}
+	wg.Wait()
+	total := 0
+	for _, p := range pieces {
+		total += p.size
+	}
+	c.grow(total)
+	for k := range pieces {
+		w := pieces[k].c
+		pieces[k].c = nil
+		if w.err != nil {
+			return st, w.err
+		}
+		base := c.join(&w.machine)
+		for _, s := range w.starts {
+			c.starts = append(c.starts, base+s)
+		}
+		for _, f := range w.calls {
+			c.calls = append(c.calls, callFix{base + f.pos, f.target})
+		}
+	}
+	if p := c.problem(); p != "" {
+		return st, errors.New("wasm: " + p)
+	}
+	for _, f := range c.calls {
+		switch f.target {
+		case stubCopy:
+			c.link(f.pos, st.copy)
+		case stubFill:
+			c.link(f.pos, st.fill)
+		default:
+			c.link(f.pos, c.starts[f.target])
+		}
+	}
+	c.linkStubs()
+	return st, nil
 }
 
 func (c *compiler) fail(format string, args ...any) {

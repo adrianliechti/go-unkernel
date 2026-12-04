@@ -140,7 +140,7 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 ### The kernel compiler
 
-`Run` compiles the kernel module to host machine code in one pass when it starts, and every run gets its own kernel instance.
+`Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, and every run gets its own kernel instance.
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
 - Kernel memory is 3 GiB at the start of an 8 GiB address-space reservation. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.

@@ -67,6 +67,45 @@ type machine struct {
 	trapAt  int
 	hookAt  int
 	unknown byte
+	// Where the code jumps to trapAt and calls hookAt: linkStubs writes
+	// how far those are, once the code is where it stays (join).
+	traps, hooks []int
+}
+
+// grow makes room for the code of n bytes of function bodies. The room is
+// memory that nothing has written to: the code is the first to touch it.
+func (m *machine) grow(n int) {
+	if room := len(m.b) + 2*n; room > cap(m.b) {
+		m.b = append(make([]byte, 0, room), m.b...)
+	}
+}
+
+// join appends the code of o, which was made on its own, and returns where
+// it starts.
+func (m *machine) join(o *machine) int {
+	base := len(m.b)
+	m.b = append(m.b, o.b...)
+	for _, at := range o.traps {
+		m.traps = append(m.traps, base+at)
+	}
+	for _, at := range o.hooks {
+		m.hooks = append(m.hooks, base+at)
+	}
+	if m.unknown == 0 {
+		m.unknown = o.unknown
+	}
+	return base
+}
+
+// linkStubs makes the jumps to the trap stub and the calls of the hook
+// stub reach them.
+func (m *machine) linkStubs() {
+	for _, at := range m.traps {
+		m.link(at, m.trapAt)
+	}
+	for _, at := range m.hooks {
+		m.link(at, m.hookAt)
+	}
 }
 
 func (m *machine) pos() int        { return len(m.b) }
@@ -116,7 +155,9 @@ func (m *machine) ins(pre byte, w bool, reg uint8, rm opnd, byteRegs bool, op ..
 	if rex != 0x40 || byteRegs && (reg >= 4 || !rm.mem && rm.reg >= 4) {
 		m.b = append(m.b, rex)
 	}
-	m.b = append(m.b, op...)
+	for _, o := range op {
+		m.b = append(m.b, o)
+	}
 	reg &= 7
 	if !rm.mem {
 		m.b = append(m.b, 0xc0|reg<<3|rm.reg&7)
@@ -374,7 +415,8 @@ func (m *machine) trap(code int) {
 	m.raw(0xb8)
 	m.imm32(int32(code)) // mov eax, code
 	m.raw(0xe9)
-	m.imm32(int32(m.trapAt - m.pos() - 4))
+	m.traps = append(m.traps, m.pos())
+	m.imm32(0)
 }
 
 func (m *machine) trapIf(cc cond, code int) {
@@ -755,7 +797,8 @@ func (m *machine) hook(h Hook, ft *FuncType) {
 	m.raw(0xb8)
 	m.imm32(int32(h.ID))
 	m.raw(0xe8)
-	m.imm32(int32(m.hookAt - m.pos() - 4))
+	m.hooks = append(m.hooks, m.pos())
+	m.imm32(0)
 	if h.CanReturn {
 		m.aluImm(xCmp, true, ctxWord(ctxExitArg), 0)
 		m.raw(0x74, 0) // je over the answer

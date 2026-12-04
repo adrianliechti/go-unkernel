@@ -110,19 +110,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	} else if inst.stack < 0 {
 		return nil, errors.New("wasm: negative task stack size")
 	}
-	c := &compiler{m: m, hooks: map[int]Hook{}}
-	// Types with the same signature share a number, which is what an
-	// indirect call compares.
-	for i, t := range m.Types {
-		id := uint32(i)
-		for j := range i {
-			if m.Types[j].equal(t) {
-				id = c.typeIDs[j]
-				break
-			}
-		}
-		c.typeIDs = append(c.typeIDs, id)
-	}
+	c := newCompiler(m)
 	for name, h := range o.Hooks {
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {
@@ -145,26 +133,9 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		inst.host = append(inst.host, h)
 	}
 
-	st := c.preamble(m.ImportedFuncs)
-	c.starts = append(c.starts, st.imports...)
-	for fn := m.ImportedFuncs; fn < len(m.Funcs); fn++ {
-		c.starts = append(c.starts, c.pos())
-		if c.function(fn); c.err != nil {
-			return nil, c.err
-		}
-	}
-	if p := c.problem(); p != "" {
-		return nil, errors.New("wasm: " + p)
-	}
-	for _, f := range c.calls {
-		switch f.target {
-		case stubCopy:
-			c.link(f.pos, st.copy)
-		case stubFill:
-			c.link(f.pos, st.fill)
-		default:
-			c.link(f.pos, c.starts[f.target])
-		}
+	st, err := c.module()
+	if err != nil {
+		return nil, err
 	}
 	code, unit := c.bytes()
 	mapped, err := jitmem.Map((len(code) + 1<<16) &^ (1<<16 - 1))
