@@ -1119,3 +1119,154 @@ func (t *xwtr) repeat(k, n int, rsi, rdi, rcx, rax, dfl uint32) {
 	c.End()
 	c.End()
 }
+
+// cmpxchg8b translates CMPXCHG8B as the interpreter runs it: the quadword
+// is written in any case, with ECX:EBX if it is EDX:EAX, or with itself,
+// which then goes to EDX:EAX.
+func (t *xwtr) cmpxchg8b(a x.Arg) bool {
+	c := &t.c
+	m, isMem := a.(x.Mem)
+	if !isMem || !t.address(m, true) {
+		return false
+	}
+	c.LocalSet(t.va)
+	regs := [4]uint32{t.newI64(), t.newI64(), t.newI64(), t.newI64()} // rax, rdx, rbx, rcx
+	for k, r := range [4]x.Reg{x.RAX, x.RDX, x.RBX, x.RCX} {
+		t.readReg(r)
+		c.LocalSet(regs[k])
+	}
+	c.LocalGet(t.va)
+	t.lookup(8, wasmjit.Modify)
+	v, match := t.t0, t.newI64()
+	t.loadH(8)
+	c.LocalSet(v)
+	pair := func(hi, lo uint32) {
+		c.LocalGet(hi)
+		c.I64Const(32)
+		c.Op(w.I64Shl)
+		c.LocalGet(lo)
+		c.I64Const(0xffffffff)
+		c.Op(w.I64And, w.I64Or)
+	}
+	c.LocalGet(v)
+	pair(regs[1], regs[0])
+	c.Op(w.I64Eq, w.I64ExtendI32U)
+	c.LocalSet(match)
+	t.storeH(8, func() {
+		pair(regs[3], regs[2])
+		c.LocalGet(v)
+		c.LocalGet(match)
+		c.Op(w.I32WrapI64)
+		c.Select()
+	})
+	for k, r := range [2]x.Reg{x.RAX, x.RDX} {
+		t.writeReg(r, func() {
+			c.LocalGet(regs[k])
+			c.LocalGet(v)
+			if k == 1 {
+				c.I64Const(32)
+				c.Op(w.I64ShrU)
+			} else {
+				c.I64Const(0xffffffff)
+				c.Op(w.I64And)
+			}
+			c.LocalGet(match)
+			c.Op(w.I32WrapI64)
+			c.Select()
+		})
+	}
+	t.setFlagsTo(^uint64(zf), func() {
+		c.LocalGet(match)
+		c.I64Const(6)
+		c.Op(w.I64Shl)
+	})
+	return true
+}
+
+// mxcsr translates LDMXCSR and STMXCSR, and their VEX forms: a value with
+// a reserved bit set is the interpreter's to fault on.
+func (t *xwtr) mxcsr(op x.Op, a x.Arg) bool {
+	c := &t.c
+	m, isMem := a.(x.Mem)
+	if !isMem || !t.address(m, true) {
+		return false
+	}
+	if op == x.STMXCSR || op == x.VSTMXCSR {
+		t.lookup(4, wasmjit.Store)
+		c.LocalGet(t.h)
+		c.LocalGet(xlRegs)
+		c.Mem(w.I32Load, 0, 2, xrMXCSR)
+		c.Mem(w.I32Store, 0, 0, 0)
+		return true
+	}
+	t.lookup(4, wasmjit.Load)
+	v := t.local(w.I32)
+	c.LocalGet(t.h)
+	c.Mem(w.I32Load, 0, 0, 0)
+	c.LocalTee(v)
+	c.I32Const(16)
+	c.Op(w.I32ShrU)
+	t.bail()
+	c.LocalGet(xlRegs)
+	c.LocalGet(v)
+	c.Mem(w.I32Store, 0, 2, xrMXCSR)
+	return true
+}
+
+// pushPopFlags translates PUSHFQ and POPFQ. POPFQ changes the flags that
+// the interpreter lets a program change, but for TF, which it leaves the
+// interpreter to set.
+func (t *xwtr) pushPopFlags(op x.Op) bool {
+	c := &t.c
+	if stackWidth(&t.inst) != 8 {
+		return false
+	}
+	const tf, ac, id = 1 << 8, 1 << 18, 1 << 21
+	t.materialize()
+	if op == x.PUSHFQ {
+		c.LocalGet(xlRegs)
+		c.Mem(w.I64Load, 0, 3, xrFlags)
+		c.I64Const(bitsOf(^uint64(xArith | 1<<16 | 1<<17)))
+		c.Op(w.I64And)
+		c.LocalGet(t.fl)
+		c.Op(w.I64Or)
+		c.LocalSet(t.t0)
+		t.get(4)
+		c.I64Const(8)
+		c.Op(w.I64Sub)
+		c.LocalTee(t.t1)
+		t.lookup(8, wasmjit.Store)
+		t.storeH(8, func() { c.LocalGet(t.t0) })
+		c.LocalGet(t.t1)
+		t.set(4)
+		return true
+	}
+	t.get(4)
+	t.lookup(8, wasmjit.Load)
+	t.loadH(8)
+	c.LocalTee(t.t0)
+	c.I64Const(tf)
+	c.Op(w.I64And, w.I64Eqz, w.I32Eqz)
+	t.bail()
+	t.get(4)
+	c.I64Const(8)
+	c.Op(w.I64Add)
+	t.set(4)
+	c.LocalGet(xlRegs)
+	c.LocalGet(xlRegs)
+	c.Mem(w.I64Load, 0, 3, xrFlags)
+	c.I64Const(bitsOf(^uint64(df | tf | ac | id)))
+	c.Op(w.I64And)
+	c.LocalGet(t.t0)
+	c.I64Const(int64(df | ac | id))
+	c.Op(w.I64And, w.I64Or)
+	c.I64Const(2)
+	c.Op(w.I64Or)
+	c.Mem(w.I64Store, 0, 3, xrFlags)
+	t.setFlagsTo(^uint64(xArith), func() {
+		c.LocalGet(t.t0)
+		c.I64Const(int64(xArith))
+		c.Op(w.I64And)
+	})
+	return true
+}

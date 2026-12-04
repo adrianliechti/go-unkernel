@@ -1024,6 +1024,12 @@ func (t *xwtr) one() (ok, end bool) {
 		return t.crc32(a, b), false
 	case x.CMPXCHG16B:
 		return t.cmpxchg16b(a), false
+	case x.CMPXCHG8B:
+		return t.cmpxchg8b(a), false
+	case x.LDMXCSR, x.STMXCSR:
+		return t.mxcsr(op, a), false
+	case x.PUSHFQ, x.POPFQ:
+		return t.pushPopFlags(op), false
 	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.LODSB, x.LODSW, x.LODSD, x.LODSQ,
 		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ:
 		return t.stringOp(op), false
@@ -1207,14 +1213,43 @@ func (t *xwtr) one() (ok, end bool) {
 		}
 		dst.set(func() { t.cond(cc); c.Op(w.I64ExtendI32U) })
 		return true, false
-	case op >= x.JA && op <= x.JS:
-		cc, _ := ccOf(op)
+	case op == x.LOOP || op == x.LOOPE || op == x.LOOPNE || op == x.JRCXZ || op == x.JECXZ ||
+		op >= x.JA && op <= x.JS:
 		rel, ok := a.(x.Rel)
 		if !ok {
 			return false, false
 		}
 		to := int64(t.next()) + int64(rel)
-		t.cond(cc)
+		switch op {
+		case x.LOOP, x.LOOPE, x.LOOPNE, x.JRCXZ, x.JECXZ:
+			// RCX, or ECX, counted down by LOOP, and whether it is zero.
+			r := x.RCX
+			if i.AddrSize == 32 {
+				r = x.ECX
+			}
+			loop := op != x.JRCXZ && op != x.JECXZ
+			t.readReg(r)
+			if loop {
+				c.I64Const(1)
+				c.Op(w.I64Sub)
+				c.LocalSet(t.t0)
+				t.writeReg(r, func() { c.LocalGet(t.t0) })
+				t.readReg(r)
+			}
+			c.Op(w.I64Eqz)
+			if loop {
+				c.Op(w.I32Eqz)
+			}
+			switch op {
+			case x.LOOPE, x.LOOPNE:
+				cc, _ := ccOf(map[x.Op]x.Op{x.LOOPE: x.JE, x.LOOPNE: x.JNE}[op])
+				t.cond(cc)
+				c.Op(w.I32And)
+			}
+		default:
+			cc, _ := ccOf(op)
+			t.cond(cc)
+		}
 		c.If(w.Void)
 		if !t.again(to) {
 			t.exit(t.k+1, func() { t.pushPC(uint64(to)) }, wasmjit.ResultContinue)

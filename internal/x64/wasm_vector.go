@@ -94,6 +94,18 @@ func (t *xwtr) sse() (ok bool) {
 		}
 	}
 	switch op := i.Op; op {
+	case x.MOVNTDQA, x.LDDQU:
+		d, isX := xmmOf(a)
+		_, isMem := b.(x.Mem)
+		if !isX || !isMem || !t.has(map[x.Op]uint64{x.MOVNTDQA: isaSSE41, x.LDDQU: isaSSE3}[op]) {
+			return false
+		}
+		v, ok := t.v128(b, op == x.MOVNTDQA)
+		if !ok {
+			return false
+		}
+		t.putXMM(d, v)
+		return true
 	case x.MOVAPS, x.MOVAPD, x.MOVDQA, x.MOVNTDQ, x.MOVNTPS, x.MOVNTPD, x.MOVUPS, x.MOVUPD, x.MOVDQU:
 		aligned := op != x.MOVUPS && op != x.MOVUPD && op != x.MOVDQU
 		if d, isX := xmmOf(a); isX {

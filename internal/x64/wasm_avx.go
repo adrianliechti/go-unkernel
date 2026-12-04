@@ -137,7 +137,7 @@ func (t *xwtr) vex() bool {
 	case x.VZEROALL, x.VMOVSS, x.VMOVSD, x.VMOVD, x.VMOVQ, x.VPBROADCASTB, x.VPBROADCASTW, x.VPBROADCASTD,
 		x.VPBROADCASTQ, x.VBROADCASTSS, x.VBROADCASTSD, x.VBROADCASTF128, x.VBROADCASTI128, x.VINSERTF128,
 		x.VINSERTI128, x.VEXTRACTF128, x.VEXTRACTI128, x.VPERM2F128, x.VPERM2I128, x.VPERMQ, x.VPERMPD,
-		x.VPBLENDD, x.VPMOVMSKB, x.VMOVMSKPS, x.VMOVMSKPD, x.VPTEST:
+		x.VPBLENDD, x.VPMOVMSKB, x.VMOVMSKPS, x.VMOVMSKPD, x.VPTEST, x.VLDMXCSR, x.VSTMXCSR:
 		ok = true
 	}
 	more, isMore := vexMore[i.Op]
@@ -384,6 +384,8 @@ func (t *xwtr) vexOwn() bool {
 	_, size, _ := vectorReg(a)
 	zero := func() { c.V128Const([16]byte{}) }
 	switch i.Op {
+	case x.VLDMXCSR, x.VSTMXCSR:
+		return t.mxcsr(i.Op, a)
 	case x.VZEROALL:
 		for n := range 16 {
 			for k := uint32(0); k < 32; k += 16 {

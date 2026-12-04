@@ -330,7 +330,41 @@ func (a *xasm) alu() {
 	if w == 1 {
 		op8 = 1
 	}
-	switch a.pick(37) {
+	switch a.pick(39) {
+	case 37: // PUSHFQ, POPFQ: of the flags, or of a constant, rarely with TF
+		switch r.Intn(3) {
+		case 0:
+			a.b = append(a.b, 0x9c, 0x9d)
+		case 1:
+			d := a.dst()
+			a.b = append(a.b, 0x9c, 0x48|byte(d>>3), 0x58+byte(d&7))
+		default:
+			v := r.Uint32() & 0x240fd5
+			if r.Intn(8) == 0 {
+				v |= 0x100
+			}
+			a.b = append(a.b, 0x68)
+			a.b = le.AppendUint32(a.b, v)
+			a.b = append(a.b, 0x9d)
+		}
+	case 38: // STMXCSR, and LDMXCSR of what a MOV stores, which may not be allowed
+		disp := byte(r.Intn(128))
+		vex := r.Intn(2) == 0
+		mx := func(ext byte) {
+			if vex {
+				a.b = append(a.b, 0xc5, 0xf8)
+			} else {
+				a.b = append(a.b, 0x0f)
+			}
+			a.b = append(a.b, 0xae, 0x43|ext<<3, disp)
+		}
+		if r.Intn(2) == 0 {
+			mx(3)
+		}
+		v := []uint32{0x1f80, 0x1f80 | uint32(r.Intn(64)), 0x9f80, 0x3f80, 0x5f80, 0x7f80, 0x1f00, 0x1fbf, 0x11f80}[r.Intn(9)]
+		a.b = append(a.b, 0xc7, 0x43, disp)
+		a.b = le.AppendUint32(a.b, v)
+		mx(2)
 	case 33, 34: // floating point of SSE, SSE3 and SSE4.1, between XMM0 to XMM7
 		x1, x2 := r.Intn(8), r.Intn(8)
 		modrm := 0xc0 | byte(x1)<<3 | byte(x2)
@@ -734,8 +768,8 @@ func (a *xasm) mem() {
 				w = 4
 			}
 			a.rm(w, []byte{0x0f, 0x38, 0xf0 + byte(r.Intn(2))}, a.dst(), seg)
-		case 1:
-			a.rm(8, []byte{0x0f, 0xc7}, 1, seg)
+		case 1: // CMPXCHG16B, CMPXCHG8B
+			a.rm([]int{8, 4}[r.Intn(2)], []byte{0x0f, 0xc7}, 1, seg)
 		case 2:
 			if w == 1 {
 				w = 8
@@ -793,7 +827,15 @@ func (a *xasm) mem() {
 		a.b = append(a.b, 0x58+byte(d&7))
 	case 7: // SSE and AVX loads and stores, aligned or not
 		x1 := r.Intn(8)
-		switch r.Intn(6) {
+		switch r.Intn(7) {
+		case 5: // MOVNTDQA, LDDQU
+			if r.Intn(2) == 0 {
+				a.b = append(a.b, 0x66)
+				a.rm(4, []byte{0x0f, 0x38, 0x2a}, x1, seg)
+			} else {
+				a.b = append(a.b, 0xf2)
+				a.rm(4, []byte{0x0f, 0xf0}, x1, seg)
+			}
 		case 0:
 			a.rm(4, []byte{0x0f, 0x10 + byte(r.Intn(2))}, x1, seg) // MOVUPS
 		case 1:
@@ -824,11 +866,17 @@ func (a *xasm) mem() {
 // branch is a forward jump over the next instruction, which is a NOP:
 // conditional, or not.
 func (a *xasm) branch() {
-	if a.r.Intn(4) == 0 {
+	switch a.r.Intn(8) {
+	case 0, 1:
 		a.b = append(a.b, 0xeb, 1, 0x90)
-		return
+	case 2: // LOOPNE, LOOPE, LOOP, JRCXZ, of RCX or ECX
+		if a.r.Intn(4) == 0 {
+			a.b = append(a.b, 0x67)
+		}
+		a.b = append(a.b, 0xe0+byte(a.r.Intn(4)), 1, 0x90)
+	default:
+		a.b = append(a.b, 0x70+byte(a.r.Intn(16)), 1, 0x90)
 	}
-	a.b = append(a.b, 0x70+byte(a.r.Intn(16)), 1, 0x90)
 }
 
 var xtValues = []uint64{0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
@@ -893,7 +941,7 @@ func TestWasmRandomSSE(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	total, interpreted := xtTotal, xtInterpreted
 	for n := range 3000 {
-		a := &xasm{r: r, only: []int{16, 17, 18, 23, 24, 25, 33, 34, 35, 36}}
+		a := &xasm{r: r, only: []int{16, 17, 18, 23, 24, 25, 33, 34, 35, 36, 38}}
 		for range 30 {
 			a.alu()
 		}
