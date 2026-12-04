@@ -11,6 +11,7 @@ type Stats struct {
 	Links, Unlinks       uint64
 	Resets, Drops        uint64
 	Loosened, Changed    uint64
+	Once                 uint64 // blocks that ran after a look at a page which others stored into
 	Finds, Compares      uint64
 	Flushes, FullFlushes uint64
 	Turns                uint64            // accesses left to the interpreter because two pages took turns at one place of the table

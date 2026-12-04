@@ -152,16 +152,6 @@ func (s *Interpreter) SetForeign(f func(page []byte) bool) {
 	}
 }
 
-// HasCode reports whether the AArch64 translator has code from the page,
-// which is one that UserPage returned.
-func (s *Interpreter) HasCode(page []byte) bool {
-	if s.fast == nil || len(page) == 0 {
-		return false
-	}
-	at := uint64(uintptr(unsafe.Pointer(&page[0])) - s.fast.ramBase)
-	return at >= s.mem.PhysBase && s.fast.pages[(at-s.mem.PhysBase)>>12] != nil
-}
-
 // ClearReservation clears the exclusive monitor, as every entry into the
 // kernel and return from it does.
 func (s *Interpreter) ClearReservation() { *s.exclusive() = noPage }

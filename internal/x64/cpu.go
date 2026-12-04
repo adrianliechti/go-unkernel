@@ -88,7 +88,7 @@ type CPU struct {
 	stop func(pc uint64) bool
 	// What Watch names.
 	foreign func(page []byte) bool
-	noted   func(page []byte)
+	noted   func(page []byte) bool
 	closed  func()
 	settled func()
 	wrote   bool // the instruction that runs stored: settled is to hear
@@ -267,13 +267,15 @@ func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(pag
 // Watch names the function that hears of each page which translated code
 // is about to get an entry to store through, and reports whether the store
 // is the interpreter's to make instead; the function that hears of each
-// page which this translator is about to keep code from as it is, or to
-// run the code again that it kept while others stored into the page; the
-// one that hears when the translator has no entry left to store through;
-// and the one that hears after each instruction of the interpreter that
-// stored. While one of them but the third runs, Stored and Shut may be
-// called.
-func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte), closed, settled func()) {
+// page which this translator would keep code from as it is, and reports
+// whether it may: if not, something stores into the page that the
+// translator does not hear of, and it compares each block with the page
+// before each time that it runs the block; the one that hears when the
+// translator has no entry left to store through; and the one that hears
+// after each instruction of the interpreter that stored. Stored and Shut
+// are called between two blocks of the guest's code, and never while the
+// translator is in one of these functions.
+func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte) bool, closed, settled func()) {
 	c.foreign, c.noted, c.closed, c.settled = foreign, noted, closed, settled
 }
 
@@ -426,6 +428,18 @@ func (c *CPU) fetch() *decoded {
 		// One that the next page has the end of.
 		if p := c.mem.UserPage(pc+uint64(len(data)), 2); p != nil && bytes.Equal(d.raw[len(data):n], p[:n-len(data)]) {
 			return d
+		}
+	}
+	// Another CPU of the guest may store into the page meanwhile: the
+	// bytes are read once, and what they decode to is kept with them as
+	// they were read. A store that the copy has only part of is over by
+	// the time the copy is: the bytes are then read again.
+	var now [15]byte
+	live := data[:min(len(data), len(now))]
+	data = now[:len(live)]
+	for range 4 {
+		if copy(data, live); bytes.Equal(data, live) {
+			break
 		}
 	}
 	found, err := c.DecodeBytes(data)

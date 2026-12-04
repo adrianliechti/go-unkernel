@@ -685,7 +685,7 @@ func TestStoreIntoAnothersCode(t *testing.T) {
 	for _, c := range [][2]*Engine{{m.e, other}, {other, m.e}} {
 		a, b := c[0], c[1]
 		a.foreign = b.Stored
-		a.Watch(b.Shut, func(page []byte) { b.Stored(page) }, nil)
+		a.Watch(func(page []byte) bool { b.Shut(page); return true }, func(page []byte) { b.Stored(page) }, nil)
 	}
 	// write is the writer's program: f becomes mov x0, #value; ret.
 	write := func(value uint32) {
@@ -741,4 +741,55 @@ func TestStoreIntoAnothersCode(t *testing.T) {
 	other.Flush(writerVA, writerVA+0x1000)
 	w.start(writerVA)
 	w.want("x0 on the writer's CPU after its own store", w.reg(0), 6)
+}
+
+// A page that another CPU of the guest stores into without anyone's
+// hearing of it, as its translated code may: the engine does not keep the
+// page's code as it is. It compares a block with the page each time before
+// it runs the block, and nothing leads to the block but that, until it may
+// keep the code.
+func TestCodeThatAnotherCPUStoresInto(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	keep, asked := false, 0
+	m.e.Watch(func(page []byte) bool { asked++; return keep }, nil, nil)
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+	cached := func() bool {
+		j := &m.e.st.jc[jcIndex(jitVA)]
+		return j.pc == jitVA && j.host != 0 || j.pc2 == jitVA && j.host2 != 0
+	}
+
+	m.code(jitVA, 0xd2800020, ret) // mov x0, #1
+	m.want("x0", call(), 1)
+	pg := m.jitPage()
+	if pg == nil || !pg.loose || asked == 0 {
+		t.Fatalf("the page of the code: %+v, asked %d times", pg, asked)
+	}
+	f := pg.block(0)
+	if f == nil || f.entry == 0 || cached() {
+		t.Fatalf("block %+v, in the jump cache: %v", f, cached())
+	}
+	// The same code again is the same block.
+	m.want("x0 again", call(), 1)
+	if pg.block(0) != f || m.e.Stats.Why[0] != 0 {
+		t.Errorf("the block was made again, or the reference was asked: %v", m.e.Stats.Why)
+	}
+	// The other CPU stores, and says nothing.
+	for value := uint32(2); value < 5; value++ {
+		m.code(jitVA, 0xd2800000|value<<5)
+		m.want("x0 after the other CPU's store", call(), uint64(value))
+		if cached() || !pg.loose {
+			t.Fatalf("after store %d: in the jump cache %v, loose %v", value, cached(), pg.loose)
+		}
+	}
+	// It stores through its translator again: the code is kept as it is.
+	keep = true
+	m.want("x0 once the page is kept", call(), 4)
+	if pg.loose || !cached() {
+		t.Errorf("loose %v, in the jump cache %v", pg.loose, cached())
+	}
 }

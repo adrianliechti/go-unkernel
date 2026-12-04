@@ -201,6 +201,8 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	} else if to == nil {
 		panic(fmt.Sprintf("guest kernel switched to unknown task %#x on CPU %d", next, v.id))
 	}
+	// The task that runs next may have another address space.
+	v.tier.switched()
 	// The stack that this runs on is free only once the other runs.
 	if uint32(a[3]) == 0 {
 		v.parked[prev] = t
@@ -412,10 +414,16 @@ func Run(parent context.Context, c Config) error {
 			}
 			defer func() { <-turn }()
 		}
-		v.tier.enter(cpu)
-		event := run()
-		v.tier.leave()
-		return event
+		for {
+			v.tier.enter(cpu)
+			event := run()
+			v.tier.leave()
+			// An interrupt that was only another CPU's, to have this one
+			// leave the guest's code, is over: the kernel need not see it.
+			if !v.tier.kicked(cpu, event) || ctx.Err() != nil {
+				return event
+			}
+		}
 	}
 	first, err := newCPU(0)
 	if err != nil {

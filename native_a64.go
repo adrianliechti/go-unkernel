@@ -15,8 +15,8 @@ func reportNative(e *a64.Engine) {
 	fmt.Fprintf(os.Stderr, "native: %d blocks of %d instructions in %d words, %d not translated; %d entries, %d system calls, %d misses (%d filled, %d across pages), %d links, %d resets\n",
 		s.Blocks, s.Insts, s.Words, s.Untranslated, s.Enters, s.Events, s.Misses, s.Fills, s.Straddles, s.Links, s.Resets)
 	fmt.Fprintf(os.Stderr, "native: %d page faults and %d ends of a time slice returned to Linux\n", s.Faults, s.Slices)
-	fmt.Fprintf(os.Stderr, "native: %d pages with code written to or flushed, %d of them changed, %d blocks dropped for it, %d branches unlinked\n",
-		s.Loosened, s.Changed, s.Drops, s.Unlinks)
+	fmt.Fprintf(os.Stderr, "native: %d pages with code written to or flushed, %d of them changed, %d blocks dropped for it, %d branches unlinked; %d blocks ran after a look at a page that another CPU stored into\n",
+		s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
 	fmt.Fprintf(os.Stderr, "native: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d unfilled; %d flushes (%d full, %d of code), %d finds, %d pages compared; %d jump and %d page entries displaced\n",
 		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Flushes, s.FullFlushes, s.CodeFlushes, s.Finds, s.Sums, s.JumpEvictions, s.PageEvictions)
 	fmt.Fprintf(os.Stderr, "native: %.2f s in translated code, %.2f s making blocks, %.2f s otherwise in the translator\n",

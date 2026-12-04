@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -30,6 +29,12 @@ type native struct {
 	timed   bool
 	guest   time.Duration
 	began   time.Time
+	// Where the kernel keeps the CPU (struct kw_cpu), the address space
+	// that its translators and interpreters know the mappings of, and
+	// whether the kernel had another since (space).
+	at    uint64
+	space [2]uint64
+	moved bool
 
 	// For a guest with several CPUs, whose translators have to hear of
 	// each other (siblings).
@@ -43,14 +48,17 @@ type native struct {
 	asked atomic.Bool   // asks is not empty
 	inbox sync.Mutex
 	asks  []ask
+	spare []ask // room for asks, which whoever holds g has
+	urged [64]urged
 	// The pages whose word has a bit of this CPU's that the CPU takes
 	// away itself: the pages that its translators got an entry to store
-	// through, by translator, and those that its interpreters stored into.
-	opened  [2][]uint32
+	// through, by translator, and those that its interpreters are storing
+	// into.
+	opened  [2]map[uint32]struct{}
 	touched []uint32
-	// What the CPU asked of the others: to stop storing, to look at
-	// their code again, how often it had one leave the guest's code for
-	// it, and how often it had them all wait.
+	// What the CPU asked of the others: to store through their
+	// translators again, to look at their code again, how often that had
+	// one leave the guest's code, and how often it had them all wait.
 	shuts, looks, kicks, alones uint64
 }
 
@@ -60,32 +68,37 @@ func nativeAvailable() bool { return a64.Available() }
 // which run the guest's code at the same time. A translator keeps code from
 // a page of the guest's memory for as long as it hears of every store into
 // the page, and translated code stores into pages without anyone's hearing
-// of it. So each page has a word that says what the CPUs do with it, and
-// two things that it never says of two CPUs at once:
+// of it. So each page has a word that says what the CPUs do with it:
 //
 //   - tight: the CPU runs code that it made from the page without a look
 //     at what the page has now.
 //   - open: the CPU's translated code has an entry to store into the page
 //     through, and nobody hears of those stores.
+//   - storing: one of the CPU's interpreters runs an instruction that
+//     stores into the page.
 //
-// A CPU sets its own bit and then looks at the others', so that of two CPUs
-// which set one each at least one sees the other's. A CPU that finds a bit
-// in its way asks the other CPU to take it back (ask): to store through its
-// translators again, or to compare its code with the page before it runs
-// the code again. It goes on when that is done, so a CPU that has one of
-// the two never finds the page changing under it for longer than the block
-// lasts that it is in.
+// No CPU waits for another. A CPU sets its own bit and then looks at the
+// others', so that of two CPUs which set one each at least one sees the
+// other's:
 //
-// What a CPU is asked, it does between two blocks of the guest's code: an
-// ask raises an interrupt that the kernel ignores, which translated code
-// leaves for. A CPU that runs no guest code has the asking CPU do it in its
-// place. Either way one goroutine at a time is in a CPU's translators: who
-// holds the CPU's lock.
+//   - A CPU that is about to store has the CPUs that are tight look at
+//     their code again (post), and stores. They compare their code with
+//     the page before they run it again, which is how a processor behaves
+//     too: the block that a CPU is in when another stores is finished as
+//     it was, and nothing that it starts afterwards is old.
+//   - A CPU that would be tight, and finds one that stores unheard, is not
+//     tight: it compares each block with the page before each time that it
+//     runs the block, and has the other store through its translator
+//     again, so that it may be tight the next time.
 //
-// The interpreters store one instruction at a time, and say so before the
-// store. They look for tight CPUs after the instruction (settle), which is
-// soon enough: a CPU that looked at the page before the store is one that
-// was in the middle of a block when the store came.
+// What a CPU is asked, it does before it starts another block of the
+// guest's code: an ask raises an interrupt that the kernel ignores, which
+// translated code looks for at the start of each block and leaves for. A
+// CPU that runs no guest code has the asking CPU do it in its place. Either
+// way one goroutine at a time is in a CPU's translators: who holds the
+// CPU's lock, which a CPU holds from where it enters the guest's code to
+// where it leaves it. Nothing changes what a translator knows while it is
+// in the middle of something.
 type siblings struct {
 	base  uintptr // where the host has the guest's memory
 	ram   []byte
@@ -103,7 +116,7 @@ const (
 	tightBits = 0  // the CPU runs its code from the page as it is
 	fastBits  = 16 // the CPU's translated AArch64 code stores into the page
 	x86Bits   = 32 // its translated x86-64 code does
-	refBits   = 48 // its interpreters stored into the page, and it has not looked yet who has to know
+	refBits   = 48 // one of its interpreters is storing into the page
 )
 
 // The entries of native.opened.
@@ -120,8 +133,7 @@ const kick = 1 << 27
 // An ask is what one CPU wants of another for a page.
 type ask struct {
 	page uint32
-	shut bool          // no entry to store through; otherwise: look at the code again
-	done chan struct{} // closed when it is so
+	shut bool // no entry to store through; otherwise: look at the code again
 }
 
 func newSiblings(ram []byte, done <-chan struct{}) *siblings {
@@ -145,16 +157,17 @@ func (s *siblings) join(n *native) {
 	defer s.lone.Unlock()
 	cpus := *s.cpus.Load()
 	n.others, n.id = s, len(cpus)
-	n.fast.Watch(func(page []byte) {
+	n.fast.Watch(func(page []byte) bool {
 		n.x86.Shut(page)
-		n.keeping(page, x86Bits)
+		return n.keeping(page, x86Bits)
 	}, n.said, func() { n.closed(openFast, fastBits) })
 	n.x86.Watch(func(page []byte) bool {
+		n.fast.Stored(page)
 		n.storing(page, openX86, x86Bits)
 		return false
-	}, func(page []byte) {
+	}, func(page []byte) bool {
 		n.fast.Shut(page)
-		n.keeping(page, fastBits)
+		return n.keeping(page, fastBits)
 	}, func() { n.closed(openX86, x86Bits) }, n.settle)
 	// The interpreters of both guests store through one memory, which
 	// tells the AArch64 translator itself.
@@ -225,7 +238,7 @@ func (n *native) serve() {
 	for n.asked.Load() {
 		n.inbox.Lock()
 		asks := n.asks
-		n.asks = nil
+		n.asks = n.spare[:0]
 		n.asked.Store(false)
 		n.inbox.Unlock()
 		for _, a := range asks {
@@ -239,33 +252,26 @@ func (n *native) serve() {
 				n.x86.Stored(page)
 				word.And(^(1 << (tightBits + n.id)))
 			}
-			close(a.done)
 		}
+		n.spare = asks[:0]
 	}
 }
 
-// ask has each CPU of a set take back what it does with a page: its
-// entries to store through, or its code as it is. It returns when they all
-// have. Meanwhile the CPU's own translators are the others' to call, and
-// what the CPU does with the page itself may have been taken back: the
-// caller looks at the page's word again.
-func (n *native) ask(set uint64, page uint32, shut bool) {
-	s := n.others
-	n.release()
-	if shut {
-		n.shuts++
-	} else {
-		n.looks++
-	}
-	var wait [MaxCPUs]chan struct{}
-	waits := wait[:0]
-	for _, o := range *s.cpus.Load() {
+// post has each CPU of a set take back what it does with a page: its
+// entries to store through, or its code as it is. A CPU that is in the
+// guest's code does so before it starts another block, and one that is not
+// has done so when post returns: post reports whether that is all of them.
+func (n *native) post(set uint64, page uint32, shut bool) (done bool) {
+	a := ask{page: page, shut: shut}
+	done = true
+	for _, o := range *n.others.cpus.Load() {
 		if o == n || set&(1<<o.id) == 0 {
 			continue
 		}
-		done := make(chan struct{})
 		o.inbox.Lock()
-		o.asks = append(o.asks, ask{page: page, shut: shut, done: done})
+		if last := len(o.asks) - 1; last < 0 || o.asks[last] != a {
+			o.asks = append(o.asks, a)
+		}
 		o.asked.Store(true)
 		o.inbox.Unlock()
 		if o.g.TryLock() {
@@ -273,27 +279,22 @@ func (n *native) ask(set uint64, page uint32, shut bool) {
 			o.release()
 			continue
 		}
-		// Whoever holds the lock sees the ask before it lets go; the
-		// CPU itself may be far from that.
+		// Whoever holds the lock sees the ask before it lets go, or
+		// before the CPU runs the guest's code again (enter); a CPU
+		// that runs it now leaves it for the interrupt.
 		o.kick()
 		n.kicks++
-		waits = append(waits, done)
+		done = false
 	}
-	for _, done := range waits {
-		select {
-		case <-done:
-		case <-s.done:
-			runtime.Goexit()
-		}
-	}
-	n.g.Lock()
-	n.serve()
+	return done
 }
 
 // kick has the CPU leave the guest's code soon, if it runs any.
 func (n *native) kick() {
 	if word := n.irq.Load(); word != 0 && word%4 == 0 && word <= uint64(len(n.ram))-4 {
-		atomic.OrUint32((*uint32)(unsafe.Pointer(&n.ram[word])), kick)
+		if at := (*uint32)(unsafe.Pointer(&n.ram[word])); atomic.LoadUint32(at)&kick == 0 {
+			atomic.OrUint32(at, kick)
+		}
 	}
 }
 
@@ -303,44 +304,98 @@ func (n *native) besides(word uint64, kind int) uint64 {
 }
 
 // storing is for a page that one of the CPU's translators is about to give
-// its code an entry to store through: no other CPU runs code from the page
-// as it found it, once storing returns.
+// its code an entry to store through: the CPUs that run code from the page
+// as they found it look at it again before they run more.
 func (n *native) storing(page []byte, list, kind int) {
 	s := n.others
 	i := s.index(page)
 	word, mine := &s.pages[i], uint64(1)<<(kind+n.id)
-	for {
-		old := word.Or(mine)
-		if old&mine == 0 {
-			n.opened[list] = append(n.opened[list], i)
-		}
-		tight := n.besides(old, tightBits)
-		if tight == 0 {
-			return
-		}
-		n.ask(tight, i, false)
+	if word.Load()&mine != 0 {
+		return // as before: no CPU is tight that sees the bit
+	}
+	if n.opened[list] == nil {
+		n.opened[list] = map[uint32]struct{}{}
+	}
+	n.opened[list][i] = struct{}{}
+	if tight := n.besides(word.Or(mine), tightBits); tight != 0 {
+		n.looks++
+		n.post(tight, i, false)
 	}
 }
 
-// keeping is for a page that one of the CPU's translators is about to keep
-// code from as it is, or to compare with the code that it kept: no other
-// CPU stores into the page unheard, once keeping returns, and neither does
-// this CPU's other translator, whose bits are of the kind that is given.
-func (n *native) keeping(page []byte, other int) {
+// keeping is for a page that one of the CPU's translators would keep code
+// from as it is. It reports whether it may: no other CPU stores into the
+// page unheard then, and neither does this CPU's other translator, whose
+// bits are of the kind that is given. If one does, it is asked to store
+// through its translator again, and the code is compared with the page
+// each time before it runs.
+func (n *native) keeping(page []byte, other int) bool {
 	s := n.others
 	i := s.index(page)
-	word := &s.pages[i]
+	word, mine := &s.pages[i], uint64(1)<<(tightBits+n.id)
 	if own := uint64(1) << (other + n.id); word.Load()&own != 0 {
 		word.And(^own)
 	}
-	for {
-		old := word.Or(1 << (tightBits + n.id))
+	for again := false; ; again = true {
+		// A look first: the word of a page that several CPUs would
+		// keep, and none may, is not theirs to write in turn.
+		old := word.Load()
 		open := n.besides(old, fastBits) | n.besides(old, x86Bits)
-		if open == 0 {
-			return
+		if open|n.besides(old, refBits) == 0 {
+			old = word.Or(mine)
+			open = n.besides(old, fastBits) | n.besides(old, x86Bits)
+			if open|n.besides(old, refBits) == 0 {
+				return true
+			}
+			// The bit may be that of the CPU's other translator,
+			// which stays tight.
+			if old&mine == 0 {
+				word.And(^mine)
+			}
 		}
-		n.ask(open, i, true)
+		// An interpreter is done after its instruction. A translator
+		// is asked, and if none of them is in the guest's code, that
+		// was all.
+		if open == 0 || again || !n.urge(i) {
+			return false
+		}
+		n.shuts++
+		if !n.post(open, i, true) {
+			return false
+		}
 	}
+}
+
+// urged is a page that the CPU asked others not to store into unheard.
+type urged struct {
+	page uint32
+	n    uint8         // how often of late
+	skip uint32        // how often it is not to ask before it asks again
+	last time.Duration // when it last asked, since the CPU began
+}
+
+// urge reports whether the CPUs that store into a page unheard are to be
+// asked now to store through their translators. One that goes on storing
+// has an entry again at once, and whoever runs code from the page looks at
+// all of it again each time: so a CPU asks less and less often for a page
+// that it keeps asking for, and runs the page's code as it finds it in
+// between.
+func (n *native) urge(page uint32) bool {
+	e := &n.urged[page%uint32(len(n.urged))]
+	if e.page == page && e.skip > 0 {
+		e.skip--
+		return false
+	}
+	now := time.Since(n.began)
+	if e.page != page || now-e.last > time.Millisecond {
+		*e = urged{page: page}
+	}
+	e.last = now
+	if e.n < 10 {
+		e.n++
+	}
+	e.skip = 1<<e.n - 2
+	return true
 }
 
 // said is for a page that the guest says has new code, on this CPU: the
@@ -351,7 +406,8 @@ func (n *native) said(page []byte) {
 	n.x86.Stored(page)
 	i := s.index(page)
 	if tight := n.besides(s.pages[i].Load(), tightBits); tight != 0 {
-		n.ask(tight, i, false)
+		n.looks++
+		n.post(tight, i, false)
 	}
 }
 
@@ -359,35 +415,42 @@ func (n *native) said(page []byte) {
 func (n *native) closed(list, kind int) {
 	s := n.others
 	mine := ^(uint64(1) << (kind + n.id))
-	for _, i := range n.opened[list] {
+	for i := range n.opened[list] {
 		s.pages[i].And(mine)
 	}
-	n.opened[list] = n.opened[list][:0]
+	clear(n.opened[list])
 }
 
 // touching is for a page that one of the CPU's interpreters is about to
-// store into.
+// store into: the CPUs that run code from the page as they found it look
+// at it again before they run more, and none takes the page for what it
+// is until the instruction is over (settle).
 func (n *native) touching(page []byte) {
 	s := n.others
 	i := s.index(page)
-	if mine := uint64(1) << (refBits + n.id); s.pages[i].Or(mine)&mine == 0 {
-		n.touched = append(n.touched, i)
+	word, mine := &s.pages[i], uint64(1)<<(refBits+n.id)
+	if word.Load()&mine != 0 {
+		return
+	}
+	n.touched = append(n.touched, i)
+	if tight := n.besides(word.Or(mine), tightBits); tight != 0 {
+		n.looks++
+		n.post(tight, i, false)
 	}
 }
 
 // settle is for the end of an instruction that one of the CPU's
-// interpreters ran: the CPUs that run code from a page which it stored into
-// look at their code again.
+// interpreters ran: what it stored is there.
 func (n *native) settle() {
-	s := n.others
-	for len(n.touched) > 0 {
-		i := n.touched[len(n.touched)-1]
-		n.touched = n.touched[:len(n.touched)-1]
-		old := s.pages[i].And(^(uint64(1) << (refBits + n.id)))
-		if tight := n.besides(old, tightBits); tight != 0 {
-			n.ask(tight, i, false)
-		}
+	if len(n.touched) == 0 {
+		return
 	}
+	s := n.others
+	mine := ^(uint64(1) << (refBits + n.id))
+	for _, i := range n.touched {
+		s.pages[i].And(mine)
+	}
+	n.touched = n.touched[:0]
 }
 
 // alone runs f while no other CPU runs the guest's code: for an
@@ -438,7 +501,21 @@ func newTier(ram []byte) (*native, error) {
 	if n.fast != nil {
 		n.x86.EnableNative()
 		n.x86.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")
+		// The two translators hear of each other: a page that the one
+		// has code from takes no store of the other's translated code
+		// that the one does not hear of. Translated AArch64 code leaves
+		// such a store to the interpreter; translated x86-64 code makes
+		// it, after the other translator has heard, and no longer once
+		// the other would run its code from the page again.
 		n.ref.SetForeign(n.x86.Stored)
+		n.fast.Watch(func(page []byte) bool {
+			n.x86.Shut(page)
+			return true
+		}, nil, nil)
+		n.x86.Watch(func(page []byte) bool {
+			n.fast.Stored(page)
+			return false
+		}, nil, nil, nil)
 	}
 	return n, nil
 }
@@ -466,7 +543,44 @@ func (n *native) close() {
 	}
 }
 
+// The translators of AArch64 and of x86-64 code and the interpreters each
+// know mappings of one address space, and the kernel counts on a CPU to
+// know nothing of an address space that it left: it flushes what changes
+// in one only on the CPUs that have it. What says which address space is
+// current is where its page tables start, and the next address space may
+// have its page tables where one that ended had them. So the address space
+// is looked at each time the kernel switches tasks (switched) and before
+// guest code runs (look), and all of them forget what they know when it is
+// another: also the translator of the code that did not run meanwhile, and
+// when no code of the guest ran in between at all.
+
+// addressSpace is the one that the kernel has for the CPU: where its
+// physical memory starts and where its page tables do.
+func (n *native) addressSpace() [2]uint64 {
+	c := n.ram[n.at:][:16]
+	return [2]uint64{binary.LittleEndian.Uint64(c), binary.LittleEndian.Uint64(c[8:])}
+}
+
+// switched is for the kernel's switch from one task to another on the CPU.
+func (n *native) switched() {
+	if n.at != 0 && n.addressSpace() != n.space {
+		n.space, n.moved = n.addressSpace(), true
+	}
+}
+
+// look is for the start of a stretch of the guest's code on the CPU whose
+// state is at cpu.
+func (n *native) look(cpu uint64) {
+	n.at = cpu
+	if space := n.addressSpace(); space != n.space || n.moved {
+		n.space, n.moved = space, false
+		n.ref.Flush(0, 0)
+		n.x86.Flush(0, 0)
+	}
+}
+
 func (n *native) runX64(cpu, regs uint64) uint64 {
+	n.look(cpu)
 	if !n.timed {
 		return n.x86.Run(cpu, regs)
 	}
@@ -492,14 +606,29 @@ func (n *native) pending(word uint64) bool {
 	return word != 0 && atomic.LoadUint32((*uint32)(unsafe.Pointer(&n.ram[word:][:4][0]))) != 0
 }
 
+// interrupt is the event of a guest CPU that found an interrupt pending
+// before it ran an instruction.
+const interrupt = 6
+
 // interrupted is what a guest CPU reports that found an interrupt pending
 // before it ran an instruction: the event, in the CPU's state too.
 func (n *native) interrupted(cpu uint64) uint64 {
-	const interrupt = 6
 	event := n.ram[cpu+40:][:24]
 	clear(event)
 	binary.LittleEndian.PutUint32(event, interrupt)
 	return interrupt
+}
+
+// kicked reports whether the event that the CPU left the guest's code with
+// was the interrupt of another CPU's ask and nothing else, and takes that
+// interrupt back if so: the CPU has nothing to tell the kernel.
+func (n *native) kicked(cpu, event uint64) bool {
+	if event != interrupt || n.others == nil {
+		return false
+	}
+	word := n.irqWord(cpu)
+	return word != 0 && word%4 == 0 && word <= uint64(len(n.ram))-4 &&
+		atomic.CompareAndSwapUint32((*uint32)(unsafe.Pointer(&n.ram[word])), kick, 0)
 }
 
 // flush tells both guests' translators that the kernel changed mappings.
@@ -517,8 +646,8 @@ func reportX64(s *x64.Stats) {
 	}
 	fmt.Fprintf(os.Stderr, "native: x86-64: %d blocks of %d instructions in %d bytes, %d not translated; %d entries, %d misses (%d filled), %d links, %d resets\n",
 		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Misses, s.Fills, s.Links, s.Resets-1)
-	fmt.Fprintf(os.Stderr, "native: x86-64: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d for an access (%d of them for two pages with one place in the table); %d flushes (%d full), %d finds, %d pages compared, %d loosened, %d changed, %d blocks dropped, %d unlinked\n",
-		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Turns, s.Flushes, s.FullFlushes, s.Finds, s.Compares, s.Loosened, s.Changed, s.Drops, s.Unlinks)
+	fmt.Fprintf(os.Stderr, "native: x86-64: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d for an access (%d of them for two pages with one place in the table); %d flushes (%d full), %d finds, %d pages compared, %d loosened, %d changed, %d blocks dropped, %d unlinked; %d blocks ran after a look at a page that another CPU stored into\n",
+		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Turns, s.Flushes, s.FullFlushes, s.Finds, s.Compares, s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
 	fmt.Fprintf(os.Stderr, "native: x86-64: %.2f s in and around translated code, %.2f s of it making blocks\n", s.Code.Seconds(), s.Translating.Seconds())
 	type step struct {
 		name string
@@ -547,6 +676,7 @@ func (n *native) run(cpu, regs uint64) uint64 {
 		start := time.Now()
 		defer func() { n.guest += time.Since(start) }()
 	}
+	n.look(cpu)
 	c := n.ram[cpu:][:64]
 	budget := func() uint64 { return binary.LittleEndian.Uint64(c[24:]) }
 	irq := binary.LittleEndian.Uint64(c[16:])

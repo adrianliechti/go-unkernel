@@ -431,7 +431,7 @@ func (t *translator) jump(target int64) {
 		t.probe()
 		return
 	}
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 {
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && !t.pg.loose {
 		at := t.jmp()
 		le.PutUint32(t.b[at:], uint32(int64(b.direct)-int64(t.base)-int64(at)-4))
 		t.addLate(late{kind: lateChain, at: at, target: target, linked: true})

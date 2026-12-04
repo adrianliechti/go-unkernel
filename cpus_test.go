@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,12 +70,24 @@ func TestGuestThreads(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
 	}
+	// How often the code that changes runs: less under the race detector,
+	// where the CPUs take turns and nothing of this is at once.
+	rounds := 30
+	if raceEnabled {
+		rounds = 3
+	}
 	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
 for i in 1 2 3; do
 	for p in arm64 arm64-lse amd64; do /threads-$p || echo "FAILED $p: $?"; done
 done
 /threads-arm64 9 || echo "FAILED 9 threads: $?"
 /threads-amd64 9 || echo "FAILED 9 threads: $?"
+# Code that changes while other CPUs run it, many times over.
+i=0
+while [ $i -lt ` + strconv.Itoa(rounds) + ` ]; do
+	for p in arm64 amd64; do /threads-$p 4 8 > /out || echo "FAILED code, $p: $(/bin/busybox cat /out)"; done
+	i=$((i+1))
+done
 echo THREADS-DONE
 exec /bin/busybox poweroff -f
 `)}
