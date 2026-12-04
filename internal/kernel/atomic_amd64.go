@@ -8,6 +8,10 @@ package kernel
 // The value that an access stores is in tmpReg, and its address is as a
 // plain access has it, unless RAX is needed for the access: RAX may be
 // where the address is.
+//
+// An instance that is alone on its memory needs none of the locks: the
+// same instructions without them, and moves where an instruction locks by
+// itself.
 
 const atomicScratch = false // the accesses need no register but the machine's own
 
@@ -26,7 +30,7 @@ func (m *machine) atomicAt(a reg, off uint64) opnd {
 // bytes of memory. The opcode is the one for 16 bits and more: the one for
 // a byte is one less.
 func (m *machine) sized(lock bool, width int, r reg, at opnd, op ...byte) {
-	if lock {
+	if lock && !m.alone {
 		m.raw(0xf0)
 	}
 	pre := byte(0)
@@ -60,12 +64,40 @@ func (m *machine) atomicLoad(width int, d, a reg, off uint64) {
 func (m *machine) atomicStore(width int, x, a reg, _ reg, off uint64) {
 	at := m.atomicAt(a, off)
 	m.mov(true, tmpReg, xr(x))
+	if m.alone {
+		m.sized(false, width, tmpReg, at, 0x89) // mov
+		return
+	}
 	m.sized(false, width, tmpReg, at, 0x87) // xchg, which locks
+}
+
+// loadTo is d = the width bytes at a place.
+func (m *machine) loadTo(width int, d reg, at opnd) {
+	switch width {
+	case 1:
+		m.ins(0, false, uint8(d), at, false, 0x0f, 0xb6) // movzx
+	case 2:
+		m.ins(0, false, uint8(d), at, false, 0x0f, 0xb7)
+	default:
+		m.ins(0, width == 8, uint8(d), at, false, 0x8b)
+	}
 }
 
 // rmw is d = the memory's value, which becomes that value op x. op counts
 // from add: sub, and, or, xor, and the exchange with x.
 func (m *machine) rmw(op, width int, d, a, x, _ reg, off uint64) {
+	if m.alone && op >= 2 {
+		// d is no register of the access, and takes the memory's value
+		// before the store.
+		at := m.atomicAt(a, off)
+		m.loadTo(width, d, at)
+		m.mov(true, tmpReg, xr(x))
+		if op < 5 {
+			m.alu([...]uint8{2: xAnd, 3: xOr, 4: xXor}[op], true, tmpReg, xr(d))
+		}
+		m.sized(false, width, tmpReg, at, 0x89) // mov
+		return
+	}
 	switch op {
 	case 0, 1, 5:
 		at := m.atomicAt(a, off)
@@ -115,4 +147,8 @@ func (m *machine) cmpxchg(width int, d, a, x, y, _ reg, off uint64) {
 }
 
 // fence is a barrier between the stores before it and the loads after it.
-func (m *machine) fence() { m.raw(0xf0, 0x83, 0x0c, 0x24, 0x00) } // lock or dword [rsp], 0
+func (m *machine) fence() {
+	if !m.alone {
+		m.raw(0xf0, 0x83, 0x0c, 0x24, 0x00) // lock or dword [rsp], 0
+	}
+}

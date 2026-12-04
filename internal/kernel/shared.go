@@ -3,6 +3,7 @@
 package kernel
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -218,6 +219,9 @@ func (inst *Instance) own(which int, a []uint64) int {
 // shared, and each on one goroutine.
 func (inst *Instance) Clone(imports func(module, name string, ft FuncType) HostFunc) (*Instance, error) {
 	m := inst.Module
+	if inst.alone {
+		return nil, errors.New("kernel: another instance of one that was to stay alone")
+	}
 	c := &Instance{Module: m, mem: inst.mem, table: inst.table, starts: inst.starts, resume: inst.resume, task: inst.task,
 		host: inst.host, hooks: inst.hooks, stack: inst.stack, detached: inst.detached,
 		waiters: inst.waiters, waiter: newWaiter(), done: inst.done, dropped: make([]bool, len(m.Datas))}

@@ -168,6 +168,10 @@ type memMode struct {
 	maskBits    uint
 	// table64: so is an index into the table.
 	table64 bool
+	// alone: no other instance is on the memory (Options.Alone), so that
+	// the atomic accesses are plain ones, with nothing to come between
+	// the parts of one.
+	alone bool
 }
 
 // modeOf is the mode for a module with a memory of size bytes.
@@ -241,9 +245,10 @@ type compiler struct {
 }
 
 // newCompiler makes a compiler for the module, whose memory has size bytes.
-func newCompiler(m *Module, size uint64) *compiler {
+func newCompiler(m *Module, size uint64, alone bool) *compiler {
 	c := &compiler{m: m, hooks: map[int]Hook{}}
 	c.memMode = modeOf(m, size)
+	c.alone = alone
 	// Types with the same signature share a number, which is what an
 	// indirect call compares.
 	for i, t := range m.Types {

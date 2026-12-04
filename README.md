@@ -58,12 +58,13 @@ hello from Linux 7.3.7+ aarch64
 
 | Field | Purpose |
 | --- | --- |
-| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the same kernel with 32-bit addresses, which a browser's WebAssembly engine runs faster; it reaches 4 GiB of memory. |
+| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the kernel for a browser: for one CPU and with 32-bit addresses, which a WebAssembly engine runs faster; it reaches 4 GiB of memory. |
 | `InitFiles` | Executable files added to the initramfs. A name ending in `/` creates a directory. |
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
 | `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 16 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
+| `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host. See [the limitations](#limitations) for what several of them do today. |
 
 There are three places to hook into the boot:
 
@@ -166,7 +167,8 @@ tools/cpu           the CPUs' conformance suite
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
 - Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of a larger address-space reservation, and loads and stores are unchecked: no address compiled code can form leaves the reservation. The kernel's addresses are 64 bits wide. Up to 4 GiB of memory, an access uses the low 32 bits of its address and the reservation is 8 GiB, as for a kernel with 32-bit addresses. Above that, an access masks its address to the next power of two, and the reservation is that much and 4 GiB more, for the constant an access adds. The price: an out-of-bounds kernel access crashes the process with a Go fatal error, or above 4 GiB may read or write elsewhere in the guest's memory, rather than making `Run` return an error.
-- Every Linux task has its own native stack, and all of them run on one goroutine: a task switch is a stack switch.
+- Every Linux task has its own native stack, and all those of a CPU run on one goroutine: a task switch is a stack switch.
+- The bundled kernel is built for several CPUs (`CONFIG_SMP`). Each CPU is another instance of the compiled module on a goroutine of its own: the instances share the code, the table and the memory, and each has its own globals and stacks. With several CPUs the kernel's atomic accesses compile to the host's locked or exclusive instructions, and with one to plain loads and stores, which is why that kernel costs a guest with one CPU nothing. `memory.atomic.wait` and `notify` are how its CPUs sleep and send each other interrupts, and compiled code runs outside the Go scheduler's view, as a system call does, so that a garbage collection never waits for a CPU that spins for another one.
 - The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 
 The compiler covers what the kernel uses and nothing more: one memory, one table, no SIMD, no integer–float conversions, at most one result. Anything else is an error when `Run` starts. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
@@ -220,7 +222,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 ## Limitations
 
 - macOS on ARM64 and Linux on x86-64 are tested. Linux on ARM64 passes its tests inside a guest, where it boots a guest of its own. The Windows builds and macOS on x86-64 compile but have never run.
-- All guest threads share one CPU. A Java virtual machine, which compiles while it runs, is the slowest workload: its JIT competes with the program for that CPU, and its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
+- With one CPU, the default, all guest threads share it. With several (`Config.CPUs`), the kernel's own work runs on all of them at once, but guest user code still runs on one CPU at a time: the translators do not yet keep the guest's atomic instructions atomic between CPUs. So more CPUs help a guest that spends its time in the kernel, in page faults, pipes or file systems, and slow down one that computes in several programs at once, which now take turns. A Java virtual machine, which compiles while it runs, is the slowest workload: its JIT competes with the program for that CPU, and its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
 - x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.
 - A guest offered fewer features than the bundle has (`kw.x86isa`) runs its x86-64 code on the interpreter alone. With `kw.isa`, one that lacks a floating-point extension or one of the eight ARMv8.0 optional extensions runs its AArch64 code on the interpreter alone; the others can be turned off one by one.
 - Translated SSE code on ARM64 hosts takes floating-point exceptions from FPSR, which also reports a denormal input where x86-64 does not.

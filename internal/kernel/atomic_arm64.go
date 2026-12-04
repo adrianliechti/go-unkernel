@@ -11,6 +11,9 @@ import (
 // instruction, of the kind that is ordered against everything before and
 // after it. Without them it is a loop of an exclusive load and store,
 // which is ordered like that only with a barrier behind it.
+//
+// An instance that is alone on its memory needs none of that: its accesses
+// are plain loads and stores, with what they compute in between.
 
 const atomicScratch = true // an exclusive store needs a register for how it went
 
@@ -30,15 +33,25 @@ const (
 	dmb   = 0xd5033bbf // dmb ish
 	ldaxr = 0x085ffc00 | uint32(tmpReg)<<5
 	stlxr = 0x0800fc00 | uint32(tmpReg)<<5
+	ldr   = 0x39400000 | uint32(tmpReg)<<5 // a plain load from the address, and
+	str   = 0x39000000 | uint32(tmpReg)<<5 // a plain store there
 )
 
 func (m *machine) atomicLoad(width int, d, a reg, off uint64) {
 	size := m.atomicAt(width, a, off)
+	if m.alone {
+		m.emit(ldr | size | uint32(d))
+		return
+	}
 	m.emit(0x08dffc00 | size | uint32(tmpReg)<<5 | uint32(d)) // ldar
 }
 
 func (m *machine) atomicStore(width int, x, a reg, _ reg, off uint64) {
 	size := m.atomicAt(width, a, off)
+	if m.alone {
+		m.emit(str | size | uint32(x))
+		return
+	}
 	m.emit(0x089ffc00 | size | uint32(tmpReg)<<5 | uint32(x)) // stlr
 	m.emit(dmb)
 }
@@ -48,6 +61,16 @@ func (m *machine) atomicStore(width int, x, a reg, _ reg, off uint64) {
 // other register of the access.
 func (m *machine) rmw(op, width int, d, a, x, s reg, off uint64) {
 	size := m.atomicAt(width, a, off)
+	if m.alone {
+		m.emit(ldr | size | uint32(d))
+		if op < 5 {
+			code := [...]uint32{0x8b000000, 0xcb000000, 0x8a000000, 0xaa000000, 0xca000000}[op]
+			m.emit(code | uint32(x)<<16 | uint32(d)<<5 | uint32(tmpReg2))
+			x = tmpReg2
+		}
+		m.emit(str | size | uint32(x))
+		return
+	}
 	if atomicLSE {
 		// ldaddal, ldclral, ldeoral, ldsetal and swpal, for what add,
 		// and with the complement, xor, or and the exchange are.
@@ -79,7 +102,7 @@ func (m *machine) rmw(op, width int, d, a, x, s reg, off uint64) {
 // are no other register of the access.
 func (m *machine) cmpxchg(width int, d, a, x, y, s reg, off uint64) {
 	size := m.atomicAt(width, a, off)
-	if atomicLSE {
+	if atomicLSE && !m.alone {
 		m.movRR(d, x)
 		m.emit(0x08e0fc00 | size | uint32(d)<<16 | uint32(tmpReg)<<5 | uint32(y)) // casal
 		return
@@ -95,6 +118,13 @@ func (m *machine) cmpxchg(width int, d, a, x, y, s reg, off uint64) {
 	default:
 		m.movRR(tmpReg2, x)
 	}
+	if m.alone {
+		m.emit(ldr | size | uint32(d))
+		m.emit(0xeb00001f | uint32(tmpReg2)<<16 | uint32(d)<<5) // cmp d, x17
+		m.emit(0x54000001 | 2<<5)                               // b.ne past the store
+		m.emit(str | size | uint32(y))
+		return
+	}
 	again := m.pos()
 	m.emit(ldaxr | size | uint32(d))
 	m.emit(0xeb00001f | uint32(tmpReg2)<<16 | uint32(d)<<5) // cmp d, x17
@@ -105,4 +135,8 @@ func (m *machine) cmpxchg(width int, d, a, x, y, s reg, off uint64) {
 }
 
 // fence is a barrier between the accesses before it and those after it.
-func (m *machine) fence() { m.emit(dmb) }
+func (m *machine) fence() {
+	if !m.alone {
+		m.emit(dmb)
+	}
+}

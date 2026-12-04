@@ -29,7 +29,10 @@ type Network struct {
 	wake   chan struct{}
 	frames chan []byte
 	next   []byte
-	wg     sync.WaitGroup
+	// told: the kernel has the interrupt for the frames that are pending,
+	// and has not looked at them since.
+	told bool
+	wg   sync.WaitGroup
 	// Whether the guest has sent a frame. Before that its Ethernet device is
 	// not up: nothing takes a frame for it, and one that is pending would
 	// interrupt the kernel for as long as it boots.
@@ -159,10 +162,16 @@ func (n *Network) peek() []byte {
 	}
 	return n.next
 }
+
+// raiseNetworkIRQ interrupts the kernel for frames that are pending, once
+// until the kernel looks at them: a kernel for several CPUs takes what is
+// pending wherever it lets interrupts in, and with an interrupt that
+// returned whenever it read the clock it would never get to the frames.
+// Only the kernel's first CPU has the network device, and calls this.
 func (m *machine) raiseNetworkIRQ() {
-	if m.net != nil && m.irq != 0 && len(m.net.peek()) > 0 {
-		v, _ := m.mem.ReadUint32Le(m.irq)
-		m.mem.WriteUint32Le(m.irq, v|1<<2)
+	if n := m.net; n != nil && !n.told && len(n.peek()) > 0 {
+		n.told = true
+		m.raise(1 << 2)
 	}
 }
 func (m *machine) network(name string, s []uint64) {
@@ -194,10 +203,11 @@ func (m *machine) network(name string, s []uint64) {
 		}
 		s[0] = s[1]
 	case "wasm_driver_net_rx_len":
+		n.told = false
 		s[0] = uint64(len(n.peek()))
 	case "wasm_driver_net_recv":
 		frame := n.peek()
-		n.next = nil
+		n.next, n.told = nil, false
 		if s[0] != 0 {
 			m.mem.Write(s[0], frame[:min(uint64(len(frame)), s[1])])
 		}

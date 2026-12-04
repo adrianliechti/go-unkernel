@@ -17,14 +17,16 @@ import (
 	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
-// The embedded kernels must route guest instructions to the host CPU, and
-// address their memory with as many bits as they are for.
+// The embedded kernels must route guest instructions to the host CPU,
+// address their memory with as many bits as they are for, and share it
+// between several CPUs or not.
 func TestBundleUsesHostCPU(t *testing.T) {
 	for _, b := range []struct {
 		name   string
 		kernel []byte
 		limit  uint64
-	}{{"Bundle", Bundle, MaxMemory}, {"Bundle32", Bundle32, Max32Memory}} {
+		shared bool
+	}{{"Bundle", Bundle, MaxMemory, true}, {"Bundle32", Bundle32, Max32Memory, false}} {
 		mod, err := kernel.Decode(b.kernel)
 		if err != nil {
 			t.Fatal(b.name, err)
@@ -44,6 +46,9 @@ func TestBundleUsesHostCPU(t *testing.T) {
 		}
 		if got := mod.MaxMemory(); got != b.limit {
 			t.Fatalf("%s reaches %d MiB of memory, not %d", b.name, got>>20, b.limit>>20)
+		}
+		if len(mod.Mems) != 1 || mod.Mems[0].Shared != b.shared {
+			t.Fatalf("%s: a memory that is shared between CPUs: %t", b.name, !b.shared)
 		}
 	}
 }

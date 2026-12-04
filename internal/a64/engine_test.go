@@ -10,10 +10,11 @@ import (
 // A machine is a guest without a kernel: memory, page tables, one struct
 // kw_cpu and one struct kw_regs.
 type machine struct {
-	t    *testing.T
-	ram  []byte
-	e    *Engine
-	next uint64 // next free physical page
+	t       *testing.T
+	ram     []byte
+	e       *Engine
+	next    uint64 // next free physical page
+	stepped int    // instructions that step ran in the engine's place
 }
 
 const (
@@ -480,6 +481,14 @@ func (m *machine) step() bool {
 		return false
 	}
 	to := m.reg(int(inst>>5&31)) + uint64(inst>>10&0xfff)*4
+	// What the reference does for a store: it tells whoever has code from
+	// the page, and stores.
+	page := m.ram[m.phys(to)&^0xfff:][:1<<12]
+	m.e.Stored(page)
+	if m.e.foreign != nil {
+		m.e.foreign(page)
+	}
+	m.stepped++
 	binary.LittleEndian.PutUint32(m.ram[m.phys(to):], uint32(m.reg(int(inst&31))))
 	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], pc+4)
 	return true
@@ -653,4 +662,83 @@ func TestCacheInstructions(t *testing.T) {
 	m.e.Flush(codeVA, codeVA+0x1000)
 	m.start(codeVA)
 	m.want("pc", m.pc(), codeVA+12)
+}
+
+// A guest with two CPUs has two engines on one memory, and each hears of
+// what the other does to the code that it has. One CPU's translated code
+// stores into a page for as long as the other has no code from it, and
+// through its engine and the reference from then on; the other looks at
+// its code again after each such store, and after an IC IVAU on either
+// CPU.
+func TestStoreIntoAnothersCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	const writerVA = codeVA + 0x1000
+	m.mapPage(writerVA, pteR|pteX)
+	other, err := New(m.ram, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(other.Close)
+	// The CPUs take turns, and here they share the registers too.
+	w := &machine{t: t, ram: m.ram, e: other}
+	for _, c := range [][2]*Engine{{m.e, other}, {other, m.e}} {
+		a, b := c[0], c[1]
+		a.foreign = b.Stored
+		a.Watch(b.Shut, func(page []byte) { b.Stored(page) })
+	}
+	// write is the writer's program: f becomes mov x0, #value; ret.
+	write := func(value uint32) {
+		w.code(writerVA, cat32(
+			[]uint32{movX9Jit},
+			movW11(0xd2800000|value<<5),
+			[]uint32{0xb900012b}, // str w11, [x9]
+			movW11(ret),
+			[]uint32{0xb900052b}, // str w11, [x9, #4]
+			[]uint32{svc})...)
+		other.Flush(writerVA, writerVA+0x1000) // the kernel wrote that
+		w.stepped = 0
+		w.start(writerVA)
+	}
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+
+	write(1)
+	if w.stepped != 0 {
+		t.Errorf("%d stores into a page that nobody has code from were not the translated code's", w.stepped)
+	}
+	m.want("x0", call(), 1)
+	if m.jitPage() == nil {
+		t.Fatal("the CPU that ran the code has no page for it")
+	}
+	// The other CPU has code from the page now: each store is one that it
+	// hears of.
+	for value := uint32(2); value < 5; value++ {
+		write(value)
+		if w.stepped != 2 {
+			t.Errorf("%d stores into a page that the other CPU has code from went through the reference, want 2", w.stepped)
+		}
+		m.want("x0 after the other CPU's store", call(), uint64(value))
+	}
+	// Code that the kernel wrote, and that the other CPU says is new.
+	m.code(jitVA, 0xd2800120) // mov x0, #9
+	w.code(writerVA, movX9Jit, icIvauX9, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	m.want("x0 after the other CPU's IC IVAU", call(), 9)
+	// The writer runs the code too: both have a page for it, and a store
+	// of either is one that the other hears of.
+	w.code(writerVA, movX9Jit, 0xd63f0120, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	w.want("x0 on the writer's CPU", w.reg(0), 9)
+	write(6)
+	m.want("x0 after a store of a CPU that has the code as well", call(), 6)
+	w.code(writerVA, movX9Jit, 0xd63f0120, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	w.want("x0 on the writer's CPU after its own store", w.reg(0), 6)
 }

@@ -1,12 +1,13 @@
-// Check a bundle, and that its memory has addresses of as many bits as it
-// should: node verify.mjs roomette.wasm 64
+// Check a bundle, that its memory has addresses of as many bits as it should,
+// and that it is for one CPU or for several: node verify.mjs roomette.wasm 64 several
 import { readFileSync } from "node:fs";
 
 const bytes = readFileSync(process.argv[2]);
 const wasm = new WebAssembly.Module(bytes);
 
-// memoryBits reads the limits of the memory that the module imports.
-function memoryBits(b) {
+// memoryFlags reads the limits of the memory that the module imports: 2 if
+// instances share it, 4 if its addresses have 64 bits.
+function memoryFlags(b) {
     let p = 8;
     const uleb = () => {
         let v = 0, shift = 1, byte;
@@ -44,7 +45,7 @@ function memoryBits(b) {
                 p++;
                 limits();
             } else if (kind === 2) {
-                return limits() & 4 ? 64 : 32;
+                return limits();
             } else if (kind === 3) {
                 p += 2;
             } else {
@@ -55,11 +56,20 @@ function memoryBits(b) {
     }
     throw new Error("the kernel imports no memory");
 }
-if (memoryBits(bytes) !== Number(process.argv[3])) {
-    throw new Error(`a memory with addresses of ${memoryBits(bytes)} bits, not of ${process.argv[3]}`);
+const flags = memoryFlags(bytes), bits = flags & 4 ? 64 : 32, several = process.argv[4] === "several";
+if (!["one", "several"].includes(process.argv[4])) {
+    throw new Error("for how many CPUs: one or several");
+}
+if (bits !== Number(process.argv[3])) {
+    throw new Error(`a memory with addresses of ${bits} bits, not of ${process.argv[3]}`);
+}
+// A kernel for several CPUs has a memory that its instances share, one per CPU.
+if (!!(flags & 2) !== several) {
+    throw new Error(`a kernel for ${flags & 2 ? "several CPUs" : "one CPU"}, not for ${process.argv[4]}`);
 }
 const imports = WebAssembly.Module.imports(wasm);
-for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa"]) {
+const cpus = several ? ["wasm_cpu_count", "wasm_cpu_start", "wasm_stack_drop", "wasm_init_flag"] : [];
+for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_set_isa", "cpu_x64_load_segment", "cpu_flush", "cpu_clear", "cpu_set_isa", ...cpus]) {
     if (!imports.some(i => i.module === "roomette" && i.name === name && i.kind === "function")) {
         throw new Error(`missing Go host import ${name}`);
     }
@@ -67,10 +77,13 @@ for (const name of ["cpu_run", "cpu_x64_run", "cpu_x64_isa_supported", "cpu_x64_
 if (imports.some(i => i.name.startsWith("kw_host_jit_")) ||
     WebAssembly.Module.exports(wasm).some(e => e.name === "kw_debug_run_ref") ||
     WebAssembly.Module.customSections(wasm, "unkernel.kernel.smp.kwpatch").length) {
-    throw new Error("unexpected embedded emulator or SMP kernel");
+    throw new Error("unexpected embedded emulator or code to patch per CPU");
 }
 const exported = WebAssembly.Module.exports(wasm).map(e => e.name).sort().join(" ");
-if (exported !== "_start crc32c kw_abi_version ret_from_fork wasm_host_irqs") {
+const expected = several
+    ? "__wasm_init_memory_flag _start crc32c kw_abi_version kw_irq_word kw_secondary_entry ret_from_fork wasm_host_irqs"
+    : "_start crc32c kw_abi_version ret_from_fork wasm_host_irqs";
+if (exported !== expected) {
     throw new Error(`unexpected kernel exports: ${exported}`);
 }
 if (imports.some(i => i.name.startsWith("wasm_driver_fb_") || i.name.startsWith("wasm_driver_virtio_"))) {

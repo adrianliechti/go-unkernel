@@ -36,6 +36,11 @@ type Options struct {
 	Hooks map[string]HookFunc
 	// StackSize is how much stack a task gets, 512 KiB if it is 0.
 	StackSize int
+	// Alone is for an instance of a shared memory that stays the only
+	// one: there is no Clone of it, and nothing but its own goroutine
+	// touches what its atomic accesses reach, so they are compiled as
+	// plain accesses, which cost less.
+	Alone bool
 	// Detached is for an instance that runs beside others on its memory
 	// (Clone): its code and theirs run without the Go runtime waiting for
 	// them when it stops the goroutines. It costs something whenever the
@@ -80,6 +85,7 @@ type Instance struct {
 	waiter   *waiter
 	dropped  []bool
 	detached bool
+	alone    bool // no Clone: the code's atomic accesses are plain ones
 	done     <-chan struct{}
 }
 
@@ -131,14 +137,14 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if p := hostProblem(); p != "" {
 		return nil, errors.New("kernel: " + p)
 	}
-	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize, detached: o.Detached, done: o.Done,
+	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize, alone: o.Alone, detached: o.Detached, done: o.Done,
 		waiters: &waiters{}, waiter: newWaiter(), dropped: make([]bool, len(m.Datas))}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
 	} else if inst.stack < 0 {
 		return nil, errors.New("kernel: negative task stack size")
 	}
-	c := newCompiler(m, uint64(len(o.Memory)))
+	c := newCompiler(m, uint64(len(o.Memory)), o.Alone)
 	for name, h := range o.Hooks {
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {

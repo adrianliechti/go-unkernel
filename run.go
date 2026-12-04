@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/host"
@@ -159,6 +160,56 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 // The kernel is a WebAssembly module. Run compiles it to the host's machine
 // code (internal/kernel) and serves what it imports: the devices, the clock
 // and the switch between Linux tasks.
+// A vcpu is one CPU of the guest: an instance of the kernel on a goroutine
+// of its own, the Linux tasks whose stacks of compiled code are on it, and
+// the guest CPU that runs their user code.
+type vcpu struct {
+	id     int
+	inst   *kernel.Instance
+	tier   *native
+	fork   int // the kernel's ret_from_fork
+	parked map[uint64]*kernel.Task
+	spare  []*kernel.Task // of tasks that ended: a few stacks for the next that begin
+}
+
+func (v *vcpu) retire(t *kernel.Task) {
+	if len(v.spare) < 16 {
+		v.spare = append(v.spare, t)
+	}
+}
+
+// switchTo is the kernel's switch from one Linux task to another on a CPU,
+// wasm_switch_to(prev, next, fresh, dead): a switch of stacks. The task
+// that comes back from it gets the task that switched to it.
+func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
+	prev, next := a[0], a[1]
+	to := v.parked[next]
+	delete(v.parked, next)
+	if uint32(a[2]) != 0 {
+		// A task of that name that never ran again has ended.
+		if to != nil {
+			v.retire(to)
+		}
+		if n := len(v.spare); n > 0 {
+			to, v.spare = v.spare[n-1], v.spare[:n-1]
+		} else {
+			to = v.inst.NewTask()
+		}
+		if err := to.Go(v.fork, prev, next); err != nil {
+			panic(err)
+		}
+	} else if to == nil {
+		panic(fmt.Sprintf("guest kernel switched to unknown task %#x on CPU %d", next, v.id))
+	}
+	// The stack that this runs on is free only once the other runs.
+	if uint32(a[3]) == 0 {
+		v.parked[prev] = t
+	} else {
+		v.retire(t)
+	}
+	t.Switch(to, prev)
+}
+
 func Run(parent context.Context, c Config) error {
 	size := c.Memory
 	if size == 0 {
@@ -175,6 +226,19 @@ func Run(parent context.Context, c Config) error {
 	}
 	if limit := mod.MaxMemory(); uint64(size) > limit {
 		return fmt.Errorf("roomette: memory of %d MiB: this kernel reaches %d MiB", size>>20, limit>>20)
+	}
+	// A kernel for several CPUs has a shared memory, and runs on one CPU
+	// too.
+	smp := len(mod.Mems) == 1 && mod.Mems[0].Shared
+	cpus := c.CPUs
+	if cpus == 0 {
+		cpus = 1
+	}
+	if cpus < 1 || cpus > MaxCPUs {
+		return fmt.Errorf("roomette: %d CPUs: there are 1 to %d", cpus, MaxCPUs)
+	}
+	if cpus > 1 && !smp {
+		return fmt.Errorf("roomette: %d CPUs: this kernel is for one", cpus)
 	}
 	if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
 		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == kernel.KindFunc
@@ -210,6 +274,7 @@ func Run(parent context.Context, c Config) error {
 	// host took, by name: the idle loop is poll_oneoff, the disks are
 	// wasm_driver_block_submit.
 	var spent map[string]*hostTime
+	var counted sync.Mutex
 	if os.Getenv("ROOMETTE_NATIVE_STATS") != "" {
 		spent = map[string]*hostTime{}
 		m.diskTime = make([][3]hostTime, len(c.Disks))
@@ -219,11 +284,20 @@ func Run(parent context.Context, c Config) error {
 		if spent == nil || h == nil {
 			return h
 		}
-		total := &hostTime{}
-		spent[name] = total
+		counted.Lock()
+		defer counted.Unlock()
+		total := spent[name]
+		if total == nil {
+			total = &hostTime{}
+			spent[name] = total
+		}
 		return func(t *kernel.Task, a []uint64) bool {
 			start := time.Now()
-			defer func() { total.calls, total.d = total.calls+1, total.d+time.Since(start) }()
+			defer func() {
+				counted.Lock()
+				total.calls, total.d = total.calls+1, total.d+time.Since(start)
+				counted.Unlock()
+			}()
 			return h(t, a)
 		}
 	}
@@ -260,63 +334,136 @@ func Run(parent context.Context, c Config) error {
 			return false
 		}
 	}
-	// Every Linux task has a stack of compiled code of its own, and all of
-	// them run on one goroutine: the kernel's switch from one to another,
-	// wasm_switch_to(prev, next, fresh, dead), is a switch of stacks. The
-	// task that comes back from it gets the task that switched to it.
+	// Every Linux task has a stack of compiled code of its own, and all
+	// those of a CPU run on one goroutine: the CPU's.
+	//
+	// With several CPUs the user code of the guest still runs on one of
+	// them at a time: the guest CPUs do not yet keep the guest's atomic
+	// instructions atomic among themselves, and what they tell each other
+	// of code that the guest changes (siblings) counts on it. The
+	// kernel's own code runs on all of them at once. A CPU that waits for
+	// its turn hears of an interrupt for it, and takes that first.
 	var (
-		inst   *kernel.Instance
-		fork   int
-		parked = map[uint64]*kernel.Task{}
-		spare  []*kernel.Task // of tasks that ended: a few stacks for the next that begin
+		turn    = make(chan struct{}, 1)
+		running sync.WaitGroup // the CPUs after the first
+		all     sync.Mutex     // what the CPUs share of the host: the CPUs that run, the console and files
+		vcpus   []*vcpu
+		ending  bool // no further CPU starts
+		others  *siblings
+		fork    int
+		mt      *mirrorTier
 	)
-	retire := func(t *kernel.Task) {
-		if len(spare) < 16 {
-			spare = append(spare, t)
+	defer func() {
+		for _, v := range vcpus {
+			v.tier.close()
 		}
+	}()
+	newCPU := func(id int) (*vcpu, error) {
+		tier, err := newTier(mem)
+		if err != nil {
+			return nil, fmt.Errorf("guest CPU: %w", err)
+		}
+		if others != nil {
+			others.join(tier)
+		}
+		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}}, nil
 	}
-	switchTo := func(t *kernel.Task, a []uint64) bool {
+	if cpus > 1 {
+		others = newSiblings(mem)
+	}
+	// guest runs the user code of a CPU's task, when it is the CPU's turn.
+	guest := func(v *vcpu, cpu uint64, run func() uint64) uint64 {
 		if ctx.Err() != nil {
 			runtime.Goexit()
 		}
-		prev, next := a[0], a[1]
-		to := parked[next]
-		delete(parked, next)
-		if uint32(a[2]) != 0 {
-			// A task of that name that never ran again has ended.
-			if to != nil {
-				retire(to)
-			}
-			if n := len(spare); n > 0 {
-				to, spare = spare[n-1], spare[:n-1]
-			} else {
-				to = inst.NewTask()
-			}
-			if err := to.Go(fork, prev, next); err != nil {
-				panic(err)
-			}
-		} else if to == nil {
-			panic(fmt.Sprintf("guest kernel switched to unknown task %#x", next))
+		if cpus == 1 {
+			return run()
 		}
-		// The stack that this runs on is free only once the other runs.
-		if uint32(a[3]) == 0 {
-			parked[prev] = t
-		} else {
-			retire(t)
+		select {
+		case turn <- struct{}{}:
+		default:
+			word := v.tier.irqWord(cpu)
+			wake := v.inst.Listen(word)
+			if v.tier.pending(word) {
+				v.inst.Unlisten(word)
+				return v.tier.interrupted(cpu)
+			}
+			select {
+			case turn <- struct{}{}:
+				v.inst.Unlisten(word)
+			case <-wake:
+				v.inst.Unlisten(word)
+				return v.tier.interrupted(cpu)
+			case <-ctx.Done():
+				runtime.Goexit()
+			}
 		}
-		t.Switch(to, prev)
-		return false
+		defer func() { <-turn }()
+		return run()
 	}
-	tier, err := newTier(mem)
+	first, err := newCPU(0)
 	if err != nil {
-		return fmt.Errorf("guest CPU: %w", err)
+		return err
 	}
-	defer tier.close()
-	var mt *mirrorTier
+	vcpus = append(vcpus, first)
 	if os.Getenv("ROOMETTE_MIRROR") == "1" {
+		if cpus > 1 {
+			return errors.New("roomette: ROOMETTE_MIRROR is for a guest with one CPU")
+		}
 		mt = newMirrorTier(mem)
 	}
-	imports := func(module, name string, ft kernel.FuncType) kernel.HostFunc {
+	var imports func(v *vcpu) func(module, name string, ft kernel.FuncType) kernel.HostFunc
+	var importFor func(v *vcpu, module, name string, ft kernel.FuncType) kernel.HostFunc
+	// startCPU is wasm_cpu_start(cpu, idle): another instance of the
+	// kernel, on a goroutine of its own, that begins with the CPU's idle
+	// task.
+	startCPU := func(id int, idle uint64) int32 {
+		const noMemory, invalid = -12, -22
+		all.Lock()
+		defer all.Unlock()
+		if ending || id <= 0 || id >= cpus || slices.ContainsFunc(vcpus, func(v *vcpu) bool { return v.id == id }) {
+			return invalid
+		}
+		entry, ok := first.inst.Func("kw_secondary_entry")
+		if !ok {
+			return invalid
+		}
+		v, err := newCPU(id)
+		if err != nil {
+			return noMemory
+		}
+		v.fork = fork
+		if v.inst, err = first.inst.Clone(resolver(imports(v), timed)); err != nil {
+			v.tier.close()
+			return noMemory
+		}
+		task := v.inst.NewTask()
+		if err := task.Go(entry, idle); err != nil {
+			v.tier.close()
+			return invalid
+		}
+		vcpus = append(vcpus, v)
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			_, err := v.inst.Run(task)
+			if err == nil {
+				err = fmt.Errorf("kernel task of CPU %d returned unexpectedly", id)
+			}
+			select {
+			case m.finished <- err:
+			case <-ctx.Done():
+			}
+		}()
+		return 0
+	}
+	imports = func(v *vcpu) func(module, name string, ft kernel.FuncType) kernel.HostFunc {
+		return func(module, name string, ft kernel.FuncType) kernel.HostFunc {
+			return importFor(v, module, name, ft)
+		}
+	}
+	importFor = func(v *vcpu, module, name string, ft kernel.FuncType) kernel.HostFunc {
+		tier := v.tier
 		if module != "roomette" && module != "wasi_snapshot_preview1" {
 			return nil
 		}
@@ -348,15 +495,22 @@ func Run(parent context.Context, c Config) error {
 		if module == "roomette" {
 			switch name {
 			case "cpu_run":
-				return adapt(ft, func(s []uint64) { s[0] = tier.run(s[0], s[1]) })
+				return adapt(ft, func(s []uint64) {
+					s[0] = guest(v, s[0], func() uint64 { return tier.run(s[0], s[1]) })
+				})
 			case "cpu_x64_run":
-				return adapt(ft, func(s []uint64) { s[0] = tier.runX64(s[0], s[1]) })
+				return adapt(ft, func(s []uint64) {
+					s[0] = guest(v, s[0], func() uint64 { return tier.runX64(s[0], s[1]) })
+				})
 			case "cpu_x64_isa_supported":
 				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
 			case "cpu_x64_set_isa":
-				return adapt(ft, func(s []uint64) { s[0] = tier.x86.SetISA(s[1]) })
+				return adapt(ft, func(s []uint64) { defer tier.own()(); s[0] = tier.x86.SetISA(s[1]) })
 			case "cpu_x64_load_segment":
-				return adapt(ft, func(s []uint64) { s[0] = tier.x86.LoadSegment(s[0], uint32(s[1]), uint32(s[2])) })
+				return adapt(ft, func(s []uint64) {
+					defer tier.own()()
+					s[0] = tier.x86.LoadSegment(s[0], uint32(s[1]), uint32(s[2]))
+				})
 			case "cpu_flush":
 				return adapt(ft, func(s []uint64) { tier.flush(s[1], s[2]) })
 			case "cpu_clear":
@@ -364,25 +518,52 @@ func Run(parent context.Context, c Config) error {
 			case "cpu_set_isa":
 				return adapt(ft, func(s []uint64) { s[0] = tier.setISA(s[1]) })
 			}
+			switch name {
+			case "wasm_switch_to":
+				return func(t *kernel.Task, a []uint64) bool {
+					if ctx.Err() != nil {
+						runtime.Goexit()
+					}
+					v.switchTo(t, a)
+					return false
+				}
+			case "wasm_stack_drop":
+				// A task that went on on another CPU left its stack here.
+				return adapt(ft, func(s []uint64) {
+					if t := v.parked[s[0]]; t != nil {
+						delete(v.parked, s[0])
+						v.retire(t)
+					}
+				})
+			case "wasm_cpu_count":
+				return adapt(ft, func(s []uint64) { s[0] = uint64(cpus) })
+			case "wasm_cpu_start":
+				return adapt(ft, func(s []uint64) { s[0] = uint64(uint32(startCPU(int(int32(s[0])), s[1]))) })
+			case "wasm_init_flag":
+				return adapt(ft, func(s []uint64) { s[0], _ = v.inst.Global("__wasm_init_memory_flag") })
+			}
 			if !knownDevice(name) {
 				return nil
-			}
-			if name == "wasm_switch_to" {
-				return switchTo
 			}
 			return adapt(ft, func(s []uint64) { m.device(name, s) })
 		}
 		switch name {
 		case "poll_oneoff":
+			var idle listener
 			return adapt(ft, func(s []uint64) {
-				s[0] = uint64(m.poll(ctx, s[0], s[1], s[2], s[3]))
+				if smp && idle == nil {
+					idle = v.inst
+				}
+				s[0] = uint64(m.poll(ctx, idle, s[0], s[1], s[2], s[3]))
 			})
 		case "sched_yield":
 			return adapt(ft, func(s []uint64) {
 				if ctx.Err() != nil {
 					runtime.Goexit()
 				}
-				m.raiseNetworkIRQ()
+				if v.id == 0 {
+					m.raiseNetworkIRQ()
+				}
 				runtime.Gosched()
 				s[0] = 0
 			})
@@ -403,7 +584,9 @@ func Run(parent context.Context, c Config) error {
 				if ctx.Err() != nil {
 					runtime.Goexit()
 				}
-				m.raiseNetworkIRQ()
+				if v.id == 0 {
+					m.raiseNetworkIRQ()
+				}
 				var ns int64
 				switch uint32(s[0]) {
 				case 0:
@@ -420,7 +603,14 @@ func Run(parent context.Context, c Config) error {
 				}
 			})
 		}
-		return adapt(ft, func(s []uint64) { s[0] = uint64(w.call(name, s)) })
+		if !smp {
+			return adapt(ft, func(s []uint64) { s[0] = uint64(w.call(name, s)) })
+		}
+		return adapt(ft, func(s []uint64) {
+			all.Lock()
+			defer all.Unlock()
+			s[0] = uint64(w.call(name, s))
+		})
 	}
 
 	// The kernel computes CRC32C a byte at a time; the host's processor
@@ -441,14 +631,16 @@ func Run(parent context.Context, c Config) error {
 		}}
 	}
 
-	resolve := func(module, name string, ft kernel.FuncType) kernel.HostFunc {
-		return timed(name, imports(module, name, ft))
-	}
-	inst, err = kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolve, Hooks: hooks})
+	// With one CPU the kernel's atomic accesses are plain ones: nothing
+	// comes between the parts of one, as long as the host changes the
+	// kernel's memory only from the kernel's own goroutine.
+	inst, err := kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolver(imports(first), timed), Hooks: hooks,
+		Alone: cpus == 1, Detached: cpus > 1, Done: ctx.Done()})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}
 	defer inst.Close()
+	first.inst = inst
 	start, ok1 := inst.Func("_start")
 	fork, ok2 := inst.Func("ret_from_fork")
 	irq, ok3 := inst.Global("wasm_host_irqs")
@@ -463,9 +655,9 @@ func Run(parent context.Context, c Config) error {
 	if v, err := inst.NewTask().Call(version); err != nil || (v != 4 && v != 6) {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
-	m.irq = irq
-	first := inst.NewTask()
-	if err := first.Go(start); err != nil {
+	m.irq, first.fork = irq, fork
+	task := inst.NewTask()
+	if err := task.Go(start); err != nil {
 		return err
 	}
 	// The kernel runs until it turns the machine off (proc_exit) or the
@@ -475,7 +667,7 @@ func Run(parent context.Context, c Config) error {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		_, err := inst.Run(first)
+		_, err := inst.Run(task)
 		if err == nil {
 			err = errors.New("kernel task returned unexpectedly")
 		}
@@ -490,8 +682,28 @@ func Run(parent context.Context, c Config) error {
 		err = parent.Err()
 	}
 	cancel()
+	// Each CPU ends where it next calls the host or waits. A CPU that
+	// spins for another one, which has ended, does neither: the kernel has
+	// a CPU stop where it spins once its word of interrupts tells it to.
+	all.Lock()
+	ending = true
+	for _, v := range vcpus {
+		if word, ok := v.inst.Global("kw_irq_word"); ok && cpus > 1 {
+			m.raiseAt(word, ipiStop)
+			v.inst.Notify(word, ^uint32(0))
+		}
+	}
+	all.Unlock()
 	<-stopped
+	running.Wait()
 	return err
+}
+
+// resolver is what answers for the imports of one CPU's instance.
+func resolver(imports func(module, name string, ft kernel.FuncType) kernel.HostFunc, timed func(string, kernel.HostFunc) kernel.HostFunc) func(module, name string, ft kernel.FuncType) kernel.HostFunc {
+	return func(module, name string, ft kernel.FuncType) kernel.HostFunc {
+		return timed(name, imports(module, name, ft))
+	}
 }
 
 func reportHostTime(spent map[string]*hostTime, disks [][3]hostTime) {

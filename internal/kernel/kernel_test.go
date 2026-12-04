@@ -29,7 +29,7 @@ func bundled(t testing.TB, name string) *Module {
 // procs says.
 func compiled(t testing.TB, m *Module, procs int) []byte {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
-	c := newCompiler(m, 3<<30)
+	c := newCompiler(m, 3<<30, false)
 	if _, err := c.module(); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func BenchmarkKernelCompile(b *testing.B) {
 			b.SetBytes(int64(body))
 			size := 0
 			for b.Loop() {
-				c := newCompiler(m, k.size)
+				c := newCompiler(m, k.size, false)
 				if _, err := c.module(); err != nil {
 					b.Fatal(err)
 				}

@@ -9,6 +9,7 @@
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
 //	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
+//	go run ./examples/bench -cpus 4              # with four guest CPUs
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
@@ -94,6 +95,7 @@ func main() {
 	busybox := flag.String("busybox", "", "a static Linux busybox to run the workloads on, instead of the initramfs's")
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
 	path := flag.String("kernel", "", "a kernel bundle to boot, instead of the embedded one")
+	cpus := flag.Int("cpus", 1, fmt.Sprintf("guest CPUs, from 1 to %d", roomette.MaxCPUs))
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
@@ -103,12 +105,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := run(flag.Args(), kernel, mode, *busybox, *memory<<20); err != nil {
+	if err := run(flag.Args(), kernel, mode, *busybox, *memory<<20, *cpus); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string, memory int64) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string, memory int64, cpus int) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -158,6 +160,7 @@ func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string,
 		Disks:     []roomette.Disk{raw, data},
 		InitFiles: files,
 		Memory:    memory,
+		CPUs:      cpus,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err

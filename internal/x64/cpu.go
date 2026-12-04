@@ -81,6 +81,9 @@ type CPU struct {
 	// stop, if set, is asked at each branch taken whether Run should stop
 	// at its target.
 	stop func(pc uint64) bool
+	// What Watch names.
+	foreign func(page []byte) bool
+	noted   func(page []byte)
 }
 
 func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
@@ -147,6 +150,26 @@ func (c *CPU) Flush(start, end uint64) {
 // Stored tells the translator of a store into a page that did not go
 // through it, and reports whether it has code from that page.
 func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(page) }
+
+// A guest with several CPUs has a translator for each, and a page that one
+// of them keeps code from takes no store of another's translated code that
+// the one does not hear of.
+
+// Watch names the function that reports whether another CPU's translator
+// has code from a page, so that a store to it is the interpreter's to
+// make, and the function that hears of each page which this translator
+// starts to keep code from.
+func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte)) {
+	c.foreign, c.noted = foreign, noted
+}
+
+// Shut makes translated code store into a page through the translator
+// again: another one starts to keep code from it.
+func (c *CPU) Shut(page []byte) {
+	if c.eng != nil {
+		c.eng.shut(page)
+	}
+}
 
 // Timed makes the translator measure how long it runs, and count by name
 // the instructions that it leaves to the interpreter.

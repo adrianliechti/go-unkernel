@@ -485,13 +485,23 @@ func (e *engine) notePage(mem []byte) *page {
 	pg := &page{mem: mem, was: bytes.Clone(mem)}
 	host := key(mem)
 	e.pages[host] = pg
+	e.shut(mem)
+	if e.c.noted != nil {
+		e.c.noted(mem)
+	}
+	return pg
+}
+
+// shut takes away what lets translated code store into a page without the
+// engine's hearing of it.
+func (e *engine) shut(mem []byte) {
+	host := key(mem)
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
 		if t := &e.st.tlb[i]; uintptr(t.host) == host {
 			t.wtag = emptyTag(uint64(i))
 		}
 	}
-	return pg
 }
 
 // unseen takes the page out of what says where code is, at every guest page
@@ -956,6 +966,9 @@ func (e *engine) fill(d *exitDesc) uintptr {
 			}
 		}
 		if o, ok := e.c.mem.(codeOwner); ok && o.HasCode(mem) {
+			return 0
+		}
+		if e.c.foreign != nil && e.c.foreign(mem) {
 			return 0
 		}
 	}

@@ -103,12 +103,19 @@ func TestAtomicAccesses(t *testing.T) {
 			if err := host.Commit(data); err != nil {
 				t.Fatal(err)
 			}
-			inst, err := Instantiate(mod, Options{Memory: data})
-			if err != nil {
-				t.Fatal(err)
+			// The accesses of an instance that stays alone on its
+			// memory do the same, with other instructions.
+			for _, alone := range []bool{false, true} {
+				inst, err := Instantiate(mod, Options{Memory: data, Alone: alone})
+				if err != nil {
+					t.Fatal(err)
+				}
+				atomicAccesses(t, fmt.Sprintf("%s, lse %t, alone %t", c.name, lse, alone), inst, data, c.size-64-c.off, c.off)
+				if _, err := inst.Clone(nil); (err != nil) != alone {
+					t.Errorf("%s: another instance of one that is alone %t: %v", c.name, alone, err)
+				}
+				inst.Close()
 			}
-			atomicAccesses(t, fmt.Sprintf("%s, lse %t", c.name, lse), inst, data, c.size-64-c.off, c.off)
-			inst.Close()
 			host.Release(reserved)
 		}
 	}

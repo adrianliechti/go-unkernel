@@ -310,6 +310,9 @@ type Engine struct {
 	// foreign reports whether another translator has code from a page:
 	// a store to it is the interpreter's to make.
 	foreign func(page []byte) bool
+	// noted hears of each page that the engine starts to keep code from,
+	// and said of each that the guest says has new code (Watch).
+	noted, said func(page []byte)
 
 	Stats Stats
 	Timed bool // measure the durations of Stats, which itself takes time
@@ -490,13 +493,50 @@ func (e *Engine) notePage(ppn uint64) *page {
 	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
 	e.pages[ppn] = pg
 	at := uint64(e.ramBase) + e.PhysBase + ppn<<12 // where the host has it
+	e.shut(at)
+	if e.noted != nil {
+		e.noted(e.PageBytes(ppn))
+	}
+	return pg
+}
+
+// shut takes away the entries that let translated code store into the page
+// which the host has at an address.
+func (e *Engine) shut(at uint64) {
 	for _, i := range e.tlbUsed {
 		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == at {
 			t.wtag = noPage
 		}
 	}
-	return pg
 }
+
+// A guest with several CPUs has an engine for each, and a page that one of
+// them keeps code from takes no store of another's translated code that
+// the one does not hear of. Watch, Stored and Shut are what the engines'
+// owner connects them with, besides the function that SetForeign names.
+
+// Watch names the function that hears of each page which the engine starts
+// to keep code from, and the one that hears of each page which the guest
+// says has new code (IC IVAU): that is for all of the guest's CPUs.
+func (e *Engine) Watch(noted, said func(page []byte)) { e.noted, e.said = noted, said }
+
+// Stored tells the engine of a store into a page that did not go through
+// it, and reports whether it has code from that page.
+func (e *Engine) Stored(page []byte) bool {
+	at := uint64(uintptr(unsafe.Pointer(&page[0])) - e.ramBase)
+	if at < e.PhysBase {
+		return false
+	}
+	pg := e.pages[(at-e.PhysBase)>>12]
+	if pg != nil {
+		e.loosen(pg)
+	}
+	return pg != nil
+}
+
+// Shut makes the engine's translated code store into a page through the
+// engine again: another engine starts to keep code from it.
+func (e *Engine) Shut(page []byte) { e.shut(uint64(uintptr(unsafe.Pointer(&page[0])))) }
 
 // unseen takes the page out of what says where code is, at every guest
 // page that it was found at.
@@ -575,6 +615,9 @@ func (e *Engine) icache(va uint64) {
 	if ppn, ok := e.Walk(va, pteV|pteU); ok {
 		if pg := e.pages[ppn]; pg != nil {
 			e.loosen(pg)
+		}
+		if e.said != nil {
+			e.said(e.PageBytes(ppn))
 		}
 	}
 }

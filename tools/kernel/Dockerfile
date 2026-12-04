@@ -44,7 +44,7 @@ COPY --from=linker /lld/bin/lld /lld/bin/lld
 COPY --from=guest-tools /opt/binaryen /opt/binaryen
 COPY patches/linux /build/patches/linux
 COPY include /build/include
-COPY cpu.c llvm-wrapper.py linux.sh roomette_defconfig /build/
+COPY cpu.c llvm-wrapper.py linux.sh roomette_defconfig smp.config /build/
 RUN --network=none bash linux.sh
 
 FROM guest-tools AS boot
@@ -64,8 +64,8 @@ COPY --from=kernel /build/vmlinux.wasm /build/vmlinux32.wasm ./
 COPY --from=boot /build/base.cpio .
 COPY --from=disk /build/datadisk.gz .
 COPY bundle.mjs verify.mjs ./
-RUN --network=none node bundle.mjs vmlinux.wasm roomette.wasm && node verify.mjs roomette.wasm 64 && \
-    node bundle.mjs vmlinux32.wasm roomette32.wasm && node verify.mjs roomette32.wasm 32
+RUN --network=none node bundle.mjs vmlinux.wasm roomette.wasm && node verify.mjs roomette.wasm 64 several && \
+    node bundle.mjs vmlinux32.wasm roomette32.wasm && node verify.mjs roomette32.wasm 32 one
 
 FROM scratch AS artifact
 COPY --from=bundle /build/roomette.wasm /build/roomette32.wasm /
