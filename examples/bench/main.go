@@ -8,6 +8,7 @@
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
+//	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
@@ -92,17 +93,22 @@ func main() {
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
 	busybox := flag.String("busybox", "", "a static Linux busybox to run the workloads on, instead of the initramfs's")
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
+	path := flag.String("kernel", "", "a kernel bundle to boot, instead of the embedded one")
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
 		log.Fatalf("unknown sync mode %q", *name)
 	}
-	if err := run(flag.Args(), mode, *busybox, *memory<<20); err != nil {
+	kernel, err := roomette.KernelBytes(*path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := run(flag.Args(), kernel, mode, *busybox, *memory<<20); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string, memory int64) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -133,7 +139,7 @@ func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) 
 	}
 	defer raw.File.Close()
 	raw.Sync = mode
-	template, err := roomette.DataDiskTemplate(roomette.Bundle)
+	template, err := roomette.DataDiskTemplate(kernel)
 	if err != nil {
 		return err
 	}
@@ -147,7 +153,7 @@ func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) 
 	files["init"] = []byte(script.String())
 	t := &timer{start: time.Now()}
 	err = roomette.Run(context.Background(), roomette.Config{
-		Kernel:    roomette.Bundle,
+		Kernel:    kernel,
 		Console:   t,
 		Disks:     []roomette.Disk{raw, data},
 		InitFiles: files,

@@ -10,8 +10,11 @@ import (
 )
 
 // kernel is the bundled kernel, decoded.
-func kernel(t testing.TB) *Module {
-	b, err := os.ReadFile("../../bundle/roomette.wasm")
+func kernel(t testing.TB) *Module { return bundled(t, "roomette.wasm") }
+
+// bundled is one of the bundle's kernels, decoded.
+func bundled(t testing.TB, name string) *Module {
+	b, err := os.ReadFile("../../bundle/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,19 +52,32 @@ func TestKernelCodeInPieces(t *testing.T) {
 	}
 }
 
-// BenchmarkKernelCompile times the compiling of the bundled kernel, which
-// a start waits for.
+// BenchmarkKernelCompile times the compiling of the bundled kernels, which
+// a start waits for: the one with 64-bit addresses for a memory of up to
+// 4 GiB and for a larger one, whose accesses are masked, and the one with
+// 32-bit addresses.
 func BenchmarkKernelCompile(b *testing.B) {
-	m := kernel(b)
-	body := 0
-	for _, c := range m.Codes {
-		body += len(c.Body)
-	}
-	b.SetBytes(int64(body))
-	for b.Loop() {
-		c := newCompiler(m, 3<<30)
-		if _, err := c.module(); err != nil {
-			b.Fatal(err)
-		}
+	for _, k := range []struct {
+		name, file string
+		size       uint64
+	}{{"64", "roomette.wasm", 3 << 30}, {"64-above-4GiB", "roomette.wasm", 6 << 30}, {"32", "roomette32.wasm", 3 << 30}} {
+		b.Run(k.name, func(b *testing.B) {
+			m := bundled(b, k.file)
+			body := 0
+			for _, c := range m.Codes {
+				body += len(c.Body)
+			}
+			b.SetBytes(int64(body))
+			size := 0
+			for b.Loop() {
+				c := newCompiler(m, k.size)
+				if _, err := c.module(); err != nil {
+					b.Fatal(err)
+				}
+				code, unit := c.bytes()
+				size = len(code) * unit
+			}
+			b.ReportMetric(float64(size), "code-bytes")
+		})
 	}
 }
