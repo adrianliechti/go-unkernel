@@ -18,7 +18,7 @@ Roomette requires Go 1.27.4 or later.
 go get github.com/adrianliechti/roomette
 ```
 
-The embedded kernel and initramfs add about 8.5 MiB to the executable.
+The embedded kernel and initramfs add about 7.5 MiB to the executable.
 
 ## Usage
 
