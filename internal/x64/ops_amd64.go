@@ -31,6 +31,7 @@ const (
 	kAVX   // an instruction of AVX or AVX2 (avx_amd64.go)
 	kTouch // reaches for memory and does nothing with it
 	kMXCSR // loads the control and status of SSE
+	kFCW   // stores or loads the control word of x87, which the state has
 )
 
 // An opInfo says how one mnemonic is translated. Only what is listed here
@@ -89,6 +90,7 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kVex}, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX)
 	set(opInfo{kind: kTouch}, x.CLFLUSH)
 	set(opInfo{kind: kMXCSR}, x.LDMXCSR)
+	set(opInfo{kind: kFCW}, x.FNSTCW, x.FLDCW)
 	set(opInfo{kind: kSSE, size: 4, store: true}, x.STMXCSR)
 	set(opInfo{kind: kLea}, x.LEA)
 	set(opInfo{kind: kNop}, x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE,
@@ -267,6 +269,12 @@ func classify(i *x.Inst, p *parsed) opInfo {
 		}
 	case kMXCSR:
 		if !mem || p.esc != 1 || p.op != 0xae || p.reg != 2 || p.rep != 0 || p.lock || p.opsize {
+			return opInfo{}
+		}
+	case kFCW:
+		// d9 /7 and d9 /5, of memory, with no prefix that x87 gives a
+		// meaning (FSTCW is FWAIT and FNSTCW, two instructions).
+		if !mem || p.esc != 0 || p.op != 0xd9 || p.reg != 7 && p.reg != 5 || p.rep != 0 || p.lock || p.opsize {
 			return opInfo{}
 		}
 	case kPush:
