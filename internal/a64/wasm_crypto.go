@@ -626,10 +626,10 @@ func (t *wtr) cryptoWide(inst uint32) bool {
 		c.SIMD(w.V128Xor)
 		c.LocalTee(x)
 		c.I32Const(k)
-		c.SIMD(sShrU[3])
+		c.SIMD(w.VShrU[3])
 		c.LocalGet(x)
 		c.I32Const(64 - k)
-		c.SIMD(sShl[3])
+		c.SIMD(w.VShl[3])
 		c.SIMD(w.V128Or)
 		t.vput(d, 1)
 		return true

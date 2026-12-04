@@ -476,6 +476,57 @@ const (
 	V128Or       = 80
 	V128Xor      = 81
 	I8x16Bitmask = 100
+
+	I64x2Splat    = 0x12
+	I16x8Extract  = 0x19 // extract_lane_u
+	I16x8Replace  = 0x1a
+	I32x4Extract  = 0x1b
+	I32x4Replace  = 0x1c
+	I64x2Extract  = 0x1d
+	I64x2Replace  = 0x1e
+	F32x4Extract  = 0x1f
+	F32x4Replace  = 0x20
+	F64x2Extract  = 0x21
+	F64x2Replace  = 0x22
+	I8x16LtU      = 0x26
+	V128Bitselect = 0x52
+	V128AnyTrue   = 0x53
+	I8x16Popcnt   = 0x62
+)
+
+// SIMD instructions by the size of their lanes: 8, 16, 32 and 64 bits; 0
+// where there is none.
+var (
+	VAdd  = [4]uint32{0x6e, 0x8e, 0xae, 0xce}
+	VSub  = [4]uint32{0x71, 0x91, 0xb1, 0xd1}
+	VMul  = [4]uint32{0, 0x95, 0xb5, 0xd5}
+	VEq   = [4]uint32{0x23, 0x2d, 0x37, 0xd6}
+	VGtS  = [4]uint32{0x27, 0x31, 0x3b, 0xd9}
+	VGeS  = [4]uint32{0x2b, 0x35, 0x3f, 0xdb}
+	VLtS  = [4]uint32{0x25, 0x2f, 0x39, 0xd8}
+	VLeS  = [4]uint32{0x29, 0x33, 0x3d, 0xda}
+	VGtU  = [4]uint32{0x28, 0x32, 0x3c, 0}
+	VGeU  = [4]uint32{0x2c, 0x36, 0x40, 0}
+	VMinS = [4]uint32{0x76, 0x96, 0xb6, 0}
+	VMinU = [4]uint32{0x77, 0x97, 0xb7, 0}
+	VMaxS = [4]uint32{0x78, 0x98, 0xb8, 0}
+	VMaxU = [4]uint32{0x79, 0x99, 0xb9, 0}
+	VAbs  = [4]uint32{0x60, 0x80, 0xa0, 0xc0}
+	VNeg  = [4]uint32{0x61, 0x81, 0xa1, 0xc1}
+	VShl  = [4]uint32{0x6b, 0x8b, 0xab, 0xcb}
+	VShrS = [4]uint32{0x6c, 0x8c, 0xac, 0xcc}
+	VShrU = [4]uint32{0x6d, 0x8d, 0xad, 0xcd}
+	// To lanes of this size from the low half's of half the size, signed;
+	// +1 from the high half, +2 unsigned.
+	VExtend = [4]uint32{0, 0x87, 0xa7, 0xc7}
+	// The sums of pairs of lanes of half the size: signed, +1 unsigned.
+	VPairs = [4]uint32{0, 0x7c, 0x7e, 0}
+	// The products of lanes of half the size, of the low half, signed;
+	// +1 of the high half, +2 unsigned.
+	VExtMul = [4]uint32{0, 0x9c, 0xbc, 0xdc}
+	// extract_lane, unsigned, and replace_lane.
+	VExtract = [4]uint32{I8x16Extract, I16x8Extract, I32x4Extract, I64x2Extract}
+	VReplace = [4]uint32{I8x16Replace, I16x8Replace, I32x4Replace, I64x2Replace}
 )
 
 // MemoryFill fills memory mem: destination, value and length are on the

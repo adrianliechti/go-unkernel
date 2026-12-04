@@ -15,8 +15,6 @@ import (
 // lane by lane, and written at the end, as an element of a source may be
 // in the destination.
 
-var replaceLane = map[uint32]uint32{8: 0x17, 16: 0x1a, 32: 0x1c, 64: 0x1e}
-
 // elem pushes element e of eb bits of Vn as an i64, sign-extended if
 // signed.
 func (t *wtr) elem(n uint32, e int, eb uint32, signed bool) {
@@ -42,7 +40,7 @@ func (t *wtr) lanes(eb uint32, at, elems int, start func(), f func(e int)) {
 		if eb < 64 {
 			c.Op(w.I32WrapI64)
 		}
-		c.SIMDLane(replaceLane[eb], byte(at+e))
+		c.SIMDLane(w.VReplace[bits.TrailingZeros32(eb)-3], byte(at+e))
 		c.LocalSet(r)
 	}
 	c.LocalGet(r)
@@ -887,23 +885,23 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 	}
 	wide := func(r uint32, signed bool) {
 		t.vget(r)
-		c.SIMD(sExtend[size+1] + q + 2*boolU32(!signed))
+		c.SIMD(w.VExtend[size+1] + q + 2*boolU32(!signed))
 	}
 	switch op {
 	case 4, 6: // ADDHN, SUBHN, RADDHN, RSUBHN: the high halves of the sums
 		t.vget(n)
 		t.vget(m)
 		if op == 4 {
-			c.SIMD(sAdd[size+1])
+			c.SIMD(w.VAdd[size+1])
 		} else {
-			c.SIMD(sSub[size+1])
+			c.SIMD(w.VSub[size+1])
 		}
 		if u == 1 {
 			c.V128Const(splatBytes(1<<(eb-1), 2*eb))
-			c.SIMD(sAdd[size+1])
+			c.SIMD(w.VAdd[size+1])
 		}
 		c.I32Const(int32(eb))
-		c.SIMD(sShrU[size+1])
+		c.SIMD(w.VShrU[size+1])
 		t.narrow(d, q, size)
 		return true
 	case 5, 7: // SABAL, SABDL and the unsigned: |a - b| < 2^eb
@@ -913,29 +911,29 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 		c.LocalSet(b)
 		c.LocalTee(a)
 		c.LocalGet(b)
-		c.SIMD([2][4]uint32{sMaxS, sMaxU}[u][size])
+		c.SIMD([2][4]uint32{w.VMaxS, w.VMaxU}[u][size])
 		c.LocalGet(a)
 		c.LocalGet(b)
-		c.SIMD([2][4]uint32{sMinS, sMinU}[u][size])
-		c.SIMD(sSub[size])
-		c.SIMD(sExtend[size+1] + q + 2) // unsigned
+		c.SIMD([2][4]uint32{w.VMinS, w.VMinU}[u][size])
+		c.SIMD(w.VSub[size])
+		c.SIMD(w.VExtend[size+1] + q + 2) // unsigned
 		if op == 5 {
 			t.vget(d)
-			c.SIMD(sAdd[size+1])
+			c.SIMD(w.VAdd[size+1])
 		}
 	case 8, 10, 12: // SMLAL, SMLSL, SMULL and the unsigned
 		t.vget(n)
 		t.vget(m)
-		c.SIMD(sExtMul[size+1] + q + 2*u)
+		c.SIMD(w.VExtMul[size+1] + q + 2*u)
 		if op != 12 {
 			p := t.vtmp(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
 			if op == 8 {
-				c.SIMD(sAdd[size+1])
+				c.SIMD(w.VAdd[size+1])
 			} else {
-				c.SIMD(sSub[size+1])
+				c.SIMD(w.VSub[size+1])
 			}
 		}
 	default: // SADDL, SADDW, SSUBL, SSUBW and the unsigned
@@ -946,18 +944,14 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 		}
 		wide(m, u == 0)
 		if op < 2 {
-			c.SIMD(sAdd[size+1])
+			c.SIMD(w.VAdd[size+1])
 		} else {
-			c.SIMD(sSub[size+1])
+			c.SIMD(w.VSub[size+1])
 		}
 	}
 	t.vput(d, 1)
 	return true
 }
-
-// sExtMul are WebAssembly's extmul by the size of the products: low half,
-// signed; +1 high, +2 unsigned.
-var sExtMul = [4]uint32{0, 0x9c, 0xbc, 0xdc}
 
 func boolU32(b bool) uint32 {
 	if b {
@@ -1088,16 +1082,16 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 	case 0, 4, 8: // MLA, MLS, MUL
 		t.vget(n)
 		spl()
-		c.SIMD(sMul[size])
+		c.SIMD(w.VMul[size])
 		if op != 8 {
 			p := t.vtmp(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
 			if op == 0 {
-				c.SIMD(sAdd[size])
+				c.SIMD(w.VAdd[size])
 			} else {
-				c.SIMD(sSub[size])
+				c.SIMD(w.VSub[size])
 			}
 		}
 		t.vput(d, q)
@@ -1105,16 +1099,16 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 	case 2, 6, 10: // SMLAL, SMLSL, SMULL and the unsigned
 		t.vget(n)
 		spl()
-		c.SIMD(sExtMul[size+1] + q + 2*u)
+		c.SIMD(w.VExtMul[size+1] + q + 2*u)
 		if op != 10 {
 			p := t.vtmp(0)
 			c.LocalSet(p)
 			t.vget(d)
 			c.LocalGet(p)
 			if op == 2 {
-				c.SIMD(sAdd[size+1])
+				c.SIMD(w.VAdd[size+1])
 			} else {
-				c.SIMD(sSub[size+1])
+				c.SIMD(w.VSub[size+1])
 			}
 		}
 		t.vput(d, 1)
@@ -1448,8 +1442,8 @@ func (t *wtr) dot(n uint32, mv func(), d, q, u uint32) {
 	for half := range uint32(2) {
 		c.LocalGet(a)
 		c.LocalGet(b)
-		c.SIMD(sExtMul[1] + half + 2*u)
-		c.SIMD(sPairs[2] + u)
+		c.SIMD(w.VExtMul[1] + half + 2*u)
+		c.SIMD(w.VPairs[2] + u)
 	}
 	l := t.vtmp(4)
 	h := t.vtmp(5)
@@ -1468,9 +1462,9 @@ func (t *wtr) dot(n uint32, mv func(), d, q, u uint32) {
 	c.LocalGet(l)
 	c.LocalGet(h)
 	c.Shuffle(odds)
-	c.SIMD(sAdd[2])
+	c.SIMD(w.VAdd[2])
 	t.vget(d)
-	c.SIMD(sAdd[2])
+	c.SIMD(w.VAdd[2])
 	t.vput(d, q)
 }
 
@@ -1484,13 +1478,13 @@ func (t *wtr) clmul8(a, b uint32, size uint32) {
 	for k := range int32(8) {
 		c.LocalGet(a)
 		c.I32Const(k)
-		c.SIMD(sShl[size])
+		c.SIMD(w.VShl[size])
 		// All ones where bit k of b is set.
 		c.LocalGet(b)
 		c.I32Const(eb - 1 - k)
-		c.SIMD(sShl[size])
+		c.SIMD(w.VShl[size])
 		c.I32Const(eb - 1)
-		c.SIMD(sShrS[size])
+		c.SIMD(w.VShrS[size])
 		c.SIMD(w.V128And)
 		c.SIMD(w.V128Xor)
 	}
@@ -1503,7 +1497,7 @@ func (t *wtr) pmull(n, m, d, q, size uint32) {
 		a, b := t.vtmp(0), t.vtmp(2)
 		for k, r := range [2]uint32{n, m} {
 			t.vget(r)
-			c.SIMD(sExtend[1] + q + 2)
+			c.SIMD(w.VExtend[1] + q + 2)
 			c.LocalSet([2]uint32{a, b}[k])
 		}
 		t.clmul8(a, b, 1)

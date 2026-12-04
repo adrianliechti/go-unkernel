@@ -149,10 +149,10 @@ func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
 				case 1, 2, 4:
 					c.Mem(xload(n), 0, 0, 0)
 					c.Op(w.I32WrapI64)
-					c.SIMDLane(map[int]uint32{1: sI8Replace, 2: sI16Replace, 4: sI32Replace}[n], 0)
+					c.SIMDLane(map[int]uint32{1: w.I8x16Replace, 2: w.I16x8Replace, 4: w.I32x4Replace}[n], 0)
 				default:
 					c.Mem(w.I64Load, 0, 0, 0)
-					c.SIMDLane(sI64Replace, 0)
+					c.SIMDLane(w.I64x2Replace, 0)
 				}
 			}
 		default:
@@ -200,9 +200,9 @@ func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
 			c.LocalGet(h)
 			c.LocalGet(l)
 			if n == 8 {
-				c.SIMDLane(sI64Extract, 0)
+				c.SIMDLane(w.I64x2Extract, 0)
 			} else {
-				c.SIMDLane(sI32Extract, 0)
+				c.SIMDLane(w.I32x4Extract, 0)
 				c.Op(w.I64ExtendI32U)
 			}
 			c.Mem(xstore(n), 0, 0, 0)
@@ -409,9 +409,9 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 		return t.flocal(k, func() {
 			c.LocalGet(v[j][e/perLane])
 			if k.Dbl {
-				c.SIMDLane(sF64Extract, byte(e%perLane))
+				c.SIMDLane(w.F64x2Extract, byte(e%perLane))
 			} else {
-				c.SIMDLane(sF32Extract, byte(e%perLane))
+				c.SIMDLane(w.F32x4Extract, byte(e%perLane))
 			}
 		})
 	}
@@ -459,9 +459,9 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 		c.LocalGet(l)
 		c.LocalGet(r)
 		if k.Dbl {
-			c.SIMDLane(sF64Replace, byte(el%perLane))
+			c.SIMDLane(w.F64x2Replace, byte(el%perLane))
 		} else {
-			c.SIMDLane(sF32Replace, byte(el%perLane))
+			c.SIMDLane(w.F32x4Replace, byte(el%perLane))
 		}
 		c.LocalSet(l)
 	}

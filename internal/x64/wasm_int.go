@@ -1918,7 +1918,6 @@ func (t *xwtr) crc32() bool {
 	c.LocalSet(v)
 	// 32 bits at a time: crc ^= them, and a step for each.
 	for half := 0; half < n; half += 4 {
-		bits := int64(8 * min(4, n-half))
 		c.LocalGet(crc)
 		c.LocalGet(v)
 		if half > 0 {
@@ -1927,26 +1926,7 @@ func (t *xwtr) crc32() bool {
 		}
 		c.I64Const(0xffffffff)
 		c.Op(w.I64And, w.I64Xor)
-		c.LocalSet(crc)
-		c.I64Const(bits)
-		c.LocalSet(i)
-		c.Loop(w.Void)
-		c.LocalGet(crc)
-		c.I64Const(1)
-		c.Op(w.I64ShrU)
-		c.I64Const(0x82f63b78)
-		c.I64Const(0)
-		c.LocalGet(crc)
-		c.I64Const(1)
-		c.Op(w.I64And, w.I64Sub, w.I64And, w.I64Xor)
-		c.LocalSet(crc)
-		c.LocalGet(i)
-		c.I64Const(1)
-		c.Op(w.I64Sub)
-		c.LocalTee(i)
-		c.Op(w.I64Eqz, w.I32Eqz)
-		c.BrIf(0)
-		c.End()
+		wasmjit.CRC32(c, crc, i, 8*min(4, n-half), wasmjit.CRC32Castagnoli)
 	}
 	return t.writeReg(ra, func() { c.LocalGet(crc) })
 }

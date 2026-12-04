@@ -202,7 +202,7 @@ var sseNeeds = map[x.Op]uint64{
 type sseWiden struct {
 	times  int  // extends
 	from   int  // bytes of the source
-	size   int  // of an element of the source, as sExtend has it
+	size   int  // of an element of the source, as w.VExtend has it
 	signed bool // or zero
 }
 
@@ -254,16 +254,16 @@ func (t *xwtr) sseInt() bool {
 		t.xget(s)
 		switch size {
 		case 1:
-			c.SIMDLane(sI8Extract, byte(e))
+			c.SIMDLane(w.I8x16Extract, byte(e))
 			c.Op(w.I64ExtendI32U)
 		case 2:
-			c.SIMDLane(sI16Extract, byte(e))
+			c.SIMDLane(w.I16x8Extract, byte(e))
 			c.Op(w.I64ExtendI32U)
 		case 4:
-			c.SIMDLane(sI32Extract, byte(e))
+			c.SIMDLane(w.I32x4Extract, byte(e))
 			c.Op(w.I64ExtendI32U)
 		default:
-			c.SIMDLane(sI64Extract, byte(e))
+			c.SIMDLane(w.I64x2Extract, byte(e))
 		}
 		c.LocalSet(v)
 		switch dst := a.(type) {
@@ -292,7 +292,7 @@ func (t *xwtr) sseInt() bool {
 			e = imm >> 4 & 3
 			if s, isX := xmmOf(b); isX {
 				t.xget(s)
-				c.SIMDLane(sI32Extract, byte(imm>>6&3))
+				c.SIMDLane(w.I32x4Extract, byte(imm>>6&3))
 				c.Op(w.I64ExtendI32U)
 			} else if m, isMem := b.(x.Mem); isMem && t.lane == nil {
 				h, ok := t.vmem(m, 4, wasmjit.Load, false)
@@ -331,15 +331,15 @@ func (t *xwtr) sseInt() bool {
 			switch size {
 			case 1:
 				c.Op(w.I32WrapI64)
-				c.SIMDLane(sI8Replace, byte(e))
+				c.SIMDLane(w.I8x16Replace, byte(e))
 			case 2:
 				c.Op(w.I32WrapI64)
-				c.SIMDLane(sI16Replace, byte(e))
+				c.SIMDLane(w.I16x8Replace, byte(e))
 			case 4:
 				c.Op(w.I32WrapI64)
-				c.SIMDLane(sI32Replace, byte(e))
+				c.SIMDLane(w.I32x4Replace, byte(e))
 			default:
-				c.SIMDLane(sI64Replace, byte(e))
+				c.SIMDLane(w.I64x2Replace, byte(e))
 			}
 			if op == x.INSERTPS && imm&15 != 0 {
 				var keep [16]byte
@@ -368,14 +368,14 @@ func (t *xwtr) sseInt() bool {
 			t.xget(d)
 			src()
 			c.SIMD(w.V128And)
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U)
 			c.I64Const(6)
 			c.Op(w.I64Shl)
 			src()
 			t.xget(d)
 			c.SIMD(w.V128AndNot)
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U, w.I64Or)
 		})
 		return true
@@ -398,14 +398,14 @@ func (t *xwtr) sseInt() bool {
 			if !ok {
 				return false
 			}
-			src = func() { c.LocalGet(h); c.Mem(xload(wd.from), 0, 0, 0); c.SIMD(sI64Splat) }
+			src = func() { c.LocalGet(h); c.Mem(xload(wd.from), 0, 0, 0); c.SIMD(w.I64x2Splat) }
 		} else {
 			return false
 		}
 		t.putXMM(d, func() {
 			src()
 			for k := range wd.times {
-				c.SIMD(sExtend[wd.size+k+1] + 2*boolU32(!wd.signed))
+				c.SIMD(w.VExtend[wd.size+k+1] + 2*boolU32(!wd.signed))
 			}
 		})
 		return true
@@ -423,7 +423,7 @@ func (t *xwtr) sseInt() bool {
 		bits := int64(8 * sh[0])
 		cnt := t.local(w.I64)
 		src()
-		c.SIMDLane(sI64Extract, 0)
+		c.SIMDLane(w.I64x2Extract, 0)
 		c.LocalSet(cnt)
 		arith := op == x.PSRAW || op == x.PSRAD
 		t.putXMM(d, func() {
@@ -471,15 +471,15 @@ func (t *xwtr) sseInt() bool {
 			size := map[x.Op]int{x.PSIGNB: 0, x.PSIGNW: 1, x.PSIGND: 2}[op]
 			// -d where s < 0, zero where s is, else d.
 			t.xget(d)
-			c.SIMD(sNeg[size])
+			c.SIMD(w.VNeg[size])
 			t.xget(d)
 			src()
 			c.V128Const([16]byte{})
-			c.SIMD(sLtS[size])
-			c.SIMD(sBitselect)
+			c.SIMD(w.VLtS[size])
+			c.SIMD(w.V128Bitselect)
 			src()
 			c.V128Const([16]byte{})
-			c.SIMD(sEq[size])
+			c.SIMD(w.VEq[size])
 			c.SIMD(w.V128AndNot)
 		case x.PHADDW, x.PHADDD, x.PHSUBW, x.PHSUBD, x.PHADDSW, x.PHSUBSW:
 			size := 2
@@ -502,9 +502,9 @@ func (t *xwtr) sseInt() bool {
 			lsize := map[int]int{2: 1, 4: 2}[size]
 			switch op {
 			case x.PHADDW, x.PHADDD:
-				c.SIMD(sAdd[lsize])
+				c.SIMD(w.VAdd[lsize])
 			case x.PHSUBW, x.PHSUBD:
-				c.SIMD(sSub[lsize])
+				c.SIMD(w.VSub[lsize])
 			case x.PHADDSW:
 				c.SIMD(0x8f)
 			default:
@@ -516,10 +516,10 @@ func (t *xwtr) sseInt() bool {
 			lo, hi := t.local(w.V128), t.local(w.V128)
 			for k, l := range [2]uint32{lo, hi} {
 				t.xget(d)
-				c.SIMD(sExtend[1] + uint32(k) + 2)
+				c.SIMD(w.VExtend[1] + uint32(k) + 2)
 				src()
-				c.SIMD(sExtend[1] + uint32(k))
-				c.SIMD(sMul[1])
+				c.SIMD(w.VExtend[1] + uint32(k))
+				c.SIMD(w.VMul[1])
 				c.LocalSet(l)
 			}
 			var evens, odds [16]byte
@@ -545,12 +545,12 @@ func (t *xwtr) sseInt() bool {
 			for k, l := range [2]uint32{lo, hi} {
 				t.xget(d)
 				src()
-				c.SIMD(sExtMul[2] + uint32(k) + u)
+				c.SIMD(w.VExtMul[2] + uint32(k) + u)
 				if op == x.PMULHRSW {
 					c.V128Const(splatBytes(0x4000, 32))
-					c.SIMD(sAdd[2])
+					c.SIMD(w.VAdd[2])
 					c.I32Const(15)
-					c.SIMD(sShrS[2])
+					c.SIMD(w.VShrS[2])
 				}
 				c.LocalSet(l)
 			}
@@ -570,13 +570,13 @@ func (t *xwtr) sseInt() bool {
 			ad := t.local(w.V128)
 			t.xget(d)
 			src()
-			c.SIMD(sMaxU[0])
+			c.SIMD(w.VMaxU[0])
 			t.xget(d)
 			src()
-			c.SIMD(sMinU[0])
-			c.SIMD(sSub[0])
-			c.SIMD(sPairs[1] + 1)
-			c.SIMD(sPairs[2] + 1)
+			c.SIMD(w.VMinU[0])
+			c.SIMD(w.VSub[0])
+			c.SIMD(w.VPairs[1] + 1)
+			c.SIMD(w.VPairs[2] + 1)
 			c.LocalSet(ad)
 			var ev, od [16]byte
 			for k := range 4 {
@@ -590,7 +590,7 @@ func (t *xwtr) sseInt() bool {
 			c.LocalGet(ad)
 			c.V128Const([16]byte{})
 			c.Shuffle(od)
-			c.SIMD(sAdd[3])
+			c.SIMD(w.VAdd[3])
 		case x.PALIGNR:
 			// The bytes of s:d from the constant's on; zeros past them.
 			var lanes, keep [16]byte
@@ -617,11 +617,11 @@ func (t *xwtr) sseInt() bool {
 			for _, f := range []func(){func() { t.xget(d) }, src} {
 				f()
 				c.I32Const(32)
-				c.SIMD(sShl[3])
+				c.SIMD(w.VShl[3])
 				c.I32Const(32)
-				c.SIMD(sShrS[3])
+				c.SIMD(w.VShrS[3])
 			}
-			c.SIMD(sMul[3])
+			c.SIMD(w.VMul[3])
 		case x.PBLENDW:
 			var lanes [16]byte
 			for k := range 8 {
@@ -639,8 +639,8 @@ func (t *xwtr) sseInt() bool {
 			t.xget(d)
 			t.xget(0)
 			c.I32Const(7)
-			c.SIMD(sShrS[0])
-			c.SIMD(sBitselect)
+			c.SIMD(w.VShrS[0])
+			c.SIMD(w.V128Bitselect)
 		case x.MPSADBW:
 			// Eight sums of |d - s| of four bytes: d's from each of eight
 			// on, s's four that the constant chooses.
@@ -661,14 +661,14 @@ func (t *xwtr) sseInt() bool {
 				c.LocalSet(sk)
 				c.LocalGet(dk)
 				c.LocalGet(sk)
-				c.SIMD(sMaxU[0])
+				c.SIMD(w.VMaxU[0])
 				c.LocalGet(dk)
 				c.LocalGet(sk)
-				c.SIMD(sMinU[0])
-				c.SIMD(sSub[0])
-				c.SIMD(sExtend[1] + 2) // i16x8.extend_low_i8x16_u
+				c.SIMD(w.VMinU[0])
+				c.SIMD(w.VSub[0])
+				c.SIMD(w.VExtend[1] + 2) // i16x8.extend_low_i8x16_u
 				if k > 0 {
-					c.SIMD(sAdd[1])
+					c.SIMD(w.VAdd[1])
 				}
 			}
 		case x.PHMINPOSUW:
@@ -686,20 +686,20 @@ func (t *xwtr) sseInt() bool {
 				c.LocalGet(least)
 				c.Shuffle(lanes)
 				c.LocalGet(least)
-				c.SIMD(sMinU[1])
+				c.SIMD(w.VMinU[1])
 				c.LocalSet(least)
 			}
 			c.V128Const([16]byte{})
 			c.LocalGet(least)
-			c.SIMDLane(sI16Extract, 0)
+			c.SIMDLane(w.I16x8Extract, 0)
 			c.LocalGet(v)
 			c.LocalGet(least)
-			c.SIMD(sEq[1])
+			c.SIMD(w.VEq[1])
 			c.SIMD(0x84) // i16x8.bitmask
 			c.Op(w.I32Ctz)
 			c.I32Const(16)
 			c.Op(w.I32Shl, w.I32Or, w.I64ExtendI32U)
-			c.SIMDLane(sI64Replace, 0)
+			c.SIMDLane(w.I64x2Replace, 0)
 		}
 	})
 	return true

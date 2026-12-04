@@ -653,6 +653,8 @@ func (t *wtr) fpTemp(ty byte) uint32 {
 	switch ty {
 	case w.I32:
 		return t.itmp()
+	case w.I64:
+		return t.jtmp()
 	case w.F64:
 		return t.ftmp(wDouble)
 	}

@@ -11,44 +11,6 @@ import (
 // mask and reduce bytes so. Those that saturate set FPSR.QC, which
 // WebAssembly does not tell, and are left to the interpreter.
 
-// WebAssembly's SIMD instructions, by the size of their lanes (8, 16, 32
-// and 64 bits); 0 where there is none.
-var (
-	sAdd  = [4]uint32{0x6e, 0x8e, 0xae, 0xce}
-	sSub  = [4]uint32{0x71, 0x91, 0xb1, 0xd1}
-	sMul  = [4]uint32{0, 0x95, 0xb5, 0xd5}
-	sEq   = [4]uint32{0x23, 0x2d, 0x37, 0xd6}
-	sGtS  = [4]uint32{0x27, 0x31, 0x3b, 0xd9}
-	sGeS  = [4]uint32{0x2b, 0x35, 0x3f, 0xdb}
-	sLtS  = [4]uint32{0x25, 0x2f, 0x39, 0xd8}
-	sLeS  = [4]uint32{0x29, 0x33, 0x3d, 0xda}
-	sGtU  = [4]uint32{0x28, 0x32, 0x3c, 0}
-	sGeU  = [4]uint32{0x2c, 0x36, 0x40, 0}
-	sMinS = [4]uint32{0x76, 0x96, 0xb6, 0}
-	sMinU = [4]uint32{0x77, 0x97, 0xb7, 0}
-	sMaxS = [4]uint32{0x78, 0x98, 0xb8, 0}
-	sMaxU = [4]uint32{0x79, 0x99, 0xb9, 0}
-	sAbs  = [4]uint32{0x60, 0x80, 0xa0, 0xc0}
-	sNeg  = [4]uint32{0x61, 0x81, 0xa1, 0xc1}
-	sShl  = [4]uint32{0x6b, 0x8b, 0xab, 0xcb}
-	sShrS = [4]uint32{0x6c, 0x8c, 0xac, 0xcc}
-	sShrU = [4]uint32{0x6d, 0x8d, 0xad, 0xcd}
-	// To lanes of this size from the low half's of half the size, signed;
-	// +1 from the high half, +2 unsigned.
-	sExtend = [4]uint32{0, 0x87, 0xa7, 0xc7}
-	// The sums of pairs of lanes of half the size: signed, +1 unsigned.
-	sPairs = [4]uint32{0, 0x7c, 0x7e, 0}
-	// extract_lane, unsigned.
-	sLane = [4]uint32{0x16, 0x19, 0x1b, 0x1d}
-)
-
-const (
-	sSwizzle   = 0x0e
-	sBitselect = 0x52
-	sPopcnt    = 0x62
-	sLtU8      = 0x26
-)
-
 // lowHalf masks the low 64 bits of a vector.
 var lowHalf = [16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
@@ -172,13 +134,13 @@ func (t *wtr) vcmp(size uint32, unsigned, gt bool) {
 	}
 	switch {
 	case unsigned && gt:
-		c.SIMD(sGtU[size])
+		c.SIMD(w.VGtU[size])
 	case unsigned:
-		c.SIMD(sGeU[size])
+		c.SIMD(w.VGeU[size])
 	case gt:
-		c.SIMD(sGtS[size])
+		c.SIMD(w.VGtS[size])
 	default:
-		c.SIMD(sGeS[size])
+		c.SIMD(w.VGeS[size])
 	}
 }
 
@@ -237,31 +199,31 @@ func (t *wtr) vsame(inst uint32) bool {
 		t.vcmp(size, u, false)
 	case 0x10:
 		if u {
-			c.SIMD(sSub[size])
+			c.SIMD(w.VSub[size])
 		} else {
-			c.SIMD(sAdd[size])
+			c.SIMD(w.VAdd[size])
 		}
 	case 0x11:
 		if u {
-			c.SIMD(sEq[size])
+			c.SIMD(w.VEq[size])
 		} else {
 			// CMTST: all ones where n & m is not zero.
 			c.SIMD(w.V128And)
 			c.V128Const([16]byte{})
-			c.SIMD(sEq[size])
+			c.SIMD(w.VEq[size])
 			c.SIMD(w.V128Not)
 		}
 	case 0x0c, 0x14:
 		if u {
-			c.SIMD(sMaxU[size])
+			c.SIMD(w.VMaxU[size])
 		} else {
-			c.SIMD(sMaxS[size])
+			c.SIMD(w.VMaxS[size])
 		}
 	case 0x0d, 0x15:
 		if u {
-			c.SIMD(sMinU[size])
+			c.SIMD(w.VMinU[size])
 		} else {
-			c.SIMD(sMinS[size])
+			c.SIMD(w.VMinS[size])
 		}
 	case 0x0e: // SABD, UABD: the greater less the lesser
 		a, b := t.vtmp(0), t.vtmp(1)
@@ -269,33 +231,33 @@ func (t *wtr) vsame(inst uint32) bool {
 		c.LocalTee(a)
 		c.LocalGet(b)
 		if u {
-			c.SIMD(sMaxU[size])
+			c.SIMD(w.VMaxU[size])
 		} else {
-			c.SIMD(sMaxS[size])
+			c.SIMD(w.VMaxS[size])
 		}
 		c.LocalGet(a)
 		c.LocalGet(b)
 		if u {
-			c.SIMD(sMinU[size])
+			c.SIMD(w.VMinU[size])
 		} else {
-			c.SIMD(sMinS[size])
+			c.SIMD(w.VMinS[size])
 		}
-		c.SIMD(sSub[size])
+		c.SIMD(w.VSub[size])
 	case 0x12: // MLA, MLS
-		c.SIMD(sMul[size])
+		c.SIMD(w.VMul[size])
 		p := t.vtmp(0)
 		c.LocalSet(p)
 		t.vget(d)
 		c.LocalGet(p)
 		if u {
-			c.SIMD(sSub[size])
+			c.SIMD(w.VSub[size])
 		} else {
-			c.SIMD(sAdd[size])
+			c.SIMD(w.VAdd[size])
 		}
 	case 0x13:
-		c.SIMD(sMul[size])
+		c.SIMD(w.VMul[size])
 	case 0x17:
-		c.SIMD(sAdd[size])
+		c.SIMD(w.VAdd[size])
 	}
 	t.vput(d, q)
 	return true
@@ -327,12 +289,12 @@ func (t *wtr) vmisc(inst uint32) bool {
 			return false
 		}
 		t.vget(n)
-		c.SIMD(sPairs[size+1] + u)
+		c.SIMD(w.VPairs[size+1] + u)
 	case 0x05: // CNT, NOT
 		switch {
 		case u == 0 && size == 0:
 			t.vget(n)
-			c.SIMD(sPopcnt)
+			c.SIMD(w.I8x16Popcnt)
 		case u == 1 && size == 0:
 			t.vget(n)
 			c.SIMD(w.V128Not)
@@ -348,14 +310,14 @@ func (t *wtr) vmisc(inst uint32) bool {
 			c.LocalGet(x)
 			c.V128Const(bytes16(15))
 			c.SIMD(w.V128And)
-			c.SIMD(sSwizzle)
+			c.SIMD(w.I8x16Swizzle)
 			c.I32Const(4)
-			c.SIMD(sShl[0])
+			c.SIMD(w.VShl[0])
 			c.V128Const(rev)
 			c.LocalGet(x)
 			c.I32Const(4)
-			c.SIMD(sShrU[0])
-			c.SIMD(sSwizzle)
+			c.SIMD(w.VShrU[0])
+			c.SIMD(w.I8x16Swizzle)
 			c.SIMD(w.V128Or)
 		default:
 			return false
@@ -365,9 +327,9 @@ func (t *wtr) vmisc(inst uint32) bool {
 			return false
 		}
 		t.vget(n)
-		c.SIMD(sExtend[size+1] + q + 2)
+		c.SIMD(w.VExtend[size+1] + q + 2)
 		c.I32Const(int32(eb * 8))
-		c.SIMD(sShl[size+1])
+		c.SIMD(w.VShl[size+1])
 		t.vput(d, 1)
 		return true
 	case 0x08, 0x09, 0x0a, 0x0b: // the comparisons with zero, ABS, NEG
@@ -376,11 +338,11 @@ func (t *wtr) vmisc(inst uint32) bool {
 		}
 		t.vget(n)
 		if op == 0x0b {
-			c.SIMD([2][4]uint32{sAbs, sNeg}[u][size])
+			c.SIMD([2][4]uint32{w.VAbs, w.VNeg}[u][size])
 			break
 		}
 		c.V128Const([16]byte{})
-		c.SIMD([3][2][4]uint32{{sGtS, sGeS}, {sEq, sLeS}, {sLtS}}[op-8][u][size])
+		c.SIMD([3][2][4]uint32{{w.VGtS, w.VGeS}, {w.VEq, w.VLeS}, {w.VLtS}}[op-8][u][size])
 	case 0x12: // XTN
 		if u == 1 || size == 3 {
 			return false
@@ -469,16 +431,16 @@ func (t *wtr) vacross(inst uint32) bool {
 			c.SIMD(w.V128And)
 		}
 		for s := size + 1; s <= 2; s++ {
-			c.SIMD(sPairs[s] + u)
+			c.SIMD(w.VPairs[s] + u)
 		}
 		for _, by := range []int{8, 4} {
 			c.LocalTee(v)
 			c.LocalGet(v)
 			c.LocalGet(v)
 			c.Shuffle(down(by))
-			c.SIMD(sAdd[2])
+			c.SIMD(w.VAdd[2])
 		}
-		c.SIMDLane(sLane[2], 0)
+		c.SIMDLane(w.VExtract[2], 0)
 		if size == 0 {
 			c.I32Const(0xffff)
 			c.Op(w.I32And)
@@ -492,18 +454,18 @@ func (t *wtr) vacross(inst uint32) bool {
 			c.Shuffle(down(by))
 			switch {
 			case op == 0x1b:
-				c.SIMD(sAdd[size])
+				c.SIMD(w.VAdd[size])
 			case op == 0x0a && u == 1:
-				c.SIMD(sMaxU[size])
+				c.SIMD(w.VMaxU[size])
 			case op == 0x0a:
-				c.SIMD(sMaxS[size])
+				c.SIMD(w.VMaxS[size])
 			case u == 1:
-				c.SIMD(sMinU[size])
+				c.SIMD(w.VMinU[size])
 			default:
-				c.SIMD(sMinS[size])
+				c.SIMD(w.VMinS[size])
 			}
 		}
-		c.SIMDLane(sLane[size], 0)
+		c.SIMDLane(w.VExtract[size], 0)
 	}
 	c.Op(w.I64ExtendI32U)
 	c.LocalSet(t.t0)
@@ -539,20 +501,20 @@ func (t *wtr) vshift(inst uint32) bool {
 		switch {
 		case right < eb:
 			c.I32Const(int32(right))
-			c.SIMD([2][4]uint32{sShrS, sShrU}[u][size])
+			c.SIMD([2][4]uint32{w.VShrS, w.VShrU}[u][size])
 		case u == 1: // all of the bits out
 			c.Drop()
 			c.V128Const([16]byte{})
 		default: // all but the sign
 			c.I32Const(int32(eb - 1))
-			c.SIMD(sShrS[size])
+			c.SIMD(w.VShrS[size])
 		}
 		if op == 0x02 {
 			r := t.vtmp(0)
 			c.LocalSet(r)
 			t.vget(d)
 			c.LocalGet(r)
-			c.SIMD(sAdd[size])
+			c.SIMD(w.VAdd[size])
 		}
 		t.vput(d, q)
 	case 0x0a: // SHL
@@ -561,7 +523,7 @@ func (t *wtr) vshift(inst uint32) bool {
 		}
 		t.vget(n)
 		c.I32Const(int32(left))
-		c.SIMD(sShl[size])
+		c.SIMD(w.VShl[size])
 		t.vput(d, q)
 	case 0x10: // SHRN
 		if u == 1 || eb == 64 {
@@ -569,17 +531,17 @@ func (t *wtr) vshift(inst uint32) bool {
 		}
 		t.vget(n)
 		c.I32Const(int32(right))
-		c.SIMD(sShrU[size+1])
+		c.SIMD(w.VShrU[size+1])
 		t.narrow(d, q, size)
 	case 0x14: // SSHLL, USHLL
 		if eb == 64 {
 			return false
 		}
 		t.vget(n)
-		c.SIMD(sExtend[size+1] + q + 2*u)
+		c.SIMD(w.VExtend[size+1] + q + 2*u)
 		if left != 0 {
 			c.I32Const(int32(left))
-			c.SIMD(sShl[size+1])
+			c.SIMD(w.VShl[size+1])
 		}
 		t.vput(d, 1)
 	default:
@@ -666,9 +628,9 @@ func (t *wtr) vtable(inst uint32) bool {
 		c.LocalGet(ix)
 		if k > 0 {
 			c.V128Const(bytes16(byte(16 * k)))
-			c.SIMD(sSub[0])
+			c.SIMD(w.VSub[0])
 		}
-		c.SIMD(sSwizzle)
+		c.SIMD(w.I8x16Swizzle)
 		if k > 0 {
 			c.SIMD(w.V128Or)
 		}
@@ -678,8 +640,8 @@ func (t *wtr) vtable(inst uint32) bool {
 		t.vget(d)
 		c.LocalGet(ix)
 		c.V128Const(bytes16(byte(16 * regs)))
-		c.SIMD(sLtU8)
-		c.SIMD(sBitselect)
+		c.SIMD(w.I8x16LtU)
+		c.SIMD(w.V128Bitselect)
 	}
 	t.vput(d, q)
 	return true

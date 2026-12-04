@@ -89,7 +89,7 @@ func (t *xwtr) vexOwn() bool {
 				return false
 			}
 			l := t.v128Local(src[0])
-			value = func() { c.LocalGet(l); c.SIMDLane(sI64Extract, 0) }
+			value = func() { c.LocalGet(l); c.SIMDLane(w.I64x2Extract, 0) }
 		} else if r, isReg := b.(x.Reg); isReg {
 			if _, rn, _ := regInfo(r); rn != n {
 				return false
@@ -109,7 +109,7 @@ func (t *xwtr) vexOwn() bool {
 				return t.writeReg(r, func() { c.LocalGet(v) })
 			}
 		}
-		lo := t.v128Local(func() { zero(); c.LocalGet(v); c.SIMDLane(sI64Replace, 0) })
+		lo := t.v128Local(func() { zero(); c.LocalGet(v); c.SIMDLane(w.I64x2Replace, 0) })
 		return t.vexWrite(a, lo, lo)
 	case x.VPBROADCASTB, x.VPBROADCASTW, x.VPBROADCASTD, x.VPBROADCASTQ, x.VBROADCASTSS, x.VBROADCASTSD,
 		x.VBROADCASTF128, x.VBROADCASTI128:
@@ -245,7 +245,7 @@ func (t *xwtr) vexOwn() bool {
 					c.SIMD(w.V128Or)
 				}
 			}
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U)
 			c.I64Const(6)
 			c.Op(w.I64Shl)
@@ -257,7 +257,7 @@ func (t *xwtr) vexOwn() bool {
 					c.SIMD(w.V128Or)
 				}
 			}
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U, w.I64Or)
 		})
 		return true
@@ -276,6 +276,7 @@ var vexOther = map[x.Op]bool{
 	x.VPERMILPS: true, x.VPERMILPD: true, x.VPERMD: true, x.VPERMPS: true,
 	x.VPSLLVD: true, x.VPSLLVQ: true, x.VPSRLVD: true, x.VPSRLVQ: true, x.VPSRAVD: true,
 	x.VTESTPS: true, x.VTESTPD: true,
+	x.VCVTPH2PS: true, x.VCVTPS2PH: true,
 }
 
 // vexLegacy is the instruction of SSE that a VEX one is on a lane.
@@ -318,6 +319,54 @@ func (t *xwtr) vexOthers() bool {
 	}
 	z := t.v128Local(zero)
 	switch op {
+	case x.VCVTPH2PS:
+		// Halves as singles, exactly: an infinity or a NaN is the
+		// interpreter's.
+		s, _, ok := read(a[1])
+		if !ok {
+			return false
+		}
+		out := [2]uint32{z, z}
+		for k := range size / 16 {
+			out[k] = t.v128Local(zero)
+			for j := range 4 {
+				d := t.em.HalfLoad(func() { c.LocalGet(s[0]); c.SIMDLane(w.I16x8Extract, byte(4*k+j)) })
+				c.LocalGet(out[k])
+				c.LocalGet(d)
+				c.Op(w.F32DemoteF64)
+				c.SIMDLane(w.F32x4Replace, byte(j))
+				c.LocalSet(out[k])
+			}
+		}
+		return t.vexWrite(a[0], out[0], out[1])
+	case x.VCVTPS2PH:
+		// Singles as halves, rounded to nearest: as the constant says, or
+		// as MXCSR does, which fp has be the default.
+		_, ssize, isV := vectorReg(a[1])
+		if !isV || imm&4 == 0 && imm&3 != 0 {
+			return false
+		}
+		s, _, ok := read(a[1])
+		if !ok {
+			return false
+		}
+		e := t.fp()
+		lo := t.v128Local(zero)
+		for el := range ssize / 4 {
+			d, h := t.local(w.F64), t.local(w.I64)
+			c.LocalGet(s[el/4])
+			c.SIMDLane(w.F32x4Extract, byte(el%4))
+			c.Op(w.F64PromoteF32)
+			c.LocalSet(d)
+			e.HalfStore(d)
+			c.LocalSet(h)
+			c.LocalGet(lo)
+			c.LocalGet(h)
+			c.Op(w.I32WrapI64)
+			c.SIMDLane(w.I16x8Replace, byte(el))
+			c.LocalSet(lo)
+		}
+		return t.vexWrite(a[0], lo, z)
 	case x.VCVTPS2PD, x.VCVTDQ2PD:
 		// The source's low elements, a lane's of the destination at a
 		// time.
@@ -485,9 +534,9 @@ func (t *xwtr) vexOthers() bool {
 						c.V128Const(splatBytes(3, 32))
 						c.SIMD(w.V128And)
 						c.I32Const(2)
-						c.SIMD(sShl[2])
+						c.SIMD(w.VShl[2])
 						c.V128Const(splatBytes(0x01010101, 32))
-						c.SIMD(sMul[2])
+						c.SIMD(w.VMul[2])
 						c.V128Const(splatBytes(0x03020100, 32))
 					} else {
 						c.I32Const(1)
@@ -495,12 +544,12 @@ func (t *xwtr) vexOthers() bool {
 						c.V128Const(splatBytes(1, 64))
 						c.SIMD(w.V128And)
 						c.I32Const(3)
-						c.SIMD(sShl[3])
+						c.SIMD(w.VShl[3])
 						c.V128Const(splatBytes(0x0101010101010101, 64))
-						c.SIMD(sMul[3])
+						c.SIMD(w.VMul[3])
 						c.V128Const(splatBytes(0x0706050403020100, 64))
 					}
-					c.SIMD(sAdd[0])
+					c.SIMD(w.VAdd[0])
 				})
 				out[k] = t.v128Local(func() { c.LocalGet(s[k]); c.LocalGet(idx); c.SIMD(w.I8x16Swizzle) })
 			}
@@ -526,11 +575,11 @@ func (t *xwtr) vexOthers() bool {
 				c.V128Const(splatBytes(7, 32))
 				c.SIMD(w.V128And)
 				c.I32Const(2)
-				c.SIMD(sShl[2])
+				c.SIMD(w.VShl[2])
 				c.V128Const(splatBytes(0x01010101, 32))
-				c.SIMD(sMul[2])
+				c.SIMD(w.VMul[2])
 				c.V128Const(splatBytes(0x03020100, 32))
-				c.SIMD(sAdd[0])
+				c.SIMD(w.VAdd[0])
 			})
 			out[k] = t.v128Local(func() {
 				c.LocalGet(s[0])
@@ -539,7 +588,7 @@ func (t *xwtr) vexOthers() bool {
 				c.LocalGet(s[1])
 				c.LocalGet(at)
 				c.V128Const(splatBytes(0x10, 8))
-				c.SIMD(sSub[0])
+				c.SIMD(w.VSub[0])
 				c.SIMD(w.I8x16Swizzle)
 				c.SIMD(w.V128Or)
 			})
@@ -566,9 +615,9 @@ func (t *xwtr) vexOthers() bool {
 				cnt := t.local(w.I64)
 				c.LocalGet(s[k])
 				if wide {
-					c.SIMDLane(sI64Extract, byte(j))
+					c.SIMDLane(w.I64x2Extract, byte(j))
 				} else {
-					c.SIMDLane(sI32Extract, byte(j))
+					c.SIMDLane(w.I32x4Extract, byte(j))
 					c.Op(w.I64ExtendI32U)
 				}
 				c.LocalSet(cnt)
@@ -576,7 +625,7 @@ func (t *xwtr) vexOthers() bool {
 				c.LocalGet(h[k])
 				switch {
 				case wide:
-					c.SIMDLane(sI64Extract, byte(j))
+					c.SIMDLane(w.I64x2Extract, byte(j))
 					c.LocalGet(cnt)
 					c.Op(map[x.Op]byte{x.VPSLLVQ: w.I64Shl, x.VPSRLVQ: w.I64ShrU}[op])
 					c.I64Const(0)
@@ -584,9 +633,9 @@ func (t *xwtr) vexOthers() bool {
 					c.I64Const(64)
 					c.Op(w.I64LtU)
 					c.Select()
-					c.SIMDLane(sI64Replace, byte(j))
+					c.SIMDLane(w.I64x2Replace, byte(j))
 				case op == x.VPSRAVD:
-					c.SIMDLane(sI32Extract, byte(j))
+					c.SIMDLane(w.I32x4Extract, byte(j))
 					c.LocalGet(cnt)
 					c.I64Const(31)
 					c.LocalGet(cnt)
@@ -594,9 +643,9 @@ func (t *xwtr) vexOthers() bool {
 					c.Op(w.I64LtU)
 					c.Select()
 					c.Op(w.I32WrapI64, w.I32ShrS)
-					c.SIMDLane(sI32Replace, byte(j))
+					c.SIMDLane(w.I32x4Replace, byte(j))
 				default:
-					c.SIMDLane(sI32Extract, byte(j))
+					c.SIMDLane(w.I32x4Extract, byte(j))
 					c.LocalGet(cnt)
 					c.Op(w.I32WrapI64)
 					c.Op(map[x.Op]byte{x.VPSLLVD: w.I32Shl, x.VPSRLVD: w.I32ShrU}[op])
@@ -605,7 +654,7 @@ func (t *xwtr) vexOthers() bool {
 					c.I64Const(32)
 					c.Op(w.I64LtU)
 					c.Select()
-					c.SIMDLane(sI32Replace, byte(j))
+					c.SIMDLane(w.I32x4Replace, byte(j))
 				}
 				c.LocalSet(out[k])
 			}
@@ -639,7 +688,7 @@ func (t *xwtr) vexOthers() bool {
 			}
 			c.V128Const(sign)
 			c.SIMD(w.V128And)
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U)
 			c.I64Const(6)
 			c.Op(w.I64Shl)
@@ -653,7 +702,7 @@ func (t *xwtr) vexOthers() bool {
 			}
 			c.V128Const(sign)
 			c.SIMD(w.V128And)
-			c.SIMD(sAnyTrue)
+			c.SIMD(w.V128AnyTrue)
 			c.Op(w.I32Eqz, w.I64ExtendI32U, w.I64Or)
 		})
 		return true

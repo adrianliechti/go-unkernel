@@ -18,32 +18,33 @@ import (
 
 // Kinds of the VEX instructions that vexInst encodes.
 const (
-	vNDS      = iota // V, H, W: reg, vvvv, rm
-	vNDSI            // and a constant
-	v2               // V, W
-	v2I              // and a constant
-	vS               // scalar V, H, W, of 128 bits
-	vSI              // and a constant
-	vShift           // a shift by a constant: vvvv, rm (a register), /n
-	vIs4             // V, H, W, and a register in the constant's top bits
-	v128             // V, W of 128 bits
-	vYmm             // V, W of 256 bits
-	vYmmI            // and a constant
-	vNDSYmmI         // V, H, W of 256 bits and a constant
-	vExtract         // W (rm), V (reg) of 256 bits, and a constant
-	vMask            // a general register, and an XMM or YMM register
-	vRegOnly         // V, H, W, with W a register
-	vMemOnly         // V, W of 256 bits, W memory
-	vSIAll           // V, H, W of 128 bits, and any constant
-	vFromGPR         // V, H, E: E a general register or memory
-	vFromGPRI        // and a constant
-	vToGPR           // G, W: G a general register
-	vToGPRI          // G, U, I: of registers alone
-	vToE             // E, V, I: E a general register or memory
-	vStore           // M, V of 128 bits
-	vMemL            // V, M or M, V, of either size
-	vNDSYmm          // V, H, W of 256 bits
-	vHalf            // V, H, M; or V, H, U if there is a register form
+	vNDS       = iota // V, H, W: reg, vvvv, rm
+	vNDSI             // and a constant
+	v2                // V, W
+	v2I               // and a constant
+	vS                // scalar V, H, W, of 128 bits
+	vSI               // and a constant
+	vShift            // a shift by a constant: vvvv, rm (a register), /n
+	vIs4              // V, H, W, and a register in the constant's top bits
+	v128              // V, W of 128 bits
+	vYmm              // V, W of 256 bits
+	vYmmI             // and a constant
+	vNDSYmmI          // V, H, W of 256 bits and a constant
+	vExtract          // W (rm), V (reg) of 256 bits, and a constant
+	vMask             // a general register, and an XMM or YMM register
+	vRegOnly          // V, H, W, with W a register
+	vMemOnly          // V, W of 256 bits, W memory
+	vSIAll            // V, H, W of 128 bits, and any constant
+	vFromGPR          // V, H, E: E a general register or memory
+	vFromGPRI         // and a constant
+	vToGPR            // G, W: G a general register
+	vToGPRI           // G, U, I: of registers alone
+	vToE              // E, V, I: E a general register or memory
+	vStore            // M, V of 128 bits
+	vMemL             // V, M or M, V, of either size
+	vNDSYmm           // V, H, W of 256 bits
+	vHalf             // V, H, M; or V, H, U if there is a register form
+	vHalfStore        // W, V, I of either size: VCVTPS2PH
 )
 
 // A vexOp is an instruction to encode: its map (1: 0F, 2: 0F38, 3: 0F3A),
@@ -146,6 +147,9 @@ var vexOps = func() []vexOp {
 	add(2, 1, 0, vNDS, 0x0c, 0x0d, 0x47, 0x45, 0x46)
 	add(2, 1, 1, vNDS, 0x47, 0x45)
 	add(2, 1, 0, vNDSYmm, 0x36, 0x16)
+	// F16C: VCVTPH2PS, VCVTPS2PH.
+	add(2, 1, 0, v2, 0x13)
+	add(3, 1, 0, vHalfStore, 0x1d)
 	// Non-temporal moves and VLDDQU.
 	add(1, 0, 2, vMemL, 0x2b)
 	add(1, 1, 2, vMemL, 0x2b, 0xe7)
@@ -272,6 +276,8 @@ func (a *xasm) vexInst(mem bool) {
 		}
 	case vNDSYmm:
 		a.vex(o, 1, w, x(), x(), x(), mem)
+	case vHalfStore:
+		a.vex(o, l, 0, x(), 0, x(), mem, imm&7)
 	}
 }
 

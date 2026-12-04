@@ -1402,3 +1402,37 @@ func Lookup(c *w.Code, va, e uint32, size int, access int, fill uint32, fail fun
 	c.Mem(w.I32Load, 1, 2, wjTLB+16)
 	c.Op(w.I32Add)
 }
+
+// The reflected polynomials of the CRCs that guests compute: CRC-32
+// (IEEE) and CRC-32C (Castagnoli).
+const (
+	CRC32IEEE       = 0xedb88320
+	CRC32Castagnoli = 0x82f63b78
+)
+
+// CRC32 emits the steps of a reflected CRC of polynomial poly for bits
+// bits of data, which are XORed into the CRC on the stack, an i64: it
+// leaves the CRC in local crc, and uses local k, both of i64.
+func CRC32(c *w.Code, crc, k uint32, bits int, poly int64) {
+	c.LocalSet(crc)
+	c.I64Const(int64(bits))
+	c.LocalSet(k)
+	c.Loop(w.Void)
+	// A step for each bit: the polynomial where the low bit is set.
+	c.LocalGet(crc)
+	c.I64Const(1)
+	c.Op(w.I64ShrU)
+	c.I64Const(poly)
+	c.I64Const(0)
+	c.LocalGet(crc)
+	c.I64Const(1)
+	c.Op(w.I64And, w.I64Sub, w.I64And, w.I64Xor)
+	c.LocalSet(crc)
+	c.LocalGet(k)
+	c.I64Const(1)
+	c.Op(w.I64Sub)
+	c.LocalTee(k)
+	c.Op(w.I64Eqz, w.I32Eqz)
+	c.BrIf(0)
+	c.End()
+}

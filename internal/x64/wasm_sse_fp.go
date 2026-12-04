@@ -399,7 +399,7 @@ func (t *xwtr) sseConvert() bool {
 		if toFloat {
 			size := 4 * elems
 			if s, isX := xmmOf(b); isX {
-				ints = func(e int) { t.xget(s); c.SIMDLane(sI32Extract, byte(e)) }
+				ints = func(e int) { t.xget(s); c.SIMDLane(w.I32x4Extract, byte(e)) }
 			} else if m, isMem := b.(x.Mem); isMem {
 				h, ok := t.vmem(m, size, wasmjit.Load, op == x.CVTDQ2PS && t.lane == nil)
 				if !ok {
@@ -614,7 +614,7 @@ func (t *xwtr) sseShuffleFP() bool {
 			return false
 		}
 		if srcSize == 8 {
-			src = func() { c.LocalGet(h); c.Mem(w.I64Load, 0, 0, 0); c.SIMD(sI64Splat) }
+			src = func() { c.LocalGet(h); c.Mem(w.I64Load, 0, 0, 0); c.SIMD(w.I64x2Splat) }
 		} else {
 			src = func() { c.LocalGet(h); c.V128Load(0, 0) }
 		}
@@ -705,7 +705,7 @@ func (t *xwtr) sseShuffleFP() bool {
 				c.I32Const(63)
 				c.SIMD(0xcc) // i64x2.shr_s
 			}
-			c.SIMD(sBitselect)
+			c.SIMD(w.V128Bitselect)
 		})
 		return true
 	default:

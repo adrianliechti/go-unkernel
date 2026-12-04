@@ -1436,9 +1436,9 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 		if t.isa&isaCRC32 == 0 || (size == 8) != (sf == 1) {
 			return false
 		}
-		poly := int64(0xedb88320)
+		poly := int64(wasmjit.CRC32IEEE)
 		if op&4 != 0 {
-			poly = 0x82f63b78
+			poly = wasmjit.CRC32Castagnoli
 		}
 		crc, v, k := t.t0, t.t1, t.t2
 		t.gx(rn(inst))
@@ -1460,26 +1460,7 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 				c.I64Const(0xffffffff)
 			}
 			c.Op(w.I64And, w.I64Xor)
-			c.LocalSet(crc)
-			c.I64Const(int64(8 * min(4, size-half)))
-			c.LocalSet(k)
-			c.Loop(w.Void)
-			c.LocalGet(crc)
-			c.I64Const(1)
-			c.Op(w.I64ShrU)
-			c.I64Const(poly)
-			c.I64Const(0)
-			c.LocalGet(crc)
-			c.I64Const(1)
-			c.Op(w.I64And, w.I64Sub, w.I64And, w.I64Xor)
-			c.LocalSet(crc)
-			c.LocalGet(k)
-			c.I64Const(1)
-			c.Op(w.I64Sub)
-			c.LocalTee(k)
-			c.Op(w.I64Eqz, w.I32Eqz)
-			c.BrIf(0)
-			c.End()
+			wasmjit.CRC32(c, crc, k, 8*min(4, size-half), poly)
 		}
 		c.LocalGet(crc)
 		t.sx(rd(inst))

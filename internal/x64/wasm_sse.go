@@ -294,25 +294,6 @@ func (t *xwtr) sseBasic() bool {
 
 const xrMXCSR = 284
 
-// WebAssembly's lane instructions.
-const (
-	sF32Extract = 0x1f
-	sF32Replace = 0x20
-	sF64Extract = 0x21
-	sF64Replace = 0x22
-	sI8Extract  = 0x16
-	sI8Replace  = 0x17
-	sI16Extract = 0x19
-	sI16Replace = 0x1a
-	sI32Extract = 0x1b
-	sI32Replace = 0x1c
-	sI64Extract = 0x1d
-	sI64Replace = 0x1e
-	sI64Splat   = 0x12
-	sAnyTrue    = 0x53
-	sBitselect  = 0x52
-)
-
 // xget pushes XMM n.
 func (t *xwtr) xget(n int) {
 	if t.lane != nil {
@@ -331,9 +312,9 @@ func (t *xwtr) xfloat(k wasmfp.K, n, e int) {
 	if t.lane != nil {
 		c.LocalGet(t.lane[n])
 		if k.Dbl {
-			c.SIMDLane(sF64Extract, byte(e))
+			c.SIMDLane(w.F64x2Extract, byte(e))
 		} else {
-			c.SIMDLane(sF32Extract, byte(e))
+			c.SIMDLane(w.F32x4Extract, byte(e))
 		}
 		return
 	}
@@ -352,9 +333,9 @@ func (t *xwtr) xsetFloat(k wasmfp.K, n, e int, l uint32) {
 		c.LocalGet(t.lane[n])
 		c.LocalGet(l)
 		if k.Dbl {
-			c.SIMDLane(sF64Replace, byte(e))
+			c.SIMDLane(w.F64x2Replace, byte(e))
 		} else {
-			c.SIMDLane(sF32Replace, byte(e))
+			c.SIMDLane(w.F32x4Replace, byte(e))
 		}
 		c.LocalSet(t.lane[n])
 		return
@@ -444,10 +425,10 @@ func (t *xwtr) xsetBits(n, e, size int, l uint32) {
 		c.LocalGet(t.lane[n])
 		c.LocalGet(l)
 		if size == 8 {
-			c.SIMDLane(sI64Replace, byte(e))
+			c.SIMDLane(w.I64x2Replace, byte(e))
 		} else {
 			c.Op(w.I32WrapI64)
-			c.SIMDLane(sI32Replace, byte(e))
+			c.SIMDLane(w.I32x4Replace, byte(e))
 		}
 		c.LocalSet(t.lane[n])
 		return
@@ -456,24 +437,6 @@ func (t *xwtr) xsetBits(n, e, size int, l uint32) {
 	c.LocalGet(l)
 	c.Mem(xstore(size), 0, 0, ymmOff(n)+uint32(e*size))
 }
-
-// SIMD instructions by the size of their lanes, and the rest, as the
-// AArch64 translator names them.
-var (
-	sAdd    = [4]uint32{0x6e, 0x8e, 0xae, 0xce}
-	sSub    = [4]uint32{0x71, 0x91, 0xb1, 0xd1}
-	sMul    = [4]uint32{0, 0x95, 0xb5, 0xd5}
-	sEq     = [4]uint32{0x23, 0x2d, 0x37, 0xd6}
-	sLtS    = [4]uint32{0x25, 0x2f, 0x39, 0xd8}
-	sMinU   = [4]uint32{0x77, 0x97, 0xb7, 0}
-	sMaxU   = [4]uint32{0x79, 0x99, 0xb9, 0}
-	sNeg    = [4]uint32{0x61, 0x81, 0xa1, 0xc1}
-	sShl    = [4]uint32{0x6b, 0x8b, 0xab, 0xcb}
-	sShrS   = [4]uint32{0x6c, 0x8c, 0xac, 0xcc}
-	sExtend = [4]uint32{0, 0x87, 0xa7, 0xc7}
-	sPairs  = [4]uint32{0, 0x7c, 0x7e, 0}
-	sExtMul = [4]uint32{0, 0x9c, 0xbc, 0xdc}
-)
 
 func boolU32(b bool) uint32 {
 	if b {
