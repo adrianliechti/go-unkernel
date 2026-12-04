@@ -562,6 +562,51 @@ func (e *Engine) Stored(page []byte) bool {
 	return pg != nil
 }
 
+// Changed tells the engine of stores into a page that did not go through
+// it, and that are over: another CPU's, which did not happen to code that
+// the engine was in the middle of. It reports whether the engine goes on
+// running code from the page as it is. It does if none of its blocks is of
+// bytes that changed: whoever writes new code beside code that others run
+// costs them a look. If one is, nothing leads to the page's blocks any more
+// until the page is looked at again (find).
+func (e *Engine) Changed(page []byte) bool {
+	at := uint64(uintptr(unsafe.Pointer(&page[0])) - e.ramBase)
+	if at < e.PhysBase {
+		return false
+	}
+	pg := e.pages[(at-e.PhysBase)>>12]
+	if pg == nil || pg.loose {
+		return false
+	}
+	now := e.PageBytes(pg.ppn)
+	if bytes.Equal(now, pg.was) {
+		return true
+	}
+	now = e.snapshot(now)
+	for _, b := range pg.blocks {
+		from := uint64(b.key) & 0xfff
+		to := min(from+uint64(b.span), 1<<12)
+		if !bytes.Equal(now[from:to], pg.was[from:to]) {
+			e.loosen(pg)
+			return false
+		}
+	}
+	pg.was, e.snap = now, pg.was
+	return true
+}
+
+// snapshot reads a page that another CPU may be storing into: once, and
+// again if it was not the same afterwards, so that what it has is of no
+// store by halves.
+func (e *Engine) snapshot(now []byte) []byte {
+	for range 4 {
+		if e.snap = append(e.snap[:0], now...); !e.shared || bytes.Equal(e.snap, now) {
+			break
+		}
+	}
+	return e.snap
+}
+
 // Shut makes the engine's translated code store into a page through the
 // engine again: another engine starts to keep code from it.
 func (e *Engine) Shut(page []byte) { e.shut(uint64(uintptr(unsafe.Pointer(&page[0])))) }
@@ -621,8 +666,7 @@ func (e *Engine) revalidate(pg *page, now []byte) {
 	// Another CPU may store into the page while this looks: what the page
 	// has is read once, so that a block which stays is of what the page is
 	// then taken to have.
-	e.snap = append(e.snap[:0], now...)
-	now = e.snap
+	now = e.snapshot(now)
 	e.Stats.Changed++
 	e.unlink(pg)
 	e.unseen(pg)

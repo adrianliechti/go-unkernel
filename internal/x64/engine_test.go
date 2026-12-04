@@ -540,3 +540,48 @@ func TestEngineCodeThatAnotherCPUStoresInto(t *testing.T) {
 		t.Errorf("loose %v, in the jump cache %v", pg.loose, cached())
 	}
 }
+
+// Another CPU of the guest stored into a page, and says so afterwards: the
+// translator goes on running its code from the page as it is, if none of
+// that code is of bytes that changed.
+func TestEngineChangedBesideCode(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	call := func(what string, want uint64) {
+		t.Helper()
+		r.rip = 0
+		if ev := run(c, 128); ev != gpf || r.rip != 5 || r.gpr[0] != want {
+			t.Fatalf("%s: event %d, RIP %#x, RAX %d", what, ev, r.rip, r.gpr[0])
+		}
+	}
+	page := m.page[0][:]
+	copy(page, []byte{0xb8, 1, 0, 0, 0, 0xf4}) // mov eax, 1; hlt
+	call("the code", 1)
+	pg := c.eng.pages[key(page)]
+	f := pg.block(0)
+	if !c.Changed(page) {
+		t.Error("a page that did not change is not kept")
+	}
+	// New code beside it.
+	copy(page[0x100:], []byte{0xb8, 2, 0, 0, 0, 0xf4})
+	if !c.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
+		t.Errorf("new code beside the translator's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	}
+	compares := c.eng.stats.Compares
+	call("after code was written beside it", 1)
+	if c.eng.stats.Compares != compares {
+		t.Error("the page was compared again")
+	}
+	// The code itself.
+	page[1] = 9
+	if c.Changed(page) || !pg.loose {
+		t.Errorf("code of the translator's changed: loose %v", pg.loose)
+	}
+	call("after its code changed", 9)
+	if pg.block(0) == f {
+		t.Error("the block of the code that changed is still there")
+	}
+}

@@ -3,6 +3,7 @@
 package a64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -791,5 +792,45 @@ func TestCodeThatAnotherCPUStoresInto(t *testing.T) {
 	m.want("x0 once the page is kept", call(), 4)
 	if pg.loose || !cached() {
 		t.Errorf("loose %v, in the jump cache %v", pg.loose, cached())
+	}
+}
+
+// Another CPU of the guest stored into a page, and says so afterwards: the
+// engine goes on running its code from the page as it is, if none of that
+// code is of bytes that changed.
+func TestChangedBesideCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+	m.code(jitVA, 0xd2800020, ret) // f: mov x0, #1
+	m.want("x0", call(), 1)
+	pg := m.jitPage()
+	f := pg.block(0)
+	page := m.ram[m.phys(jitVA):][:1<<12]
+	if !m.e.Changed(page) {
+		t.Error("a page that did not change is not kept")
+	}
+	// New code beside f.
+	m.code(jitVA+0x100, 0xd2800041, ret)
+	if !m.e.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
+		t.Errorf("new code beside the engine's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	}
+	stepped := m.e.Stats.Sums
+	m.want("x0 after code was written beside it", call(), 1)
+	if m.e.Stats.Sums != stepped {
+		t.Error("the page was compared again")
+	}
+	// f itself.
+	m.code(jitVA, 0xd2800120) // mov x0, #9
+	if m.e.Changed(page) || !pg.loose {
+		t.Errorf("code of the engine's changed: loose %v", pg.loose)
+	}
+	m.want("x0 after its code changed", call(), 9)
+	if pg.block(0) == f {
+		t.Error("the block of the code that changed is still there")
 	}
 }

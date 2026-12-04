@@ -260,6 +260,12 @@ func (c *CPU) Flush(start, end uint64) {
 // through it, and reports whether it has code from that page.
 func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(page) }
 
+// Changed tells the translator of stores into a page that did not go
+// through it, and that are over: another CPU's. It reports whether the
+// translator goes on running code from the page as it is, which it does if
+// none of its code is of bytes that changed.
+func (c *CPU) Changed(page []byte) bool { return c.eng != nil && c.eng.changed(page) }
+
 // A guest with several CPUs has a translator for each, and a page that one
 // of them keeps code from takes no store of another's translated code that
 // the one does not hear of.

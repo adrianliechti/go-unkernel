@@ -639,8 +639,7 @@ func (e *engine) revalidate(pg *page) {
 	// Another CPU may store into the page while this looks: what the page
 	// has is read once, so that a block which stays is of what the page is
 	// then taken to have.
-	e.snap = append(e.snap[:0], pg.mem...)
-	now := e.snap
+	now := e.snapshot(pg)
 	e.stats.Changed++
 	e.unlink(pg)
 	e.unseen(pg)
@@ -674,6 +673,46 @@ func (e *engine) stored(mem []byte) bool {
 		e.loosen(pg)
 	}
 	return pg != nil
+}
+
+// changed is told of stores into a page that did not go through the
+// engine, and that are over: another CPU's. It reports whether the engine
+// goes on running code from the page as it is, which it does if none of
+// its blocks is of bytes that changed, and none of another page's that
+// ends in this one.
+func (e *engine) changed(mem []byte) bool {
+	pg := e.pages[key(mem)]
+	if pg == nil || pg.loose {
+		return false
+	}
+	if bytes.Equal(pg.mem, pg.was) {
+		return true
+	}
+	now := e.snapshot(pg)
+	stale := len(pg.heads) != 0 && !bytes.Equal(now[:16], pg.was[:16])
+	for _, b := range pg.blocks {
+		from := int(b.off)
+		to := min(from+int(b.span), 1<<12)
+		stale = stale || !bytes.Equal(now[from:to], pg.was[from:to])
+	}
+	if stale {
+		e.loosen(pg)
+		return false
+	}
+	pg.was, e.snap = now, pg.was
+	return true
+}
+
+// snapshot reads a page that another CPU may be storing into: once, and
+// again if it was not the same afterwards, so that what it has is of no
+// store by halves.
+func (e *engine) snapshot(pg *page) []byte {
+	for range 4 {
+		if e.snap = append(e.snap[:0], pg.mem...); !e.c.shared || bytes.Equal(e.snap, pg.mem) {
+			break
+		}
+	}
+	return e.snap
 }
 
 // unmap takes guest page vpn out of what says where code is, so that code
