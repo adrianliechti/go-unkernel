@@ -23,6 +23,7 @@ wasm-add-the-Wasm-WebAssembly-architecture.patch
 wasm-run-x86-64-user-space-beside-arm64.patch
 wasm-version-the-x86-64-vdso-symbols.patch
 wasm-kwblk-host-backed-block-devices.patch
+wasm-kwblk-let-every-CPU-submit-to-a-host-that-answ.patch
 wasm-kwnet-an-Ethernet-device-backed-by-the-JavaScri.patch
 wasm-kwinput-a-keyboard-a-mouse-and-a-tablet-fed-by-.patch
 tty-sysrq-observe-keyboards-passively-on-wasm-instea.patch

@@ -69,6 +69,7 @@ const (
 	blkVolatile     = 1 << 1 // writes are cached until a flush
 	blkDiscards     = 1 << 2
 	blkWritesZeroes = 1 << 3
+	blkAnyCPU       = 1 << 4 // every CPU of the kernel may submit
 
 	blockIRQ = 1 << 3 // WASM_IRQ_BLOCK
 )
@@ -81,16 +82,17 @@ const (
 )
 
 // A disk is a Disk as the kernel's block device has it while the guest
-// runs. Its requests are served one after the other, by its worker or, when
-// the worker has none, by the kernel's goroutine that submits them
-// (submit); whichever serves one alone looks at what the disk keeps.
+// runs. Its worker and the kernel's CPUs that submit requests serve them at
+// the same time, as a disk with a queue of many may: the kernel sends no
+// request that depends on one that has not ended, and a flush is for the
+// writes that ended before it.
 type disk struct {
 	Disk
-	unsynced bool          // written since the last flush
-	noPunch  bool          // the host's file system frees no part of File
-	stats    *[4]hostTime  // with ROOMETTE_NATIVE_STATS: reads, writes, flushes, discards and write-zeroes
+	unsynced atomic.Bool   // written since the last flush began
+	noPunch  atomic.Bool   // the host's file system frees no part of File
 	queue    chan *request // to the worker, once there is one (startDisks)
-	inflight atomic.Int32  // requests that the worker has and did not finish
+	timing   sync.Mutex
+	stats    *[4]hostTime // with ROOMETTE_NATIVE_STATS: reads, writes, flushes, discards and write-zeroes
 }
 
 func prepareDisks(configured []Disk) ([]*disk, error) {
@@ -133,7 +135,9 @@ type blockIO struct {
 	// With direct, a worker raises the interrupt itself, and has the
 	// kernel's first CPU look at it with notify: the kernel's atomic
 	// accesses are atomic, as they are with several CPUs. Without, the
-	// kernel's first CPU raises it, where it idles or reads the clock.
+	// kernel's first CPU raises it, where it idles or reads the clock: with
+	// one CPU the kernel takes its word of interrupts with a plain load and
+	// store, and a worker's interrupt between the two would be lost.
 	direct  bool
 	notify  func()
 	spin    bool
@@ -165,7 +169,7 @@ func (m *machine) blockInfo(s []uint64) {
 		}
 	}
 	binary.LittleEndian.PutUint64(info, uint64(d.Size))
-	binary.LittleEndian.PutUint32(info[8:], flags)
+	binary.LittleEndian.PutUint32(info[8:], flags|blkAnyCPU)
 	binary.LittleEndian.PutUint32(info[12:], 512)
 	s[0] = 0
 }
@@ -174,27 +178,25 @@ func (m *machine) blockInfo(s []uint64) {
 // moves (submit).
 const inlineMax = 64 << 10
 
-// submit is wasm_driver_block_submit. It ends at once a request that is
-// wrong or has nothing to do, with its status. It serves here a read or a
-// write of at most inlineMax, or a flush, while the disk's worker has
-// nothing: a request that the kernel waits on alone costs less here than
-// the wakeups of a worker and of the kernel would add. Else it hands the
-// request to the worker and says 1, and the kernel goes on: it has the
-// request's end from reap, after the block interrupt. Read-ahead and
-// write-back, which move more at once and several requests at a time, then
-// overlap with the guest's work. A disk without a worker serves everything
-// here. The kernel submits on its first CPU alone (kwblk.c), so that whether
-// the worker has nothing does not change but by the worker finishing.
+// submit is wasm_driver_block_submit, on whichever of the kernel's CPUs
+// submits (blkAnyCPU). It ends at once a request that is wrong or has
+// nothing to do, with its status. It serves there a read or a write of at
+// most inlineMax, or a flush: the CPU usually waits on such a request, and
+// it costs less served there than the wakeups of a worker and of the kernel
+// would add. Else it hands the request to the disk's worker and says 1,
+// and the kernel goes on: it has the request's end from reap, after the
+// block interrupt. Read-ahead and write-back, which move more at once and
+// several requests at a time, then overlap with the guest's work. A disk
+// without a worker serves everything where it is submitted.
 func (m *machine) submit(s []uint64) {
 	r, status := m.request(s[0])
 	switch {
 	case r == nil:
 		s[0] = uint64(int64(status))
-	case r.disk.queue == nil || r.op <= blkFlush && r.length <= inlineMax && r.disk.inflight.Load() == 0:
+	case r.disk.queue == nil || r.op <= blkFlush && r.length <= inlineMax:
 		s[0] = uint64(int64(r.disk.serve(r)))
 	default:
 		m.blk.inflight.Add(1)
-		r.disk.inflight.Add(1)
 		r.disk.queue <- r
 		s[0] = 1
 	}
@@ -264,57 +266,76 @@ func (m *machine) request(p uint64) (*request, int32) {
 // serve does what a request asks of its disk, and says how it ended.
 func (d *disk) serve(r *request) int32 {
 	if d.stats != nil {
-		t := &d.stats[min(r.op, 3)]
-		t.calls, t.bytes = t.calls+1, t.bytes+uint64(r.length)
-		defer func(start time.Time) { t.d += time.Since(start) }(time.Now())
+		defer func(start time.Time) {
+			d.timing.Lock()
+			t := &d.stats[min(r.op, 3)]
+			t.calls, t.bytes, t.d = t.calls+1, t.bytes+uint64(r.length), t.d+time.Since(start)
+			d.timing.Unlock()
+		}(time.Now())
 	}
-	off := r.off
 	switch r.op {
 	case blkRead:
-		reader := d.Image
-		if reader == nil {
-			reader = d.File
+		if d.Image != nil {
+			return status(readAll(d.Image, r.bufs, r.off))
 		}
-		for _, b := range r.bufs {
-			n, err := reader.ReadAt(b, off)
-			if err != nil && err != io.EOF {
-				return eIO
-			}
-			clear(b[n:])
-			off += int64(len(b))
-		}
+		return status(readv(d.File, r.bufs, r.off))
 	case blkWrite:
-		for _, b := range r.bufs {
-			n, err := d.File.WriteAt(b, off)
-			if n > 0 {
-				d.unsynced = true
-			}
-			if err != nil {
-				return eIO
-			}
-			off += int64(len(b))
-		}
+		err := writev(d.File, r.bufs, r.off)
+		d.unsynced.Store(true)
+		return status(err)
 	case blkFlush:
-		// A flush with nothing written since the last one has nothing to do.
-		if d.unsynced {
-			if syncFile(d.File, d.Sync) != nil {
-				return eIO
-			}
-			d.unsynced = false
+		// Writes that end from here on are the next flush's. A flush with
+		// nothing written since the last one has nothing to do.
+		if d.unsynced.Swap(false) && syncFile(d.File, d.Sync) != nil {
+			d.unsynced.Store(true)
+			return eIO
 		}
 	case blkDiscard:
 		// What a discarded range reads as is the kernel's to forget: a
 		// file system that cannot free it keeps it as it was.
-		if d.punch(off, r.length) == nil {
-			d.unsynced = true
+		if d.punch(r.off, r.length) == nil {
+			d.unsynced.Store(true)
 		}
 	case blkWriteZeroes:
-		d.unsynced = true
-		if d.punch(off, r.length) != nil && writeZeros(d.File, off, r.length) != nil {
+		d.unsynced.Store(true)
+		if d.punch(r.off, r.length) != nil && writeZeros(d.File, r.off, r.length) != nil {
 			return eIO
 		}
 	}
 	return 0
+}
+
+func status(err error) int32 {
+	if err != nil {
+		return eIO
+	}
+	return 0
+}
+
+// readAll reads bufs from an image at off, one after the other, and zeroes
+// what lies past its end.
+func readAll(image io.ReaderAt, bufs [][]byte, off int64) error {
+	for _, b := range bufs {
+		n, err := image.ReadAt(b, off)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		clear(b[n:])
+		off += int64(len(b))
+	}
+	return nil
+}
+
+// advance drops the first n bytes of bufs.
+func advance(bufs [][]byte, n int) [][]byte {
+	for len(bufs) > 0 && n >= len(bufs[0]) {
+		n -= len(bufs[0])
+		bufs = bufs[1:]
+	}
+	if n > 0 {
+		bufs = append([][]byte{bufs[0][n:]}, bufs[1:]...)
+	}
+	return bufs
 }
 
 // errNoPunch is what punchHole says on a host or file system that does not
@@ -324,12 +345,12 @@ var errNoPunch = errors.New("the file system does not free part of a file")
 // punch frees the range of the disk's file, which then reads as zeros, or
 // says why not.
 func (d *disk) punch(off, n int64) error {
-	if d.noPunch {
+	if d.noPunch.Load() {
 		return errNoPunch
 	}
 	err := punchHole(d.File, off, n)
 	if errors.Is(err, errNoPunch) {
-		d.noPunch = true
+		d.noPunch.Store(true)
 	}
 	return err
 }
@@ -347,9 +368,10 @@ func writeZeros(f *os.File, off, n int64) error {
 	return nil
 }
 
-// startDisks gives each disk a worker, which serves its requests in the
-// order the kernel made them while the kernel goes on, for a guest of cpus
-// CPUs. notify is blockIO's.
+// startDisks gives each disk a worker, which serves the requests that the
+// kernel hands it while the kernel goes on, for a guest of cpus CPUs.
+// notify is blockIO's. One worker a disk reads ahead faster than two, which
+// can serve a file's requests out of their order.
 func (m *machine) startDisks(cpus int, notify func()) {
 	b := &m.blk
 	b.wake, b.notify = make(chan struct{}, 1), notify
@@ -367,9 +389,7 @@ func (m *machine) startDisks(cpus int, notify func()) {
 				if !ok {
 					return
 				}
-				status := d.serve(r)
-				d.inflight.Add(-1)
-				m.finish(r.at, status)
+				m.finish(r.at, d.serve(r))
 				b.inflight.Add(-1)
 			}
 		}()
