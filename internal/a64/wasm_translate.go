@@ -1712,8 +1712,13 @@ const (
 
 func (t *wtr) mem(inst uint32) bool {
 	c := &t.c
-	if inst&0x3f000000 == 0x08000000 {
+	switch {
+	case inst&0x3f000000 == 0x08000000:
 		return t.exclusive(inst)
+	case inst&0xbfbf0000 == 0x0c000000, inst&0xbfa00000 == 0x0c800000:
+		return t.structures(inst)
+	case inst&0xbf9f0000 == 0x0d000000, inst&0xbf800000 == 0x0d800000:
+		return t.structure(inst)
 	}
 	m, ok := decodeMem(inst)
 	if !ok {

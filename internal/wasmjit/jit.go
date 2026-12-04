@@ -38,6 +38,9 @@ type ISA interface {
 	// Align is 4 for an architecture whose instructions are four aligned
 	// bytes, and 1 for one whose instructions vary in length.
 	Align() uint64
+	// Data are constants that translated code finds in the runtime's
+	// memory at DataAt.
+	Data() []byte
 	// Translate makes the function of the block at offset off of page,
 	// and says how many instructions it has, zero if the first is not one
 	// that the translator takes, and the offsets in the page that it

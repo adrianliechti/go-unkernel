@@ -14,9 +14,16 @@ func NewWasmISA(ref *Interpreter, written func(page []byte)) *WasmISA {
 	return &WasmISA{ref: ref}
 }
 
-func (a *WasmISA) PC() uint32                { return regPC }
-func (a *WasmISA) Guard() int32              { return -1 }
-func (a *WasmISA) Align() uint64             { return 4 }
+func (a *WasmISA) PC() uint32    { return regPC }
+func (a *WasmISA) Guard() int32  { return -1 }
+func (a *WasmISA) Align() uint64 { return 4 }
+
+// Data are the S-boxes of AES, which translated code finds at
+// wasmjit.DataAt and 256 bytes on.
+func (a *WasmISA) Data() []byte { return append(aesSbox[:], aesInvSbox[:]...) }
+
+var _ wasmjit.ISA = (*WasmISA)(nil)
+
 func (a *WasmISA) ExecPage(pc uint64) []byte { return a.ref.UserPage(pc, accExec) }
 
 func (a *WasmISA) Translate(page []byte, off uint64) (wasmjit.Func, int, []uint64) {

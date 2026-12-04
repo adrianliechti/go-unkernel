@@ -57,7 +57,7 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 	mem := wa.Get("Memory").New(map[string]any{"initial": Pages, "maximum": Pages})
 	table := wa.Get("Table").New(map[string]any{"element": "anyfunc", "initial": 4096})
 	env := map[string]any{"memory": memory, "jit": mem, "table": table}
-	rt := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(Runtime(isa.PC(), isa.Guard(), isa.Align()))), map[string]any{"env": env}).Get("exports")
+	rt := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(Runtime(isa.PC(), isa.Guard(), isa.Align(), isa.Data()))), map[string]any{"env": env}).Get("exports")
 	imports := js.ValueOf(map[string]any{
 		"env": map[string]any{"memory": memory, "jit": mem, "table": table},
 		"rt":  map[string]any{"fill": rt.Get("fill")},

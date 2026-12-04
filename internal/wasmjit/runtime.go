@@ -110,6 +110,8 @@ const (
 	// (i32).
 	wjMissHP = 32
 	wjSpaces = 36
+	// The architecture's constants (ISA.Data), up to 2 KiB.
+	DataAt = 1024
 	// A page fault that fill found, for run to report: its address
 	// (i64), its access (i32), and whether there is one (i32).
 	wjFaultVA  = 40
@@ -183,7 +185,9 @@ func (f *rfn) local(t byte) uint32 {
 // at pc. With guard not negative, code runs only while the 32 bits at guard
 // in the registers are zero; otherwise run leaves it to the host. With
 // align 4, a pc that is not a multiple of four is the host's.
-func Runtime(pc uint32, guard int32, align uint64) []byte {
+// data is the architecture's constants, which the runtime's memory has at
+// DataAt.
+func Runtime(pc uint32, guard int32, align uint64, data []byte) []byte {
 	var m w.Module
 	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
 	tVoid := m.Type(nil, nil)
@@ -281,6 +285,12 @@ func Runtime(pc uint32, guard int32, align uint64) []byte {
 	add(m.Type([]byte{w.I32}, []byte{w.I32}), rtPCheck(fPageHash), "")
 	add(m.Type([]byte{w.I32, w.I32, w.I32, w.I32}, nil), rtPHash(), "phash")
 	add(tVoid, clearFn(wjPH, wjPHN*16), "phclear")
+	if len(data) > 2048 {
+		panic("wasmjit: more than 2 KiB of constants")
+	}
+	if len(data) > 0 {
+		m.Data(1, DataAt, data)
+	}
 	return m.Bytes()
 }
 

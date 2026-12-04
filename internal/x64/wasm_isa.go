@@ -19,6 +19,7 @@ func NewWasmISA(cpu *CPU, touch func(off, n uint64, write bool)) *WasmISA {
 func (a *WasmISA) PC() uint32                         { return xrRIP }
 func (a *WasmISA) Guard() int32                       { return xrCompat }
 func (a *WasmISA) Align() uint64                      { return 1 }
+func (a *WasmISA) Data() []byte                       { return nil }
 func (a *WasmISA) Takes(page []byte, off uint64) bool { return false }
 func (a *WasmISA) ExecPage(pc uint64) []byte          { return a.cpu.mem.UserPage(pc, 2) }
 
@@ -51,3 +52,5 @@ func (a *WasmISA) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64)
 
 // x64Frame is the size of struct kw_x64_regs.
 const x64Frame = 992
+
+var _ wasmjit.ISA = (*WasmISA)(nil)

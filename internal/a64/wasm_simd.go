@@ -56,11 +56,13 @@ func (t *wtr) splat(size uint32) {
 
 func (t *wtr) simd(inst uint32) bool {
 	switch {
+	case inst&0xff3e0c00 == 0x4e280800:
+		return t.aes(inst)
 	case inst&0xbfe08400 == 0x0e000400:
 		return t.copyElement(inst)
 	case inst&0x9ff80400 == 0x0f000400:
 		return t.modifiedImmediate(inst)
-	case inst&0xbf20fc00 == 0x0e201c00:
+	case inst&0x9f20fc00 == 0x0e201c00:
 		return t.vectorLogic(inst)
 	}
 	return t.fmov(inst)

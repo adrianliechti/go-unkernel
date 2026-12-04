@@ -34,6 +34,7 @@ type Module struct {
 	codes   [][]byte
 	exports []byte
 	nExport int
+	data    [][]byte // active segments
 	nFuncs  uint32 // imported functions
 }
 
@@ -124,6 +125,30 @@ func (m *Module) Export(name string, kind byte, index uint32) {
 	m.nExport++
 }
 
+// Data puts bytes at offset of memory mem when the module is instantiated.
+func (m *Module) Data(mem, offset uint32, bytes []byte) {
+	var seg []byte
+	if mem == 0 {
+		seg = append(seg, 0)
+	} else {
+		seg = append(seg, 2)
+		seg = binary.AppendUvarint(seg, uint64(mem))
+	}
+	seg = append(seg, 0x41) // i32.const offset
+	for v := int64(offset); ; {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v == 0 && b&0x40 == 0 {
+			seg = append(seg, b)
+			break
+		}
+		seg = append(seg, b|0x80)
+	}
+	seg = append(seg, 0x0b)
+	seg = appendVec(seg, bytes)
+	m.data = append(m.data, seg)
+}
+
 // Bytes returns the module's binary form.
 func (m *Module) Bytes() []byte {
 	size := 64 + len(m.imports) + len(m.exports) + 8*len(m.funcs)
@@ -132,6 +157,9 @@ func (m *Module) Bytes() []byte {
 	}
 	for _, c := range m.codes {
 		size += len(c) + 5
+	}
+	for _, d := range m.data {
+		size += len(d)
 	}
 	out := make([]byte, 0, size)
 	out = append(out, 0, 'a', 's', 'm', 1, 0, 0, 0)
@@ -169,6 +197,13 @@ func (m *Module) Bytes() []byte {
 				out = binary.AppendUvarint(out, uint64(len(head)+len(body)))
 				out = append(out, head...)
 				out = append(out, body...)
+			}
+		})
+	}
+	if len(m.data) > 0 {
+		section(11, len(m.data), func() {
+			for _, d := range m.data {
+				out = append(out, d...)
 			}
 		})
 	}
@@ -340,12 +375,24 @@ func (c *Code) V128Store(mem, off uint32) { c.b = append(c.b, 0xfd); c.Mem(11, m
 // immediates.
 func (c *Code) SIMD(op uint32) { c.b = append(c.b, 0xfd); c.u32(op) }
 
+// SIMDLane emits the SIMD instruction op with a lane index.
+func (c *Code) SIMDLane(op uint32, lane byte) { c.SIMD(op); c.b = append(c.b, lane) }
+
+// Shuffle is i8x16.shuffle: of the 32 bytes of the two vectors on the
+// stack, those that lanes names.
+func (c *Code) Shuffle(lanes [16]byte) { c.b = append(c.b, 0xfd, 13); c.b = append(c.b, lanes[:]...) }
+
 // V128Const pushes the vector of the 16 bytes v.
 func (c *Code) V128Const(v [16]byte) { c.b = append(c.b, 0xfd, 12); c.b = append(c.b, v[:]...) }
 
 // SIMD instructions.
 const (
 	I8x16Swizzle = 14
+	I8x16Splat   = 15
+	I8x16Extract = 22 // extract_lane_u
+	I8x16Replace = 23
+	I8x16LtS     = 37
+	I8x16Shl     = 107
 	I8x16Eq      = 35
 	I16x8Eq      = 45
 	I32x4Eq      = 55

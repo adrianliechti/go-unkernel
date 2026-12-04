@@ -325,6 +325,8 @@ func anyALUWord(r *rand.Rand) uint32 {
 		return 0x0e201c00 | r.Uint32()&0x60df03ff
 	case 6: // FMOV
 		return []uint32{0x1e260000, 0x9e660000, 0x9eae0000, 0x1e270000, 0x9e670000, 0x9eaf0000, 0x1e204000, 0x1e604000}[r.Intn(8)] | r.Uint32()&0x3ff
+	case 7: // AESE, AESD, AESMC, AESIMC
+		return 0x4e284800 | uint32(4+r.Intn(4))<<12 | r.Uint32()&0x3ff
 	}
 	f := aluForms[r.Intn(len(aluForms))]
 	return f.fixed | r.Uint32()&f.free
@@ -369,7 +371,21 @@ func memWord(r *rand.Rand) uint32 {
 	case 4: // literal
 		return 0x18000000 | uint32(r.Intn(3))<<30 | v | uint32(r.Intn(64)-32)&0x7ffff<<5 | rt
 	}
-	switch r.Intn(4) {
+	switch r.Intn(6) {
+	case 4: // LD1, ST1 of one to four registers
+		q, op := uint32(r.Intn(2)), []uint32{7, 10, 6, 2}[r.Intn(4)]
+		w := 0x0c000000 | q<<30 | uint32(r.Intn(2))<<22 | op<<12 | uint32(r.Intn(4))<<10 | base<<5 | uint32(r.Intn(32))
+		if r.Intn(2) == 0 {
+			w |= 1<<23 | []uint32{31, 4}[r.Intn(2)]<<16 // post-indexed
+		}
+		return w
+	case 5: // LD1, ST1 of one element; LD1R
+		w := 0x0d000000 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<22 | uint32([]int{0, 2, 4, 6}[r.Intn(4)])<<13 |
+			uint32(r.Intn(2))<<12 | uint32(r.Intn(4))<<10 | base<<5 | uint32(r.Intn(32))
+		if r.Intn(2) == 0 {
+			w |= 1<<23 | []uint32{31, 4}[r.Intn(2)]<<16
+		}
+		return w
 	case 0:
 		return 0xd50b7420 | base // DC ZVA
 	case 1, 2: // LDXR, STXR, their acquire and release forms; LDAR, STLR
