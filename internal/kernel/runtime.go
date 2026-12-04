@@ -92,6 +92,9 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if len(o.Memory)%pageSize != 0 || uint64(len(o.Memory)/pageSize) < m.Mems[0].Min {
 		return nil, errors.New("kernel: memory smaller than the module needs")
 	}
+	if m.Mems[0].HasMax && uint64(len(o.Memory)/pageSize) > m.Mems[0].Max {
+		return nil, errors.New("kernel: memory larger than the module allows")
+	}
 	if cap(o.Memory) == 0 {
 		return nil, errors.New("kernel: zero-page memory needs a reserved address range")
 	}

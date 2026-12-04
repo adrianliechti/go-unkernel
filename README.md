@@ -63,6 +63,7 @@ hello from Linux 7.3.7+ aarch64
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 4 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
 
 There are three places to hook into the boot:
 
@@ -164,7 +165,7 @@ tools/cpu           the CPUs' conformance suite
 `Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, and every run gets its own kernel instance.
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
-- Kernel memory is 3 GiB at the start of an 8 GiB address-space reservation. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.
+- Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of an 8 GiB address-space reservation. The kernel addresses it with 32 bits, which limits it to 4 GiB. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.
 - Every Linux task has its own native stack, and all of them run on one goroutine: a task switch is a stack switch.
 - The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 

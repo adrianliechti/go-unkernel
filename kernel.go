@@ -22,7 +22,19 @@ type Config struct {
 	Disks     []Disk
 	Console   io.Writer
 	Network   *Network
+	// Memory is the guest's memory in bytes: a multiple of 64 KiB, from
+	// MinMemory to MaxMemory. 0 means DefaultMemory. Only the pages the
+	// guest touches take the host's memory.
+	Memory int64
 }
+
+// The guest's memory: what Config.Memory may be, and what it is if 0.
+// The kernel addresses its memory with 32 bits, so it reaches 4 GiB.
+const (
+	MinMemory     = 64 << 20
+	MaxMemory     = 4 << 30
+	DefaultMemory = 3 << 30
+)
 
 const (
 	wasiBadFile = 8
