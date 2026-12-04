@@ -268,19 +268,22 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:size])
-	m := &machine{mem: mem, net: c.Network, disks: disks, unsynced: make([]bool, len(disks)), boot: time.Now(), finished: make(chan error, 1)}
+	m := &machine{mem: mem, net: c.Network, disks: disks, boot: time.Now(), finished: make(chan error, 1)}
 	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", "console=hvc0 rdinit=/init quiet"},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
 
 	// ROOMETTE_NATIVE_STATS also says how long the kernel's calls of the
-	// host took, by name: the idle loop is poll_oneoff, the disks are
-	// wasm_driver_block_submit.
+	// host took, by name: the idle loop is poll_oneoff, the disk requests
+	// served where they are submitted wasm_driver_block_submit. The lines
+	// of the disks time every request, wherever it was served.
 	var spent map[string]*hostTime
 	var counted sync.Mutex
 	if os.Getenv("ROOMETTE_NATIVE_STATS") != "" {
 		spent = map[string]*hostTime{}
-		m.diskTime = make([][3]hostTime, len(c.Disks))
-		defer reportHostTime(spent, m.diskTime)
+		for _, d := range m.disks {
+			d.stats = new([4]hostTime)
+		}
+		defer reportHostTime(spent, m.disks)
 	}
 	timed := func(name string, h kernel.HostFunc) kernel.HostFunc {
 		if spent == nil || h == nil {
@@ -596,6 +599,7 @@ func Run(parent context.Context, c Config) error {
 				}
 				if v.id == 0 {
 					m.raiseNetworkIRQ()
+					m.raiseBlockIRQ()
 				}
 				runtime.Gosched()
 				s[0] = 0
@@ -619,6 +623,7 @@ func Run(parent context.Context, c Config) error {
 				}
 				if v.id == 0 {
 					m.raiseNetworkIRQ()
+					m.raiseBlockIRQ()
 				}
 				var ns int64
 				switch uint32(s[0]) {
@@ -689,6 +694,8 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
 	m.irq, first.fork = irq, fork
+	m.startDisks(cpus, func() { inst.Notify(m.irq, ^uint32(0)) })
+	defer m.stopDisks()
 	task := inst.NewTask()
 	if err := task.Go(start); err != nil {
 		return err
@@ -739,10 +746,11 @@ func resolver(imports func(module, name string, ft kernel.FuncType) kernel.HostF
 	}
 }
 
-func reportHostTime(spent map[string]*hostTime, disks [][3]hostTime) {
-	for i, d := range disks {
-		fmt.Fprintf(os.Stderr, "native: disk %d: %.3f s in %d reads of %d KiB, %.3f s in %d writes of %d KiB, %.3f s in %d flushes\n", i,
-			d[0].d.Seconds(), d[0].calls, d[0].bytes>>10, d[1].d.Seconds(), d[1].calls, d[1].bytes>>10, d[2].d.Seconds(), d[2].calls)
+func reportHostTime(spent map[string]*hostTime, disks []*disk) {
+	for i, disk := range disks {
+		d := disk.stats
+		fmt.Fprintf(os.Stderr, "native: disk %d: %.3f s in %d reads of %d KiB, %.3f s in %d writes of %d KiB, %.3f s in %d flushes, %.3f s in %d discards and write-zeroes of %d MiB\n", i,
+			d[0].d.Seconds(), d[0].calls, d[0].bytes>>10, d[1].d.Seconds(), d[1].calls, d[1].bytes>>10, d[2].d.Seconds(), d[2].calls, d[3].d.Seconds(), d[3].calls, d[3].bytes>>20)
 	}
 	var names []string
 	for name, t := range spent {

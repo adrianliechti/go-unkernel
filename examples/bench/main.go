@@ -78,6 +78,8 @@ var workloads = []workload{
 	{"disk", "fsync x200", 0, `i=0; while [ $i -lt 200 ]; do $B dd if=/dev/zero of=/dev/wda bs=4k count=1 seek=$i conv=fsync status=none; i=$((i+1)); done`},
 	{"disk", "ext4 write", 256, `$B dd if=/dev/zero of=/mnt/big bs=1M count=256 conv=fsync status=none`},
 	{"disk", "ext4 read", 256, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/mnt/big of=/dev/null bs=1M status=none`},
+	{"disk", "ext4 sha256", 256, `echo 3 > /proc/sys/vm/drop_caches; $B sha256sum /mnt/big > /dev/null`},
+	{"disk", "ext4 copy", 256, `echo 3 > /proc/sys/vm/drop_caches; $B cp /mnt/big /mnt/copy; $B sync; $B rm /mnt/copy`},
 	{"disk", "ext4 fsync x200", 0, `i=0; while [ $i -lt 200 ]; do echo data > /mnt/s$i; $B fsync /mnt/s$i; i=$((i+1)); done; $B rm /mnt/s*`},
 	{"disk", "ext4 create x3000", 0, `$B mkdir /mnt/d; i=0; while [ $i -lt 3000 ]; do echo data > /mnt/d/f$i; i=$((i+1)); done; $B sync`},
 	{"disk", "ext4 remove", 0, `$B rm -rf /mnt/d /mnt/big; $B sync`},
@@ -180,8 +182,12 @@ func disk(path string, size int64, template []byte) (roomette.Disk, error) {
 	if err != nil {
 		return roomette.Disk{}, err
 	}
-	if err = f.Truncate(size); err == nil && template != nil {
+	// Seed first, which makes the file sparse on Windows too.
+	if template != nil {
 		err = roomette.Seed(f, template)
+	}
+	if err == nil {
+		err = f.Truncate(size)
 	}
 	if err != nil {
 		f.Close()
