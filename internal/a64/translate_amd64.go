@@ -229,7 +229,7 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 {
+	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && !t.page.loose {
 		// Straight there, like a jump that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.
@@ -446,9 +446,46 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 	return true
 }
 
+// locked emits an instruction with the lock prefix, in its form for bytes
+// of memory: one whose opcode ends with op for one byte and with op+1 for
+// the other sizes.
+func (t *translator) locked(bytes uint8, reg uint8, m opnd, op ...byte) {
+	t.raw(0xf0)
+	t.sized(bytes, reg, m, op...)
+}
+
+// sized is locked without the prefix.
+func (t *translator) sized(bytes uint8, reg uint8, m opnd, op ...byte) {
+	t.flags = false
+	var pre byte
+	if bytes == 2 {
+		pre = 0x66
+	}
+	if bytes != 1 {
+		op[len(op)-1] |= 1
+	}
+	t.ins(pre, bytes == 8, reg, m, op...)
+}
+
+// low clears what a register has above its low bytes.
+func (t *translator) low(r uint8, bytes uint8) {
+	if bytes < 8 {
+		t.loadSized(r, xr(r), bytes)
+	}
+}
+
 // atomic translates the exclusive and ordered loads and stores, compare and
-// swap, and the atomic memory operations, for the one CPU that runs at a
-// time: see translate_atomic_arm64.go for why plain accesses do.
+// swap, and the atomic memory operations.
+//
+// A guest with one CPU has nothing else that writes its memory while
+// translated code runs: the exclusive monitor is a slot that holds the
+// address and size of the last load exclusive, and every access is a plain
+// one. With several CPUs (Engine.Share) the accesses are the host's atomic
+// ones. A store exclusive is then a compare and exchange with what the load
+// exclusive read, which the monitor has too: it succeeds if the memory
+// holds that again, whatever was there in between, as on every host that
+// has no exclusives of its own. A store that orders (STLR) is an exchange,
+// so that a load after it sees what the other CPUs stored before.
 func (t *translator) atomic(inst uint32) bool {
 	m, ok := access(inst)
 	if !ok {
@@ -461,6 +498,7 @@ func (t *translator) atomic(inst uint32) bool {
 	if m.structs {
 		return t.structs(inst, m, resume)
 	}
+	shared := t.e.shared
 	// address loads the guest address into rax. One that is not naturally
 	// aligned is the reference's to report.
 	address := func() {
@@ -472,6 +510,7 @@ func (t *translator) atomic(inst uint32) bool {
 		}
 	}
 	here := xm(rax, 0)
+	there := xm(rsi, 0) // with shared: rax is the instructions' own
 
 	switch {
 	case inst&0x3f200c00 == 0x38200000: // an atomic operation
@@ -481,6 +520,36 @@ func (t *translator) atomic(inst uint32) bool {
 		}
 		address()
 		t.check(int(bytes), true, inst, resume)
+		if shared {
+			t.mov(true, rsi, xr(rax))
+			t.load(true, rcx, rs, false)
+			if op == 1 {
+				t.not(true, xr(rcx))
+			}
+			logic := [...]uint8{1: xAnd, 2: xXor, 3: xOr}
+			switch {
+			case swap:
+				t.sized(bytes, rcx, there, 0x86) // xchg, which locks
+			case op == 0:
+				t.locked(bytes, rcx, there, 0x0f, 0xc0) // xadd
+			case rt == 31:
+				// Nothing reads what was there.
+				t.locked(bytes, rcx, there, logic[op]<<3)
+				return true
+			default:
+				t.loadSized(rax, there, bytes)
+				again := len(t.b)
+				t.mov(true, rdx, xr(rax))
+				t.alu(logic[op], true, rdx, xr(rcx))
+				t.locked(bytes, rdx, there, 0x0f, 0xb0) // cmpxchg
+				at := t.jcc(ccNE)
+				binary.LittleEndian.PutUint32(t.b[at:], uint32(again-(at+4)))
+				t.mov(true, rcx, xr(rax))
+			}
+			t.low(rcx, bytes)
+			t.store(rt, false, rcx)
+			return true
+		}
 		t.loadSized(rdx, here, bytes)
 		t.load(true, rcx, rs, false)
 		switch {
@@ -504,6 +573,15 @@ func (t *translator) atomic(inst uint32) bool {
 		}
 		address()
 		t.check(int(bytes), true, inst, resume)
+		if shared {
+			t.mov(true, rsi, xr(rax))
+			t.load(true, rax, rs, false)
+			t.load(true, rcx, rt, false)
+			t.locked(bytes, rcx, there, 0x0f, 0xb0) // cmpxchg
+			t.low(rax, bytes)
+			t.store(rs, false, rax)
+			return true
+		}
 		t.loadSized(rdx, here, bytes)
 		t.load(true, rcx, rs, false)
 		if bytes < 8 {
@@ -541,13 +619,18 @@ func (t *translator) atomic(inst uint32) bool {
 		t.loadSized(rcx, here, bytes)
 		if !ordered {
 			t.movTo(true, slot(slotExcl), rsi)
+			t.movTo(true, slot(slotExclWas), rcx)
 		}
 		t.store(rt, false, rcx)
 	case ordered: // stlr
 		address()
 		t.check(int(bytes), true, inst, resume)
 		t.load(true, rcx, rt, false)
-		t.storeSized(here, rcx, bytes)
+		if shared {
+			t.sized(bytes, rcx, here, 0x86) // xchg
+		} else {
+			t.storeSized(here, rcx, bytes)
+		}
 	default: // stxr, stlxr
 		if rs != 31 && (rs == rt || rs == rn) {
 			return false
@@ -560,10 +643,21 @@ func (t *translator) atomic(inst uint32) bool {
 		failed := t.jcc(ccNE)
 		t.check(int(bytes), true, inst, resume)
 		t.load(true, rcx, rt, false)
-		t.storeSized(here, rcx, bytes)
+		changed := -1
+		if shared {
+			t.mov(true, rsi, xr(rax))
+			t.mov(true, rax, slot(slotExclWas))
+			t.locked(bytes, rcx, there, 0x0f, 0xb0) // cmpxchg
+			changed = t.jcc(ccNE)
+		} else {
+			t.storeSized(here, rcx, bytes)
+		}
 		t.movAbs(rsi, 0)
 		done := t.jmp()
 		t.bind(failed)
+		if changed >= 0 {
+			t.bind(changed)
+		}
 		t.movAbs(rsi, 1)
 		t.bind(done)
 		t.movImm(true, slot(slotExcl), -1)
@@ -1293,7 +1387,13 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 		t.check(1, false, inst, resume)
 	case inst&0xfffff01f == 0xd503201f: // the hints: nothing
 	case inst&0xfffff0ff == 0xd503309f, inst&0xfffff0ff == 0xd50330bf, inst&0xfffff0ff == 0xd50330df:
-		// dsb, dmb, isb: nothing on one CPU
+		// dsb, dmb, isb: nothing on one CPU. Among several, the stores
+		// before the barrier are in memory before a load after it
+		// reads: all that this host does not keep in order anyway.
+		if t.e.shared && inst&0xfffff0ff != 0xd50330df && inst>>8&3 != 1 && inst>>8&3 != 2 {
+			t.flags = false
+			t.raw(0xf0, 0x83, 0x0c, 0x24, 0x00) // lock or dword [rsp], 0
+		}
 	case inst&0xfffff0ff == 0xd503305f: // clrex
 		t.movImm(true, slot(slotExcl), -1)
 	case inst&0xffffffe0 == 0xd53bd040: // mrs xt, tpidr_el0
@@ -1451,21 +1551,18 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 
 // translate makes the block that starts at pc, whose code is in physical
 // page ppn.
-func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
-	if len(e.code)-e.pos < 64<<10 {
-		e.reset()
-		pg = nil
-	}
-	if pg == nil {
-		pg = e.notePage(ppn)
-	}
+func (e *Engine) translate(pc uint64, pg *page) *block {
+	ppn := pg.ppn
 	phys := ppn<<12 | pc&0xfff
 	b := &block{key: blockKey(phys), page: pg}
 	pg.insert(b)
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
 	t.b = e.bytes[:0]
-	code := e.RAM[e.PhysBase+phys:]
+	// From what the page had when it was last looked at, which is what
+	// the block is compared with later, and not from what it has now:
+	// another CPU of the guest may be storing into it.
+	code := pg.was[pc&0xfff:]
 
 	t.mov(true, rax, slot(slotIRQ))
 	t.aluImm(xCmp, false, xm(rax, 0), 0)

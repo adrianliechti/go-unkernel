@@ -20,12 +20,17 @@ type page struct{}
 
 type state struct{ pre [32]uint64 }
 
-const slotExcl = 16
+const (
+	slotExcl     = 16
+	slotExclWas  = 10
+	slotExclWas2 = 11
+)
 
 // Available reports whether there is a translator: not on this host.
 func Available() bool { return false }
 
 func (e *Engine) reset()                  {}
+func (e *Engine) Share()                  {}
 func (e *Engine) Flush(start, end uint64) {}
 func (e *Engine) loosen(*page)            {}
 func (e *Engine) icache(va uint64)        {}

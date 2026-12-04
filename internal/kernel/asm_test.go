@@ -60,6 +60,10 @@ type tmod struct {
 	funcs   []tfunc
 	globals []uint64 // mutable i64
 	data    []byte   // at address 16
+	is64    bool     // the memory and the table take 64-bit addresses and indexes
+	shared  bool     // the memory is shared, of up to 16 GiB
+	passive [][]byte // data segments for memory.init
+	start   int      // the function that starts an instance, counted from 1 among funcs
 }
 
 func (m tmod) bytes() []byte {
@@ -86,18 +90,39 @@ func (m tmod) bytes() []byte {
 	for _, g := range m.globals {
 		globals = append(globals, cat([]byte{byte(I64), 1, 0x42}, sleb(int64(g)), []byte{0x0b}))
 	}
+	limits, offset := byte(0), byte(0x41)
+	if m.is64 {
+		limits, offset = 4, 0x42
+	}
+	memory := []byte{limits, 1}
+	if m.shared {
+		memory = cat([]byte{limits | 3, 1}, leb(1<<18))
+	}
 	out := cat([]byte("\x00asm\x01\x00\x00\x00"),
 		section(1, vec(types...)),
 		section(2, vec(imports...)),
 		section(3, vec(funcs...)),
-		section(4, vec(cat([]byte{0x70, 1}, leb(uint64(len(m.funcs)+1)), leb(uint64(len(m.funcs)+1))))),
-		section(5, vec([]byte{0, 1})),
+		section(4, vec(cat([]byte{0x70, limits | 1}, leb(uint64(len(m.funcs)+1)), leb(uint64(len(m.funcs)+1))))),
+		section(5, vec(memory)),
 		section(6, vec(globals...)),
-		section(7, vec(exports...)),
-		section(9, vec(cat([]byte{0, 0x41, 1, 0x0b}, vec(elems...)))),
-		section(10, vec(codes...)))
+		section(7, vec(exports...)))
+	if m.start != 0 {
+		out = cat(out, section(8, leb(uint64(len(m.imports)+m.start-1))))
+	}
+	out = cat(out, section(9, vec(cat([]byte{0, offset, 1, 0x0b}, vec(elems...)))))
+	var datas [][]byte
 	if m.data != nil {
-		out = cat(out, section(11, vec(cat([]byte{0, 0x41, 16, 0x0b}, leb(uint64(len(m.data))), m.data))))
+		datas = append(datas, cat([]byte{0, offset, 16, 0x0b}, leb(uint64(len(m.data))), m.data))
+	}
+	for _, d := range m.passive {
+		datas = append(datas, cat([]byte{1}, leb(uint64(len(d))), d))
+	}
+	if m.passive != nil {
+		out = cat(out, section(12, leb(uint64(len(datas)))))
+	}
+	out = cat(out, section(10, vec(codes...)))
+	if datas != nil {
+		out = cat(out, section(11, vec(datas...)))
 	}
 	return out
 }

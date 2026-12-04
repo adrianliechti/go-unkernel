@@ -8,7 +8,8 @@
 // (./cpu) where it is not. The kernel switches its tasks with JSPI, which
 // Chrome and Edge have. Add ?jit=0 to the address for the interpreters
 // alone, and ?mem= for the guest's memory in MiB (256 if not given, or
-// what -memory says).
+// what -memory says; at most 3968, because the guest CPU keeps a copy of
+// the memory in its own 4 GiB).
 //
 // The page boots the initramfs, which has no distro disk: it opens the
 // base shell on the console, which the page shows and types into.
@@ -36,12 +37,17 @@ import (
 //go:embed web
 var web embed.FS
 
+// mostMemory is the most memory in MiB that the page gives a guest
+// (MOST_MIB in web/worker.js): the kernel's 4 GiB less what the guest CPU,
+// which keeps a copy of the memory in its own 4 GiB, needs for itself.
+const mostMemory = roomette.Max32Memory>>20 - 128
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address to serve the page at")
-	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, roomette.MaxMemory>>20))
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, mostMemory))
 	flag.Parse()
-	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > roomette.MaxMemory>>20) {
-		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, roomette.MaxMemory>>20)
+	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > mostMemory) {
+		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, mostMemory)
 	}
 	files, err := build()
 	if err != nil {
@@ -101,5 +107,5 @@ func build() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle}, nil
+	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle32}, nil
 }

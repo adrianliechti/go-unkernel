@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,24 +18,39 @@ import (
 	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
-// The embedded kernel must route guest instructions to the host CPU.
+// The embedded kernels must route guest instructions to the host CPU,
+// address their memory with as many bits as they are for, and share it
+// between several CPUs or not.
 func TestBundleUsesHostCPU(t *testing.T) {
-	mod, err := kernel.Decode(Bundle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"cpu_run", "cpu_x64_run"} {
-		if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
-			return i.Module == "roomette" && i.Name == name && i.Kind == kernel.KindFunc
-		}) {
-			t.Fatalf("missing guest CPU import %s", name)
+	for _, b := range []struct {
+		name   string
+		kernel []byte
+		limit  uint64
+		shared bool
+	}{{"Bundle", Bundle, MaxMemory, true}, {"Bundle32", Bundle32, Max32Memory, false}} {
+		mod, err := kernel.Decode(b.kernel)
+		if err != nil {
+			t.Fatal(b.name, err)
 		}
-	}
-	if arches, err := Section(Bundle, "roomette.guest_arches"); err != nil || string(arches) != "arm64 amd64" {
-		t.Fatalf("guest architectures %q: %v", arches, err)
-	}
-	if _, ok := mod.Exports["kw_debug_run_ref"]; ok {
-		t.Fatal("the bundled kernel contains the upstream reference interpreter")
+		for _, name := range []string{"cpu_run", "cpu_x64_run"} {
+			if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
+				return i.Module == "roomette" && i.Name == name && i.Kind == kernel.KindFunc
+			}) {
+				t.Fatalf("%s: missing guest CPU import %s", b.name, name)
+			}
+		}
+		if arches, err := Section(b.kernel, "roomette.guest_arches"); err != nil || string(arches) != "arm64 amd64" {
+			t.Fatalf("%s: guest architectures %q: %v", b.name, arches, err)
+		}
+		if _, ok := mod.Exports["kw_debug_run_ref"]; ok {
+			t.Fatalf("%s contains the upstream reference interpreter", b.name)
+		}
+		if got := mod.MaxMemory(); got != b.limit {
+			t.Fatalf("%s reaches %d MiB of memory, not %d", b.name, got>>20, b.limit>>20)
+		}
+		if len(mod.Mems) != 1 || mod.Mems[0].Shared != b.shared {
+			t.Fatalf("%s: a memory that is shared between CPUs: %t", b.name, !b.shared)
+		}
 	}
 }
 
@@ -79,21 +96,36 @@ func TestKernelPoweroff(t *testing.T) {
 }
 
 // The guest has the memory that Config.Memory asks for, from the least to
-// the most, and Run refuses a size that it cannot give.
+// the most that its kernel reaches, and Run refuses a size that it cannot
+// give.
 func TestGuestMemory(t *testing.T) {
 	for _, size := range []int64{-1, MinMemory - 64<<10, MaxMemory + 64<<10, 100<<20 + 4096} {
 		if err := Run(t.Context(), Config{Kernel: Bundle, Memory: size}); err == nil {
 			t.Errorf("memory of %d bytes: no error", size)
 		}
 	}
+	if err := Run(t.Context(), Config{Kernel: Bundle32, Memory: Max32Memory + 64<<10}); err == nil {
+		t.Error("a kernel with 32-bit addresses and more than 4 GiB: no error")
+	}
 	if testing.Short() {
 		t.Skip("guest boot")
 	}
 	const script = "#!/bin/busybox sh\n/bin/busybox mount -t proc proc /proc\n/bin/busybox grep MemTotal /proc/meminfo\nexec /bin/busybox poweroff -f\n"
-	for _, size := range []int64{MinMemory, MaxMemory} {
+	// The most memory takes 2 GiB of the host's, for the kernel's record
+	// of its pages. Windows counts all of a guest's memory as taken from
+	// the start, and has less to give than the most.
+	most := int64(MaxMemory)
+	if runtime.GOOS == "windows" {
+		most = 16 << 30
+	}
+	for _, c := range []struct {
+		kernel []byte
+		size   int64
+	}{{Bundle, MinMemory}, {Bundle, Max32Memory}, {Bundle, Max32Memory + 64<<10}, {Bundle, most}, {Bundle32, MinMemory}, {Bundle32, Max32Memory}} {
+		size := c.size
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		var console bytes.Buffer
-		err := Run(ctx, Config{Kernel: Bundle, Memory: size, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+		err := Run(ctx, Config{Kernel: c.kernel, Memory: size, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
 		cancel()
 		var kb int64
 		if _, after, ok := strings.Cut(console.String(), "MemTotal:"); ok {
@@ -103,6 +135,30 @@ func TestGuestMemory(t *testing.T) {
 		if err != nil || kb<<10 > size || kb<<10 < size-size/16-16<<20 {
 			t.Fatalf("memory of %d MiB: MemTotal %d kB: %v\n%s", size>>20, kb, err, console.String())
 		}
+	}
+}
+
+// A guest with more than 4 GiB uses what is above them: it fills 5 GiB of
+// its 6 with random bytes, half of them a copy of the other half, and
+// compares the halves. The test takes that much of the host's memory, so
+// it runs only when ROOMETTE_FILL_MEMORY=1 asks for it.
+func TestGuestMemoryAbove4GiB(t *testing.T) {
+	if os.Getenv("ROOMETTE_FILL_MEMORY") != "1" {
+		t.Skip("set ROOMETTE_FILL_MEMORY=1 to fill 5 GiB of guest memory")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	const script = `#!/bin/busybox sh
+B=/bin/busybox
+$B mount -t devtmpfs dev /dev
+$B mount -t tmpfs -o size=95% tmpfs /mnt
+$B dd if=/dev/urandom of=/mnt/a bs=1M count=2560 2>/dev/null && $B cp /mnt/a /mnt/b && $B cmp /mnt/a /mnt/b && $B ls -s /mnt && echo FILL-SAME
+exec $B poweroff -f
+`
+	var console bytes.Buffer
+	err := Run(ctx, Config{Kernel: Bundle, Memory: 6 << 30, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+	if err != nil || !strings.Contains(console.String(), "FILL-SAME") {
+		t.Fatalf("fill: %v\n%s", err, console.String())
 	}
 }
 

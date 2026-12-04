@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 
 MAX_MEMORY_WASM32 = 1 << 32
-# 1 << 64 does not work but 1 << 34 should do as 16 GB is an usual runtime limit anyway.
-MAX_MEMORY_WASM64 = 1 << 34
+# What the kernel may have of memory: 128 GiB, which is Roomette's MaxMemory.
+# The kernel for a WebAssembly engine has its addresses lowered to 32 bits
+# afterwards, and 4 GiB with them.
+MAX_MEMORY_WASM64 = 1 << 37
 
 
 def rewrite_triple(original_args):

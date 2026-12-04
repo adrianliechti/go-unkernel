@@ -473,7 +473,7 @@ func BenchmarkTranslate(b *testing.B) {
 		e.reset()
 		e.space(0, 0)
 		for pc := uint64(0); pc < uint64(len(text)); {
-			block := e.find(pc)
+			block, _ := e.find(pc)
 			if block == nil {
 				break
 			}
@@ -484,4 +484,104 @@ func BenchmarkTranslate(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(max(instructions, 1)), "ns/instruction")
 	b.ReportMetric(float64(instructions)/float64(max(blocks, 1)), "instructions/block")
+}
+
+// A page that another CPU of the guest stores into without anyone's
+// hearing of it: the translator compares a block with the page each time
+// before it runs the block, and nothing leads to the block but that, until
+// it may keep the page's code as it is.
+func TestEngineCodeThatAnotherCPUStoresInto(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	keep, asked := false, 0
+	c.Watch(nil, func(page []byte) bool { asked++; return keep }, nil, nil)
+	call := func(what string, want uint64) {
+		t.Helper()
+		r.rip = 0
+		before := c.NativeInstructions
+		if ev := run(c, 128); ev != gpf || r.rip != 5 || r.gpr[0] != want || c.NativeInstructions != before+1 {
+			t.Fatalf("%s: event %d, RIP %#x, RAX %d, %d translated", what, ev, r.rip, r.gpr[0], c.NativeInstructions-before)
+		}
+	}
+	cached := func() bool {
+		j := &c.eng.st.jc[jcIndex(0)]
+		return j.host != 0 && j.neg == 0
+	}
+
+	copy(m.page[0][:], []byte{0xb8, 1, 0, 0, 0, 0xf4}) // mov eax, 1; hlt
+	call("the code", 1)
+	pg := c.eng.pages[key(m.page[0][:])]
+	if pg == nil || !pg.loose || asked == 0 {
+		t.Fatalf("the page of the code: %+v, asked %d times", pg, asked)
+	}
+	f := pg.block(0)
+	if f == nil || f.entry == 0 || cached() {
+		t.Fatalf("block %+v, in the jump cache: %v", f, cached())
+	}
+	call("the same code", 1)
+	if pg.block(0) != f {
+		t.Error("the block was made again")
+	}
+	// The other CPU stores, and says nothing.
+	for value := byte(2); value < 5; value++ {
+		m.page[0][1] = value
+		call("after the other CPU's store", uint64(value))
+		if cached() || !pg.loose {
+			t.Fatalf("after store %d: in the jump cache %v, loose %v", value, cached(), pg.loose)
+		}
+	}
+	// It stores through its translator again: the code is kept as it is.
+	keep = true
+	call("once the page is kept", 4)
+	if pg.loose || !cached() {
+		t.Errorf("loose %v, in the jump cache %v", pg.loose, cached())
+	}
+}
+
+// Another CPU of the guest stored into a page, and says so afterwards: the
+// translator goes on running its code from the page as it is, if none of
+// that code is of bytes that changed.
+func TestEngineChangedBesideCode(t *testing.T) {
+	c, m, r := testCPU(t)
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	call := func(what string, want uint64) {
+		t.Helper()
+		r.rip = 0
+		if ev := run(c, 128); ev != gpf || r.rip != 5 || r.gpr[0] != want {
+			t.Fatalf("%s: event %d, RIP %#x, RAX %d", what, ev, r.rip, r.gpr[0])
+		}
+	}
+	page := m.page[0][:]
+	copy(page, []byte{0xb8, 1, 0, 0, 0, 0xf4}) // mov eax, 1; hlt
+	call("the code", 1)
+	pg := c.eng.pages[key(page)]
+	f := pg.block(0)
+	if !c.Changed(page) {
+		t.Error("a page that did not change is not kept")
+	}
+	// New code beside it.
+	copy(page[0x100:], []byte{0xb8, 2, 0, 0, 0, 0xf4})
+	if !c.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
+		t.Errorf("new code beside the translator's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	}
+	compares := c.eng.stats.Compares
+	call("after code was written beside it", 1)
+	if c.eng.stats.Compares != compares {
+		t.Error("the page was compared again")
+	}
+	// The code itself.
+	page[1] = 9
+	if c.Changed(page) || !pg.loose {
+		t.Errorf("code of the translator's changed: loose %v", pg.loose)
+	}
+	call("after its code changed", 9)
+	if pg.block(0) == f {
+		t.Error("the block of the code that changed is still there")
+	}
 }

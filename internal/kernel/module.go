@@ -42,10 +42,14 @@ const (
 	KindGlobal
 )
 
-// Limits are the size of a memory in pages or of a table in elements.
+// Limits are the size of a memory in pages or of a table in elements. Is64
+// says that its addresses or indexes are 64 bits wide, and Shared that
+// several instances of the module, each in a thread of its own, have it.
 type Limits struct {
 	Min, Max uint64
 	HasMax   bool
+	Is64     bool
+	Shared   bool
 }
 
 // An Import is something the host provides.
@@ -150,6 +154,16 @@ func (r *reader) u32() uint32 {
 	return uint32(v)
 }
 
+func (r *reader) u64() uint64 {
+	v, n := binary.Uvarint(r.b[min(r.p, len(r.b)):])
+	if n <= 0 {
+		r.fail("bad unsigned number")
+		return 0
+	}
+	r.p += n
+	return v
+}
+
 func (r *reader) s64() int64 {
 	// encoding/binary's signed numbers are zigzag; these are two's complement.
 	var result int64
@@ -182,14 +196,23 @@ func (r *reader) bytes(n int) []byte {
 
 func (r *reader) name() string { return string(r.bytes(int(r.u32()))) }
 
-func (r *reader) limits() (l Limits) {
+// limits reads the limits of a memory, or of a table, which is shared with
+// nothing.
+func (r *reader) limits(memory bool) (l Limits) {
 	flags := r.byte()
-	if flags&^1 != 0 {
-		r.fail("shared or 64-bit limits")
+	if flags&^7 != 0 || flags&2 != 0 && (!memory || flags&1 == 0) {
+		r.fail("unknown kind of limits")
 	}
-	l.Min = uint64(r.u32())
+	l.Shared, l.Is64 = flags&2 != 0, flags&4 != 0
+	number := func() uint64 {
+		if l.Is64 {
+			return r.u64()
+		}
+		return uint64(r.u32())
+	}
+	l.Min = number()
 	if flags&1 != 0 {
-		l.HasMax, l.Max = true, uint64(r.u32())
+		l.HasMax, l.Max = true, number()
 		if l.Max < l.Min {
 			r.fail("maximum smaller than minimum")
 		}
@@ -288,10 +311,10 @@ func Decode(b []byte) (*Module, error) {
 					if r.valType() != FuncRef {
 						r.fail("table of other than functions")
 					}
-					im.Limits = r.limits()
+					im.Limits = r.limits(false)
 					m.Tables = append(m.Tables, im.Limits)
 				case KindMemory:
-					im.Limits = r.limits()
+					im.Limits = r.limits(true)
 					m.Mems = append(m.Mems, im.Limits)
 				case KindGlobal:
 					im.Global = Global{Type: r.valType(), Mutable: r.byte() != 0}
@@ -311,11 +334,11 @@ func Decode(b []byte) (*Module, error) {
 				if r.valType() != FuncRef {
 					r.fail("table of other than functions")
 				}
-				m.Tables = append(m.Tables, r.limits())
+				m.Tables = append(m.Tables, r.limits(false))
 			}
 		case 5:
 			for range r.u32() {
-				m.Mems = append(m.Mems, r.limits())
+				m.Mems = append(m.Mems, r.limits(true))
 			}
 		case 6:
 			for range r.u32() {

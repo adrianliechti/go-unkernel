@@ -127,13 +127,13 @@ func TestPollClockAtAddressZero(t *testing.T) {
 	m.mem.WriteUint64Le(48, 5678)
 	const event, count = 96, 128
 	for _, tc := range []struct {
-		n    uint32
+		n    uint64
 		want uint64
 	}{{2, 5678}, {1, 1234}} {
 		if tc.n == 1 {
 			m.mem.WriteUint64Le(24, 0)
 		}
-		if status := m.poll(t.Context(), 0, event, tc.n, count); status != 0 || binary.LittleEndian.Uint32(m.mem[count:]) != 1 || binary.LittleEndian.Uint64(m.mem[event:]) != tc.want {
+		if status := m.poll(t.Context(), nil, 0, event, tc.n, count); status != 0 || binary.LittleEndian.Uint32(m.mem[count:]) != 1 || binary.LittleEndian.Uint64(m.mem[event:]) != tc.want {
 			t.Fatalf("%d subscriptions: status %d, event %x", tc.n, status, m.mem[event:count+4])
 		}
 	}

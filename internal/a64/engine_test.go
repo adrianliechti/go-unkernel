@@ -3,6 +3,7 @@
 package a64
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -10,10 +11,11 @@ import (
 // A machine is a guest without a kernel: memory, page tables, one struct
 // kw_cpu and one struct kw_regs.
 type machine struct {
-	t    *testing.T
-	ram  []byte
-	e    *Engine
-	next uint64 // next free physical page
+	t       *testing.T
+	ram     []byte
+	e       *Engine
+	next    uint64 // next free physical page
+	stepped int    // instructions that step ran in the engine's place
 }
 
 const (
@@ -480,6 +482,14 @@ func (m *machine) step() bool {
 		return false
 	}
 	to := m.reg(int(inst>>5&31)) + uint64(inst>>10&0xfff)*4
+	// What the reference does for a store: it tells whoever has code from
+	// the page, and stores.
+	page := m.ram[m.phys(to)&^0xfff:][:1<<12]
+	m.e.Stored(page)
+	if m.e.foreign != nil {
+		m.e.foreign(page)
+	}
+	m.stepped++
 	binary.LittleEndian.PutUint32(m.ram[m.phys(to):], uint32(m.reg(int(inst&31))))
 	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], pc+4)
 	return true
@@ -653,4 +663,174 @@ func TestCacheInstructions(t *testing.T) {
 	m.e.Flush(codeVA, codeVA+0x1000)
 	m.start(codeVA)
 	m.want("pc", m.pc(), codeVA+12)
+}
+
+// A guest with two CPUs has two engines on one memory, and each hears of
+// what the other does to the code that it has. One CPU's translated code
+// stores into a page for as long as the other has no code from it, and
+// through its engine and the reference from then on; the other looks at
+// its code again after each such store, and after an IC IVAU on either
+// CPU.
+func TestStoreIntoAnothersCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	const writerVA = codeVA + 0x1000
+	m.mapPage(writerVA, pteR|pteX)
+	other, err := New(m.ram, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(other.Close)
+	// The CPUs take turns, and here they share the registers too.
+	w := &machine{t: t, ram: m.ram, e: other}
+	for _, c := range [][2]*Engine{{m.e, other}, {other, m.e}} {
+		a, b := c[0], c[1]
+		a.foreign = b.Stored
+		a.Watch(func(page []byte) bool { b.Shut(page); return true }, func(page []byte, off uint64) { b.Stored(page) }, nil)
+	}
+	// write is the writer's program: f becomes mov x0, #value; ret.
+	write := func(value uint32) {
+		w.code(writerVA, cat32(
+			[]uint32{movX9Jit},
+			movW11(0xd2800000|value<<5),
+			[]uint32{0xb900012b}, // str w11, [x9]
+			movW11(ret),
+			[]uint32{0xb900052b}, // str w11, [x9, #4]
+			[]uint32{svc})...)
+		other.Flush(writerVA, writerVA+0x1000) // the kernel wrote that
+		w.stepped = 0
+		w.start(writerVA)
+	}
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+
+	write(1)
+	if w.stepped != 0 {
+		t.Errorf("%d stores into a page that nobody has code from were not the translated code's", w.stepped)
+	}
+	m.want("x0", call(), 1)
+	if m.jitPage() == nil {
+		t.Fatal("the CPU that ran the code has no page for it")
+	}
+	// The other CPU has code from the page now: each store is one that it
+	// hears of.
+	for value := uint32(2); value < 5; value++ {
+		write(value)
+		if w.stepped != 2 {
+			t.Errorf("%d stores into a page that the other CPU has code from went through the reference, want 2", w.stepped)
+		}
+		m.want("x0 after the other CPU's store", call(), uint64(value))
+	}
+	// Code that the kernel wrote, and that the other CPU says is new.
+	m.code(jitVA, 0xd2800120) // mov x0, #9
+	w.code(writerVA, movX9Jit, icIvauX9, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	m.want("x0 after the other CPU's IC IVAU", call(), 9)
+	// The writer runs the code too: both have a page for it, and a store
+	// of either is one that the other hears of.
+	w.code(writerVA, movX9Jit, 0xd63f0120, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	w.want("x0 on the writer's CPU", w.reg(0), 9)
+	write(6)
+	m.want("x0 after a store of a CPU that has the code as well", call(), 6)
+	w.code(writerVA, movX9Jit, 0xd63f0120, svc)
+	other.Flush(writerVA, writerVA+0x1000)
+	w.start(writerVA)
+	w.want("x0 on the writer's CPU after its own store", w.reg(0), 6)
+}
+
+// A page that another CPU of the guest stores into without anyone's
+// hearing of it, as its translated code may: the engine does not keep the
+// page's code as it is. It compares a block with the page each time before
+// it runs the block, and nothing leads to the block but that, until it may
+// keep the code.
+func TestCodeThatAnotherCPUStoresInto(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	keep, asked := false, 0
+	m.e.Watch(func(page []byte) bool { asked++; return keep }, nil, nil)
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+	cached := func() bool {
+		j := &m.e.st.jc[jcIndex(jitVA)]
+		return j.pc == jitVA && j.host != 0 || j.pc2 == jitVA && j.host2 != 0
+	}
+
+	m.code(jitVA, 0xd2800020, ret) // mov x0, #1
+	m.want("x0", call(), 1)
+	pg := m.jitPage()
+	if pg == nil || !pg.loose || asked == 0 {
+		t.Fatalf("the page of the code: %+v, asked %d times", pg, asked)
+	}
+	f := pg.block(0)
+	if f == nil || f.entry == 0 || cached() {
+		t.Fatalf("block %+v, in the jump cache: %v", f, cached())
+	}
+	// The same code again is the same block.
+	m.want("x0 again", call(), 1)
+	if pg.block(0) != f || m.e.Stats.Why[0] != 0 {
+		t.Errorf("the block was made again, or the reference was asked: %v", m.e.Stats.Why)
+	}
+	// The other CPU stores, and says nothing.
+	for value := uint32(2); value < 5; value++ {
+		m.code(jitVA, 0xd2800000|value<<5)
+		m.want("x0 after the other CPU's store", call(), uint64(value))
+		if cached() || !pg.loose {
+			t.Fatalf("after store %d: in the jump cache %v, loose %v", value, cached(), pg.loose)
+		}
+	}
+	// It stores through its translator again: the code is kept as it is.
+	keep = true
+	m.want("x0 once the page is kept", call(), 4)
+	if pg.loose || !cached() {
+		t.Errorf("loose %v, in the jump cache %v", pg.loose, cached())
+	}
+}
+
+// Another CPU of the guest stored into a page, and says so afterwards: the
+// engine goes on running its code from the page as it is, if none of that
+// code is of bytes that changed.
+func TestChangedBesideCode(t *testing.T) {
+	m := newMachine(t)
+	m.mapPage(jitVA, pteR|pteW|pteX|pteD)
+	call := func() uint64 {
+		m.code(codeVA, movX9Jit, 0xd63f0120, svc) // blr x9
+		m.start(codeVA)
+		return m.reg(0)
+	}
+	m.code(jitVA, 0xd2800020, ret) // f: mov x0, #1
+	m.want("x0", call(), 1)
+	pg := m.jitPage()
+	f := pg.block(0)
+	page := m.ram[m.phys(jitVA):][:1<<12]
+	if !m.e.Changed(page) {
+		t.Error("a page that did not change is not kept")
+	}
+	// New code beside f.
+	m.code(jitVA+0x100, 0xd2800041, ret)
+	if !m.e.Changed(page) || pg.loose || pg.block(0) != f || !bytes.Equal(pg.was, page) {
+		t.Errorf("new code beside the engine's: loose %v, the block is the same: %v", pg.loose, pg.block(0) == f)
+	}
+	stepped := m.e.Stats.Sums
+	m.want("x0 after code was written beside it", call(), 1)
+	if m.e.Stats.Sums != stepped {
+		t.Error("the page was compared again")
+	}
+	// f itself.
+	m.code(jitVA, 0xd2800120) // mov x0, #9
+	if m.e.Changed(page) || !pg.loose {
+		t.Errorf("code of the engine's changed: loose %v", pg.loose)
+	}
+	m.want("x0 after its code changed", call(), 9)
+	if pg.block(0) == f {
+		t.Error("the block of the code that changed is still there")
+	}
 }

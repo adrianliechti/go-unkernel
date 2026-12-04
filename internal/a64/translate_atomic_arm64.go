@@ -2,11 +2,22 @@ package a64
 
 import "github.com/adrianliechti/roomette/internal/host"
 
-// One guest CPU runs at a time and nothing else writes the guest's memory
-// while translated code runs, so the exclusive monitor is a slot that holds
-// the address and size of the last load exclusive, and the ordered loads
-// and stores are plain ones. What needs more (pairs, a misaligned address)
-// is the reference's.
+// A guest with one CPU has nothing else that writes its memory while
+// translated code runs, so the exclusive monitor is a slot that holds the
+// address and size of the last load exclusive, and the ordered loads and
+// stores are plain ones. What needs more (pairs, a misaligned address) is
+// the reference's.
+//
+// With several CPUs (Engine.Share) a store exclusive is a compare and swap
+// with what the load exclusive read, which the monitor has too: it
+// succeeds if the memory holds that again, whatever was there in between.
+// The host's own exclusives would not do: its monitor does not last
+// through the lookups of an address that translated code makes in between.
+// The ordered accesses and the barriers are then the host's.
+
+// exclusiveLSE says whether a store exclusive among several CPUs is the
+// host's compare and swap, and not its exclusives in a loop.
+var exclusiveLSE = host.ARM64.LSE
 
 // aligned makes an access that is not naturally aligned the reference's,
 // which reports it.
@@ -119,15 +130,32 @@ func (t *translator) atomic(inst uint32) bool {
 	if inst>>10&31 != 31 || ordered && inst>>15&1 == 0 || (ordered || isLoad) && rs != 31 {
 		return false
 	}
+	shared := t.e.shared
+	if shared {
+		// The host's own load that acquires and store that releases.
+		load, store = 0x08dffc00|size<<30|rT1<<5, 0x089ffc00|size<<30|rT1<<5
+	}
 	switch {
-	case isLoad: // ldxr, ldaxr, ldar
+	case isLoad && ordered: // ldar
 		prepare()
-		if !ordered {
-			// Before the load, which may change the base register.
-			t.exclKey(base(rT0), size)
-			t.storeSlot(rT0, slotExcl)
-		}
 		t.setReg(rt, func(h uint32) { t.emit(load | h) })
+	case isLoad: // ldxr, ldaxr
+		prepare()
+		// Before the load, which may change the base register.
+		t.exclKey(base(rT0), size)
+		t.storeSlot(rT0, slotExcl)
+		if inst>>15&1 == 0 {
+			load = 0x39400000 | size<<30 | rT1<<5
+		}
+		if rt == 31 {
+			t.emit(load | rT0)
+			t.storeSlot(rT0, slotExclWas)
+			break
+		}
+		t.setReg(rt, func(h uint32) {
+			t.emit(load | h)
+			t.storeSlot(h, slotExclWas)
+		})
 	case ordered: // stlr
 		prepare()
 		t.emit(store | t.getReg(rt, rT0))
@@ -146,11 +174,55 @@ func (t *translator) atomic(inst uint32) bool {
 		failed := t.cbnz(rT2)
 		t.check(base(rT0), 1<<size, true, inst, resume)
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
-		t.emit(store | t.getReg(rt, rT2))
-		t.emit(0xd2800000 | rT0) // mov x16, #0
+		v := t.getReg(rt, rT2)
+		changed := -1
+		release := inst >> 15 & 1
+		switch {
+		case !shared:
+			t.emit(0x39000000 | size<<30 | rT1<<5 | v)
+			t.emit(0xd2800000 | rT0) // mov x16, #0
+		case exclusiveLSE:
+			t.loadSlot(rT0, slotExclWas)
+			t.emit(0x08a07c00 | size<<30 | release<<22 | release<<15 | rT0<<16 | rT1<<5 | v) // cas, casal
+			t.loadSlot(rT2, slotExclWas)
+			t.emit(0xca000000 | rT0<<16 | rT2<<5 | rT2) // eor x26, x26, x16
+			changed = t.cbnz(rT2)
+			t.emit(0xd2800000 | rT0) // mov x16, #0
+		default:
+			// The host's exclusives, in a loop of their own, with two
+			// of the guest's registers out of the way for it.
+			var free [2]uint32
+			for i, h := 0, uint32(0); i < 2; h++ {
+				if h != v {
+					free[i], i = h, i+1
+				}
+			}
+			was, status := free[0], free[1]
+			t.storeSlot(was, slotSpare)
+			t.storeSlot(status, slotSpare2)
+			t.loadSlot(rT0, slotExclWas)
+			again := t.pos()
+			t.emit(0x085f7c00 | size<<30 | release<<15 | rT1<<5 | was) // ldxr, ldaxr
+			t.emit(0xca000000 | rT0<<16 | was<<5 | status)             // eor status, was, x16
+			differs := t.cbnz(status)
+			t.emit(0x08007c00 | size<<30 | release<<15 | status<<16 | rT1<<5 | v) // stxr, stlxr
+			t.emit(0x35000000 | uint32(again-t.pos())&0x7ffff<<5 | status)        // cbnz status, again
+			t.emit(0xd2800000 | rT0)                                              // mov x16, #0
+			stored := t.pos()
+			t.emit(0x14000000)
+			t.bind(differs)
+			t.emit(0xd503305f)       // clrex
+			t.emit(0xd2800020 | rT0) // mov x16, #1
+			t.bind(stored)
+			t.loadSlot(was, slotSpare)
+			t.loadSlot(status, slotSpare2)
+		}
 		done := t.pos()
 		t.emit(0x14000000)
 		t.bind(failed)
+		if changed >= 0 {
+			t.bind(changed)
+		}
 		t.emit(0xd2800020 | rT0) // mov x16, #1
 		t.bind(done)
 		t.emit(0x92800000 | rT2) // mov x26, #-1
@@ -184,7 +256,11 @@ func (t *translator) system(inst uint32) bool {
 	case inst&0xffffffe0 == 0xd53b0020: // mrs ctr_el0
 		t.setReg(rt, func(h uint32) { t.movConst(h, 0x8444c004) })
 	case inst&0xfffff0ff == 0xd503309f, inst&0xfffff0ff == 0xd50330bf, inst&0xfffff0ff == 0xd50330df:
-		// dsb, dmb, isb: nothing on one CPU
+		// dsb, dmb, isb: nothing on one CPU, and among several the
+		// host's own barrier.
+		if t.e.shared && inst&0xfffff0ff != 0xd50330df {
+			t.emit(inst)
+		}
 	case inst&0xfffff0ff == 0xd503305f: // clrex
 		t.emit(0x92800000 | rT0) // mov x16, #-1
 		t.storeSlot(rT0, slotExcl)

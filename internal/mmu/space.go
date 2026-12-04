@@ -16,6 +16,7 @@ type Space struct {
 	Tables
 	tlb    [256]line
 	stored []func(ppn uint64, page []byte)
+	alone  func(f func())
 }
 
 // A line is a guest page that the page tables allow some accesses to.
@@ -50,27 +51,40 @@ var perms = [3]uint64{
 // UserPage returns the page of va for a read, a write or a fetch, or nil if
 // the page tables do not allow it.
 func (s *Space) UserPage(va uint64, access uint32) []byte {
+	page, ppn := s.userPage(va, access)
+	if page != nil && access == Write {
+		for _, f := range s.stored {
+			f(ppn, page)
+		}
+	}
+	return page
+}
+
+// StorePage is UserPage for a write that is not made yet: it is for a
+// translator that gives its code an entry to store into the page through,
+// later and as often as it likes. Whoever hears of stores (OnStore) does
+// not hear of these: the translator sees to it that they need not.
+func (s *Space) StorePage(va uint64) []byte {
+	page, _ := s.userPage(va, Write)
+	return page
+}
+
+func (s *Space) userPage(va uint64, access uint32) ([]byte, uint64) {
 	need := perms[access]
 	vpn := va >> 12
 	line := &s.tlb[vpn%uint64(len(s.tlb))]
 	if line.vpn != vpn || line.perms&need != need {
 		ppn, ok := s.Walk(va, need)
 		if !ok {
-			return nil
+			return nil, 0
 		}
 		if line.vpn != vpn || line.ppn != ppn {
 			*line = struct{ vpn, ppn, perms uint64 }{vpn: vpn, ppn: ppn}
 		}
 		line.perms |= need
 	}
-	page := s.PageBytes(line.ppn)
-	if access == Write {
-		if m := s.Mirror; m != nil {
-			m.touch(s.PhysBase>>12+line.ppn, true)
-		}
-		for _, f := range s.stored {
-			f(line.ppn, page)
-		}
+	if m := s.Mirror; m != nil && access == Write {
+		m.touch(s.PhysBase>>12+line.ppn, true)
 	}
-	return page
+	return s.PageBytes(line.ppn), line.ppn
 }

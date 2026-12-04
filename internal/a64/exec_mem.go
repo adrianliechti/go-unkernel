@@ -1,5 +1,7 @@
 package a64
 
+import "github.com/adrianliechti/roomette/internal/mmu"
+
 // loadStore runs the loads and stores.
 func (s *Interpreter) loadStore(i uint32) bool {
 	switch {
@@ -283,11 +285,7 @@ func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 			s.misalign(va)
 			return true
 		}
-		if l {
-			s.move(transfer{size: bytes, load: true}, t, va)
-		} else {
-			s.move(transfer{size: bytes}, t, va)
-		}
+		s.ordered(va, bytes, l, t)
 		return true
 	default: // CAS, CASA, CASL, CASAL
 		if !s.has(IsaLSE) {
@@ -296,6 +294,13 @@ func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 		return s.compareSwap(va, bytes, st, t)
 	}
 }
+
+// The guest's atomic instructions change memory through Update, in one step
+// as the kernel's other CPUs and the guest's see it. A store exclusive of a
+// guest with several CPUs (Share) is a compare and exchange with what the
+// load exclusive read: the monitor's key says that it is the same access,
+// and the memory that nothing else was stored there since, or the same
+// again. With one CPU the key alone decides, as nothing else stores.
 
 // exclusive1 runs a load or store exclusive of one register of bytes. Its
 // alignment is that of the other single-copy atomic accesses, as on an
@@ -312,7 +317,7 @@ func (s *Interpreter) exclusive1(va uint64, bytes int, load bool, t, status uint
 		if !ok {
 			return true
 		}
-		*monitor = key
+		*monitor, s.was()[0] = key, v
 		s.setX(t, v)
 		return true
 	}
@@ -323,12 +328,26 @@ func (s *Interpreter) exclusive1(va uint64, bytes int, load bool, t, status uint
 		s.setX(status, 1)
 		return true
 	}
-	if !s.store(va, bytes, s.x(t)) {
+	a, b, ok := s.span(va, bytes, accWrite)
+	if !ok {
 		return true
 	}
+	was, same := s.was()[0], true
+	s.mem.Update(a, b, func(old uint64) (uint64, bool) {
+		same = old == was || !s.shared
+		return s.x(t), same
+	})
 	*monitor = noPage
-	s.setX(status, 0)
+	s.setX(status, flag(!same))
 	return true
+}
+
+// flag is 1 for true.
+func flag(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // exclusive2 runs a load or store exclusive of a pair of registers of el
@@ -351,6 +370,7 @@ func (s *Interpreter) exclusive2(va uint64, el int, load bool, t, t2, status uin
 		}
 		*monitor = key
 		lo, hi := le.Uint64(b[:]), le.Uint64(b[8:])
+		*s.was() = [2]uint64{lo, hi}
 		if el == 4 {
 			lo, hi = uint64(uint32(lo)), lo>>32
 		}
@@ -363,18 +383,30 @@ func (s *Interpreter) exclusive2(va uint64, el int, load bool, t, t2, status uin
 		s.setX(status, 1)
 		return true
 	}
-	var b [16]byte
-	if el == 4 {
-		le.PutUint64(b[:], s.w(t)|s.w(t2)<<32)
-	} else {
-		le.PutUint64(b[:], s.x(t))
-		le.PutUint64(b[8:], s.x(t2))
-	}
-	if !s.write(va, b[:total]) {
+	a, b, ok := s.span(va, total, accWrite)
+	if !ok {
 		return true
 	}
+	was, same := *s.was(), true
+	if el == 4 {
+		s.mem.Update(a, b, func(old uint64) (uint64, bool) {
+			same = old == was[0] || !s.shared
+			return s.w(t) | s.w(t2)<<32, same
+		})
+	} else {
+		// Sixteen bytes, which the host has no access for.
+		s.mem.Alone(func() {
+			var buf [16]byte
+			copy(buf[copy(buf[:], a):], b)
+			if same = le.Uint64(buf[:]) == was[0] && le.Uint64(buf[8:]) == was[1] || !s.shared; same {
+				le.PutUint64(buf[:], s.x(t))
+				le.PutUint64(buf[8:], s.x(t2))
+				copy(b, buf[copy(a, buf[:]):])
+			}
+		})
+	}
 	*monitor = noPage
-	s.setX(status, 0)
+	s.setX(status, flag(!same))
 	return true
 }
 
@@ -389,14 +421,8 @@ func (s *Interpreter) compareSwap(va uint64, bytes int, rs, rt uint32) bool {
 	if !ok {
 		return true
 	}
-	var buf [8]byte
-	copy(buf[copy(buf[:], a):], b)
-	old := le.Uint64(buf[:])
-	if old == s.x(rs)&Ones(uint32(8*bytes)) {
-		le.PutUint64(buf[:], s.x(rt))
-		copy(b, buf[copy(a, buf[:bytes]):bytes])
-	}
-	s.setX(rs, old)
+	expect := s.x(rs) & Ones(uint32(8*bytes))
+	s.setX(rs, s.mem.Update(a, b, func(old uint64) (uint64, bool) { return s.x(rt), old == expect }))
 	return true
 }
 
@@ -412,28 +438,48 @@ func (s *Interpreter) compareSwapPair(va uint64, el int, rs, rt uint32) bool {
 	if !ok {
 		return true
 	}
-	var buf [16]byte
-	copy(buf[copy(buf[:], a):], b)
-	get := func(k int) uint64 {
-		if el == 4 {
-			return uint64(le.Uint32(buf[4*k:]))
-		}
-		return le.Uint64(buf[8*k:])
+	if el == 4 {
+		expect := s.w(rs) | s.w(rs+1)<<32
+		old := s.mem.Update(a, b, func(old uint64) (uint64, bool) { return s.w(rt) | s.w(rt+1)<<32, old == expect })
+		s.setX(rs, uint64(uint32(old)))
+		s.setX(rs+1, old>>32)
+		return true
 	}
-	old0, old1 := get(0), get(1)
-	m := Ones(uint32(8 * el))
-	if old0 == s.x(rs)&m && old1 == s.x(rs+1)&m {
-		if el == 4 {
-			le.PutUint64(buf[:], s.w(rt)|s.w(rt+1)<<32)
-		} else {
+	// Sixteen bytes, which the host has no access for.
+	s.mem.Alone(func() {
+		var buf [16]byte
+		copy(buf[copy(buf[:], a):], b)
+		old0, old1 := le.Uint64(buf[:]), le.Uint64(buf[8:])
+		if old0 == s.x(rs) && old1 == s.x(rs+1) {
 			le.PutUint64(buf[:], s.x(rt))
 			le.PutUint64(buf[8:], s.x(rt+1))
+			copy(b, buf[copy(a, buf[:]):])
 		}
-		copy(b, buf[copy(a, buf[:total]):total])
-	}
-	s.setX(rs, old0)
-	s.setX(rs+1, old1)
+		s.setX(rs, old0)
+		s.setX(rs+1, old1)
+	})
 	return true
+}
+
+// ordered runs a load that acquires or a store that releases, of bytes: for
+// a guest with several CPUs, an access after which the CPU has seen what
+// the others stored before, and they what it did.
+func (s *Interpreter) ordered(va uint64, bytes int, load bool, t uint32) {
+	if s.shared && va&uint64(bytes-1) == 0 {
+		access := uint32(accWrite)
+		if load {
+			access = accRead
+		}
+		if a, _, ok := s.span(va, bytes, access); ok {
+			if load {
+				s.setX(t, mmu.Load(&a[0], bytes))
+			} else {
+				mmu.Store(&a[0], bytes, s.x(t))
+			}
+		}
+		return
+	}
+	s.move(transfer{size: bytes, load: load}, t, va)
 }
 
 // atomic runs the atomic memory operations of FEAT_LSE, SWP, and LDAPR of
@@ -454,7 +500,7 @@ func (s *Interpreter) atomic(i uint32) bool {
 			s.misalign(va)
 			return true
 		}
-		s.move(transfer{size: bytes, load: true}, rt, va)
+		s.ordered(va, bytes, true, rt)
 		return true
 	}
 	if !s.has(IsaLSE) || o3 == 1 && opc != 0 {
@@ -469,36 +515,32 @@ func (s *Interpreter) atomic(i uint32) bool {
 		return true
 	}
 	w := uint32(8 * bytes)
-	var buf [8]byte
-	copy(buf[copy(buf[:], a):], b)
-	old := le.Uint64(buf[:])
 	x := s.x(rs) & Ones(w)
-	var r uint64
-	switch {
-	case o3 == 1: // SWP
-		r = x
-	case opc == 0: // LDADD
-		r = old + x
-	case opc == 1: // LDCLR
-		r = old &^ x
-	case opc == 2: // LDEOR
-		r = old ^ x
-	case opc == 3: // LDSET
-		r = old | x
-	case opc == 4, opc == 5: // LDSMAX, LDSMIN
-		r = old
-		if (int64(Sextend(x, uint(w))) > int64(Sextend(old, uint(w)))) == (opc == 4) {
+	s.setX(rt, s.mem.Update(a, b, func(old uint64) (r uint64, store bool) {
+		switch {
+		case o3 == 1: // SWP
 			r = x
+		case opc == 0: // LDADD
+			r = old + x
+		case opc == 1: // LDCLR
+			r = old &^ x
+		case opc == 2: // LDEOR
+			r = old ^ x
+		case opc == 3: // LDSET
+			r = old | x
+		case opc == 4, opc == 5: // LDSMAX, LDSMIN
+			r = old
+			if (int64(Sextend(x, uint(w))) > int64(Sextend(old, uint(w)))) == (opc == 4) {
+				r = x
+			}
+		default: // LDUMAX, LDUMIN
+			r = old
+			if (x > old) == (opc == 6) {
+				r = x
+			}
 		}
-	default: // LDUMAX, LDUMIN
-		r = old
-		if (x > old) == (opc == 6) {
-			r = x
-		}
-	}
-	le.PutUint64(buf[:], r)
-	copy(b, buf[copy(a, buf[:bytes]):bytes])
-	s.setX(rt, old)
+		return r, true
+	}))
 	return true
 }
 

@@ -52,9 +52,9 @@ func (c *CPU) touch(off, n uint64) {
 
 // Run is cpu_run: AArch64 code from the task whose struct kw_regs is at
 // regs, until an event or the end of the budget in struct kw_cpu.
-func (c *CPU) Run(cpu, regs uint32) uint32 {
-	c.touch(uint64(cpu), cpuBytes)
-	budget := func() uint64 { return binary.LittleEndian.Uint64(c.ram[uint64(cpu)+cpuBudget:]) }
+func (c *CPU) Run(cpu, regs uint64) uint32 {
+	c.touch(cpu, cpuBytes)
+	budget := func() uint64 { return binary.LittleEndian.Uint64(c.ram[cpu+cpuBudget:]) }
 	for {
 		event := c.ref.Run(cpu, regs, budget())
 		if event != 0 || budget() == 0 {
@@ -64,18 +64,18 @@ func (c *CPU) Run(cpu, regs uint32) uint32 {
 }
 
 // RunX64 is cpu_x64_run: x86-64 code, from struct kw_x64_regs at regs.
-func (c *CPU) RunX64(cpu, regs uint32) uint32 {
-	c.touch(uint64(cpu), cpuBytes)
-	c.touch(uint64(regs), x64Frame)
-	if irq := binary.LittleEndian.Uint64(c.ram[uint64(cpu)+cpuIRQ:]); irq != 0 && c.mirror != nil {
+func (c *CPU) RunX64(cpu, regs uint64) uint32 {
+	c.touch(cpu, cpuBytes)
+	c.touch(regs, x64Frame)
+	if irq := binary.LittleEndian.Uint64(c.ram[cpu+cpuIRQ:]); irq != 0 && c.mirror != nil {
 		c.mirror.Touch(irq, 4, false)
 	}
 	return uint32(c.x86.Run(cpu, regs))
 }
 
 // LoadSegment is cpu_x64_load_segment.
-func (c *CPU) LoadSegment(regs, seg, selector uint32) uint64 {
-	c.touch(uint64(regs), x64Frame)
+func (c *CPU) LoadSegment(regs uint64, seg, selector uint32) uint64 {
+	c.touch(regs, x64Frame)
 	return c.x86.LoadSegment(regs, seg, selector)
 }
 

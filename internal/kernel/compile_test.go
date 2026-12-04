@@ -588,6 +588,132 @@ func TestMemory(t *testing.T) {
 	}
 }
 
+// A memory of 64-bit addresses. Up to 4 GiB of it an address is its 32
+// bits; of more, the bits that the size takes. Sizes and the index into the
+// table are 64 bits wide too.
+func TestMemory64(t *testing.T) {
+	const gib = 1 << 30
+	i64 := []ValType{I64}
+	m := tmod{is64: true, data: []byte{1}, funcs: []tfunc{
+		{name: "seven", results: i64, body: i64c(7)},
+		{name: "indirect", params: i64, results: i64, body: cat(get(0), []byte{0x11, 0, 0})},
+		{name: "load", params: i64, results: i64, body: cat(get(0), mem(0x29, 0))},
+		// An offset that no instruction adds at once.
+		{name: "far", params: i64, results: i64, body: cat(get(0), mem(0x29, 2*gib+8))},
+		{name: "byte", params: i64, results: i64, body: cat(get(0), mem(0x31, 5))},
+		{name: "store", params: []ValType{I64, I64}, body: cat(get(0), get(1), mem(0x37, 3))},
+		{name: "copy", params: []ValType{I64, I64, I64}, body: cat(get(0), get(1), get(2), []byte{0xfc, 10, 0, 0})},
+		{name: "fill", params: []ValType{I64, I32, I64}, body: cat(get(0), get(1), get(2), []byte{0xfc, 11, 0})},
+		{name: "size", results: i64, body: []byte{0x3f, 0}},
+		{name: "grow", params: i64, results: i64, body: cat(get(0), []byte{0x40, 0})},
+	}}
+	mod, err := Decode(m.bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mod.Mems[0].Is64 || !mod.Tables[0].Is64 {
+		t.Fatalf("memory %+v, table %+v", mod.Mems[0], mod.Tables[0])
+	}
+	// Twice a memory of more than 4 GiB: the second is the largest that
+	// its number of bits addresses.
+	for _, size := range []uint64{3 * gib, 5 * gib, 8 * gib} {
+		mode := modeOf(mod, size)
+		if mode.wide != (size > 4*gib) {
+			t.Fatalf("%d GiB: mode %+v", size/gib, mode)
+		}
+		reserved, err := host.Reserve(mode.reserve())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer host.Release(reserved)
+		data := reserved[:size]
+		if err := host.Commit(data); err != nil {
+			t.Fatal(err)
+		}
+		if mode.wide {
+			if inst, err := Instantiate(mod, Options{Memory: data[:size:size]}); err == nil {
+				inst.Close()
+				t.Errorf("%d GiB: accepted a memory with nothing reserved after it", size/gib)
+			}
+		}
+		inst, err := Instantiate(mod, Options{Memory: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inst.Close()
+		// The highest address is where the memory ends: in the last GiB.
+		for _, at := range []uint64{64, 2*gib - 4, size - gib + 100, size - 16} {
+			value := 0x1122334455667788 + at
+			run(t, inst, "store", at-3, value)
+			if got := binary.LittleEndian.Uint64(data[at:]); got != value {
+				t.Errorf("%d GiB: store at %#x wrote %#x", size/gib, at, got)
+			}
+			if got := run(t, inst, "load", at); got != value {
+				t.Errorf("%d GiB: load at %#x = %#x", size/gib, at, got)
+			}
+			if got := run(t, inst, "byte", at-4); got != value>>8&0xff {
+				t.Errorf("%d GiB: byte at %#x = %#x", size/gib, at+1, got)
+			}
+			if at >= 2*gib+8 {
+				if got := run(t, inst, "far", at-2*gib-8); got != value {
+					t.Errorf("%d GiB: load at %#x with a large offset = %#x", size/gib, at, got)
+				}
+			}
+			// Only the bits of an address that count do.
+			counted := uint64(32)
+			if mode.wide {
+				counted = uint64(mode.maskBits)
+			}
+			if got := run(t, inst, "load", at|1<<counted|1<<63); got != value {
+				t.Errorf("%d GiB: load at %#x and high bits = %#x", size/gib, at, got)
+			}
+		}
+		pages := size / pageSize
+		if got := run(t, inst, "size"); got != pages {
+			t.Errorf("%d GiB: memory.size = %d", size/gib, got)
+		}
+		if got := run(t, inst, "grow", 0); got != pages {
+			t.Errorf("%d GiB: memory.grow(0) = %d", size/gib, got)
+		}
+		if got := run(t, inst, "grow", 1<<32); got != math.MaxUint64 {
+			t.Errorf("%d GiB: memory.grow(1<<32) = %#x", size/gib, got)
+		}
+		// Across the place where 32 bits end, if the memory has it.
+		at := min(size, 4*gib+8) - 16
+		run(t, inst, "fill", at, 0x1ab, 16)
+		run(t, inst, "copy", at-100, at-8, 16)
+		for i := range uint64(16) {
+			want := byte(0xab)
+			if i < 8 {
+				want = 0
+			}
+			if data[at+i] != 0xab || data[at-100+i] != want {
+				t.Fatalf("%d GiB: after fill and copy at %#x, byte %d is %#x and its copy %#x", size/gib, at, i, data[at+i], data[at-100+i])
+			}
+		}
+		fill, _ := inst.Func("fill")
+		for _, c := range [][2]uint64{{size - 8, 16}, {size, 1}, {math.MaxUint64 - 7, 16}, {16, math.MaxUint64}, {1 << 32, 1 << 63}} {
+			var trap *Trap
+			if _, err := inst.NewTask().Call(fill, c[0], 0, c[1]); !errors.As(err, &trap) || trap.Code != trapMemory {
+				t.Errorf("%d GiB: fill of %#x bytes at %#x: %v", size/gib, c[1], c[0], err)
+			}
+		}
+		if _, err := inst.NewTask().Call(fill, size, 0, 0); err != nil {
+			t.Errorf("%d GiB: fill of nothing at the end: %v", size/gib, err)
+		}
+		if got := run(t, inst, "indirect", 1); got != 7 {
+			t.Errorf("%d GiB: indirect call = %d", size/gib, got)
+		}
+		indirect, _ := inst.Func("indirect")
+		for _, index := range []uint64{0, uint64(len(m.funcs)) + 1, 1<<32 | 1, 1<<63 | 1} {
+			var trap *Trap
+			if _, err := inst.NewTask().Call(indirect, index); !errors.As(err, &trap) || trap.Code != trapTable {
+				t.Errorf("%d GiB: indirect call of entry %#x: %v", size/gib, index, err)
+			}
+		}
+	}
+}
+
 func TestHost(t *testing.T) {
 	i64 := []ValType{I64}
 	nine := []ValType{I32, I64, I64, I64, I64, I64, I64, I64, I64}

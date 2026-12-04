@@ -2029,7 +2029,7 @@ func (t *translator) jump(target int64) {
 		t.probe()
 		return
 	}
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 {
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && !t.pg.loose {
 		at := t.pos()
 		t.jumpAbs(b.direct)
 		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})
@@ -2076,6 +2076,11 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		if _, mem := i.Args[0].(x.Mem); !mem {
 			return false, false
 		}
+	}
+	if t.e.c.shared && Atomic(i) {
+		// Among several CPUs it is the interpreter's, which has the
+		// host's atomic accesses for it.
+		return false, false
 	}
 	dst, src := i.Args[0], i.Args[1]
 	n := widthOf(i, dst)
@@ -2556,6 +2561,13 @@ func (e *engine) emitWith(b *block, insts []tinst, mem []byte, joined, groups bo
 	charge := t.pos()
 	t.addImm(true, hBud, hBud, -1, hB)
 	t.late = append(t.late, late{kind: lateBudget, at: t.tbnz(hBud, 63), off: int(b.off)})
+	if e.c.shared {
+		// Another CPU's interrupt for this one does not wait for Go to
+		// look (engine.run).
+		t.load(8, hB, hSt, 8*slotIRQ)
+		t.load(4, hB, hB, 0)
+		t.late = append(t.late, late{kind: lateBudget, at: t.cbnz(false, hB), off: int(b.off)})
+	}
 
 	end, ok := t.body(insts, 0, mem, joined)
 	if !ok || t.stray {

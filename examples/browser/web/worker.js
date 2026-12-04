@@ -23,12 +23,24 @@ const MISS_HP = 8;
 const SPACES = 9;
 
 const WASI = { ok: 0, again: 6, badf: 8, fault: 21, inval: 28, io: 29, noent: 44 };
+
+// The guest's memory in MiB, at least and at most. The kernel's addresses
+// reach 4 GiB, and the guest CPU keeps a copy of the memory in its own,
+// whose addresses reach as far and which it needs some of for itself.
+const LEAST_MIB = 64;
+const MOST_MIB = 3968;
 const ENODEV = -19;
 
 let memory, view;
 const bytes = () => (view.buffer === memory.buffer ? view : (view = new Uint8Array(memory.buffer)));
 const data = () => new DataView(memory.buffer);
-const num = (v) => Number(v); // a pointer or a length, which fits
+// The kernel's addresses have 32 bits, and one in the upper half of its
+// memory reaches an import as a negative number: num is the address, and
+// unsigned makes every number among a function's arguments what the kernel
+// meant, which for a WASI call is an address, a length, a descriptor or
+// flags.
+const num = (v) => Number(v) >>> 0;
+const unsigned = (f) => (...a) => f(...a.map((v) => (typeof v === "number" ? v >>> 0 : v)));
 
 // The console: output goes to the page in batches, input waits here.
 let pending = [];
@@ -75,6 +87,9 @@ onmessage = async (e) => {
 };
 
 async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1, options = {} }) {
+  if (!Number.isInteger(memoryMiB) || memoryMiB < LEAST_MIB || memoryMiB > MOST_MIB) {
+    throw new Error(`memory of ${memoryMiB} MiB: it must be from ${LEAST_MIB} to ${MOST_MIB}`);
+  }
   // The guest CPU first: its main registers globalThis.roometteCPU.
   const go = new Go();
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
@@ -83,7 +98,7 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
 
   const kernel = await WebAssembly.compileStreaming(fetch("roomette.wasm"));
   const initrd = new Uint8Array(WebAssembly.Module.customSections(kernel, "roomette.initrd")[0]);
-  const pages = (memoryMiB << 20) >> 16;
+  const pages = memoryMiB * 16; // of 64 KiB
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
   const translator = cpu.attach(memory, jit, hot, spec, options);
@@ -225,7 +240,7 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
     // The idle loop: a clock to wait for, and the console's input to wait
     // for too. Waiting suspends the task (JSPI) and lets the worker take
     // the page's messages.
-    poll_oneoff: new WebAssembly.Suspending((subs, events, n, count) => {
+    poll_oneoff: new WebAssembly.Suspending(unsigned((subs, events, n, count) => {
       const d = data();
       let clock = null, wait = Infinity, stdin = null;
       for (let i = 0; i < n; i++) {
@@ -267,13 +282,17 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
         if (stdin !== null) inputWaiter = done;
         if (wait !== Infinity) timer = setTimeout(done, wait);
       });
-    }),
+    })),
     sched_yield: () => WASI.ok,
     proc_exit: new WebAssembly.Suspending((code) => {
       postMessage({ type: "exit", code });
       return new Promise(() => {}); // the kernel stops here
     }),
   };
+
+  for (const [name, f] of Object.entries(wasi)) {
+    if (typeof f === "function") wasi[name] = unsigned(f);
+  }
 
   // Linux tasks: each has a stack of its own. A task that switches away
   // waits on a promise that the task switching back to it resolves, with

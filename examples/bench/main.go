@@ -1,5 +1,5 @@
 // Bench times fixed workloads in the base initramfs: user code, the kernel's
-// memory paths and the block device. Each line of the result is one workload,
+// memory paths, several programs at once and the block device. Each line of the result is one workload,
 // timed on the host between two markers that the guest prints.
 //
 //	go run ./examples/bench
@@ -8,6 +8,8 @@
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
 //	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
+//	go run ./examples/bench -kernel bundle/roomette32.wasm  # with another kernel
+//	go run ./examples/bench -cpus 4 smp          # with four guest CPUs, the workloads of four programs
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
@@ -59,6 +61,15 @@ var workloads = []workload{
 	{"mem", "tmpfs read", 512, `$B dd if=/tmp/f of=/dev/null bs=1M status=none`},
 	{"mem", "tmpfs copy", 512, `$B cp /tmp/f /tmp/g; $B rm /tmp/f /tmp/g`},
 
+	// Four programs at once, whatever the CPUs: what -cpus gains.
+	{"smp", "4x loop", 0, `for j in 1 2 3 4; do (i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done) & done; wait`},
+	{"smp", "4x sha256", 80, `for j in 1 2 3 4; do ($B head -c 20971520 /dev/zero | $B sha256sum > /dev/null) & done; wait`},
+	{"smp", "4x gzip", 0, `for j in 1 2 3 4; do ($B seq 250000 | $B gzip | $B gunzip > /dev/null) & done; wait`},
+	{"smp", "4x spawn x300", 0, `for j in 1 2 3 4; do (i=0; while [ $i -lt 300 ]; do $B true; i=$((i+1)); done) & done; wait`},
+	{"smp", "4x pipe", 1024, `for j in 1 2 3 4; do ($B dd if=/dev/zero bs=64k count=4096 status=none | $B cat > /dev/null) & done; wait`},
+	{"smp", "4x fault x33k", 512, `for j in 1 2 3 4; do $B dd if=/dev/zero of=/dev/null bs=128M count=1 status=none & done; wait`},
+	{"smp", "4x tmpfs", 512, `for j in 1 2 3 4; do ($B dd if=/dev/zero of=/tmp/f$j bs=1M count=128 status=none; $B cat /tmp/f$j > /dev/null; $B rm /tmp/f$j) & done; wait`},
+
 	// Disk: /dev/wda is a raw file, /dev/wdb the kernel's ext4 data disk.
 	{"disk", "raw write", 512, `$B dd if=/dev/zero of=/dev/wda bs=1M count=512 conv=fsync status=none`},
 	{"disk", "raw read", 512, `echo 3 > /proc/sys/vm/drop_caches; $B dd if=/dev/wda of=/dev/null bs=1M count=512 status=none`},
@@ -92,17 +103,23 @@ func main() {
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
 	busybox := flag.String("busybox", "", "a static Linux busybox to run the workloads on, instead of the initramfs's")
 	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
+	path := flag.String("kernel", "", "a kernel bundle to boot, instead of the embedded one")
+	cpus := flag.Int("cpus", 1, fmt.Sprintf("guest CPUs, from 1 to %d", roomette.MaxCPUs))
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
 		log.Fatalf("unknown sync mode %q", *name)
 	}
-	if err := run(flag.Args(), mode, *busybox, *memory<<20); err != nil {
+	kernel, err := roomette.KernelBytes(*path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := run(flag.Args(), kernel, mode, *busybox, *memory<<20, *cpus); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) error {
+func run(groups []string, kernel []byte, mode roomette.SyncMode, busybox string, memory int64, cpus int) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -133,7 +150,7 @@ func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) 
 	}
 	defer raw.File.Close()
 	raw.Sync = mode
-	template, err := roomette.DataDiskTemplate(roomette.Bundle)
+	template, err := roomette.DataDiskTemplate(kernel)
 	if err != nil {
 		return err
 	}
@@ -147,11 +164,12 @@ func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) 
 	files["init"] = []byte(script.String())
 	t := &timer{start: time.Now()}
 	err = roomette.Run(context.Background(), roomette.Config{
-		Kernel:    roomette.Bundle,
+		Kernel:    kernel,
 		Console:   t,
 		Disks:     []roomette.Disk{raw, data},
 		InitFiles: files,
 		Memory:    memory,
+		CPUs:      cpus,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err

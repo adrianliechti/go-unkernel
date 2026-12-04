@@ -431,7 +431,7 @@ func (t *translator) jump(target int64) {
 		t.probe()
 		return
 	}
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 {
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && !t.pg.loose {
 		at := t.jmp()
 		le.PutUint32(t.b[at:], uint32(int64(b.direct)-int64(t.base)-int64(at)-4))
 		t.addLate(late{kind: lateChain, at: at, target: target, linked: true})
@@ -513,6 +513,11 @@ func (t *translator) same(p *parsed) {
 // field, unless that is part of the opcode, and rm for what the guest's
 // ModRM, SIB and displacement say.
 func (t *translator) encode(p *parsed, reg uint8, rm opnd) {
+	if p.lock && rm.mem && t.e.c.shared {
+		// With other CPUs on the guest's memory. With none, the
+		// instruction is one step as it is, and faster.
+		t.raw(0xf0)
+	}
 	if p.opsize {
 		t.raw(0x66)
 	}
@@ -1317,6 +1322,13 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 	t.aluImm(aluSub, true, slot(slotBudget), 1)
 	charge := len(t.b) - 1
 	t.addLate(late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
+	if e.c.shared {
+		// Another CPU's interrupt for this one does not wait for Go to
+		// look (engine.run).
+		t.mov(true, hB, slot(slotIRQ))
+		t.aluImm(aluCmp, false, xm(hB, 0), 0)
+		t.addLate(late{kind: lateBudget, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
+	}
 	if wrap {
 		t.unwrap()
 	}

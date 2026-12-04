@@ -25,8 +25,9 @@ type HostFunc func(t *Task, args []uint64) bool
 type Options struct {
 	// Memory is the module's memory, at least as large as the module
 	// asks for and a whole number of pages. Compiled code does not check
-	// its accesses: the 8 GiB from the start of Memory on must be the
-	// instance's, so that a wrong one faults.
+	// its accesses: as much address space from the start of Memory on as
+	// Module.Reserve says must be the instance's, so that a wrong one
+	// faults.
 	Memory []byte
 	// Import returns the host's function for an import, or nil.
 	Import func(module, name string, ft FuncType) HostFunc
@@ -35,6 +36,19 @@ type Options struct {
 	Hooks map[string]HookFunc
 	// StackSize is how much stack a task gets, 512 KiB if it is 0.
 	StackSize int
+	// Alone is for an instance of a shared memory that stays the only
+	// one: there is no Clone of it, and nothing but its own goroutine
+	// touches what its atomic accesses reach, so they are compiled as
+	// plain accesses, which cost less.
+	Alone bool
+	// Detached is for an instance that runs beside others on its memory
+	// (Clone): its code and theirs run without the Go runtime waiting for
+	// them when it stops the goroutines. It costs something whenever the
+	// code leaves for the host.
+	Detached bool
+	// Done, when it is closed, ends the goroutine of an instance that
+	// waits for another (memory.atomic.wait).
+	Done <-chan struct{}
 }
 
 // A HookFunc is the host's side of a hook. With CanReturn it may answer for
@@ -64,6 +78,15 @@ type Instance struct {
 	hooks  []HostFunc
 	stack  int
 	next   *Task // what a host function switched to
+
+	// For a shared memory: who waits at its addresses, with the instance's
+	// own place among them, and the data segments it has dropped.
+	waiters  *waiters
+	waiter   *waiter
+	dropped  []bool
+	detached bool
+	alone    bool // no Clone: the code's atomic accesses are plain ones
+	done     <-chan struct{}
 }
 
 // A Task is a thread of control in an instance, with a stack of its own.
@@ -98,22 +121,30 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if cap(o.Memory) == 0 {
 		return nil, errors.New("kernel: zero-page memory needs a reserved address range")
 	}
+	mode := modeOf(m, uint64(len(o.Memory)))
+	if uint64(len(o.Memory)) > m.MaxMemory() {
+		return nil, errors.New("kernel: memory larger than the module addresses")
+	}
+	if mode.wide && uint64(cap(o.Memory)) < mode.reserve() {
+		return nil, fmt.Errorf("kernel: memory of %d bytes needs %d bytes of reserved address range", len(o.Memory), mode.reserve())
+	}
 	// Check all active segments before writing to the caller's memory.
 	for _, d := range m.Datas {
-		if _, ok := d.Offset.offset(len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
+		if _, ok := d.Offset.offset(mode.mem64, len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
 			return nil, errors.New("kernel: data outside the memory")
 		}
 	}
 	if p := hostProblem(); p != "" {
 		return nil, errors.New("kernel: " + p)
 	}
-	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize}
+	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize, alone: o.Alone, detached: o.Detached, done: o.Done,
+		waiters: &waiters{}, waiter: newWaiter(), dropped: make([]bool, len(m.Datas))}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
 	} else if inst.stack < 0 {
 		return nil, errors.New("kernel: negative task stack size")
 	}
-	c := newCompiler(m)
+	c := newCompiler(m, uint64(len(o.Memory)), o.Alone)
 	for name, h := range o.Hooks {
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {
@@ -122,18 +153,8 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		c.hooks[int(e.Index)] = Hook{ID: len(inst.hooks), CanReturn: h.CanReturn, Arg: h.Arg, AtLeast: h.AtLeast}
 		inst.hooks = append(inst.hooks, h.Func)
 	}
-	for _, im := range m.Imports {
-		if im.Kind != KindFunc {
-			continue
-		}
-		var h HostFunc
-		if o.Import != nil {
-			h = o.Import(im.Module, im.Name, m.Types[im.Type])
-		}
-		if h == nil {
-			return nil, fmt.Errorf("kernel: nothing for import %s.%s", im.Module, im.Name)
-		}
-		inst.host = append(inst.host, h)
+	if inst.host, err = resolve(m, o.Import); err != nil {
+		return nil, err
 	}
 
 	st, err := c.module()
@@ -164,12 +185,9 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(o.Memory))))
 	inst.ctx[ctxMemBytes] = uint64(len(o.Memory))
 	inst.ctx[ctxMemPages] = uint64(len(o.Memory) / pageSize)
-	for i, g := range m.Globals {
-		v, err := inst.constant(g.Init)
-		if err != nil {
-			return nil, err
-		}
-		inst.ctx[ctxGlobals+i] = v
+	inst.ctx[ctxMemMask] = 1<<32 - 1
+	if mode.wide {
+		inst.ctx[ctxMemMask] = 1<<mode.maskBits - 1
 	}
 	if len(m.Tables) == 1 {
 		inst.table = make([]tableEntry, m.Tables[0].Min)
@@ -183,7 +201,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		if e.Passive {
 			continue
 		}
-		at, ok := e.Offset.offset(len(e.Funcs), len(inst.table))
+		at, ok := e.Offset.offset(mode.table64, len(e.Funcs), len(inst.table))
 		if !ok {
 			return nil, errors.New("kernel: elements outside the table")
 		}
@@ -199,17 +217,38 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 			copy(o.Memory[d.Offset.Value:], d.Bytes)
 		}
 	}
-	if m.Start >= 0 {
-		if _, err := inst.NewTask().Call(m.Start); err != nil {
-			return nil, err
-		}
+	if err := inst.begin(); err != nil {
+		return nil, err
 	}
 	return inst, nil
 }
 
-// With no imported globals, an active segment's offset must be an i32.const.
-func (c Const) offset(size, limit int) (int, bool) {
-	return int(c.Value), c.Op == 0x41 && size <= limit && c.Value <= uint64(limit-size)
+// resolve asks for the host's function for each of the module's imports.
+func resolve(m *Module, imports func(module, name string, ft FuncType) HostFunc) (host []HostFunc, err error) {
+	for _, im := range m.Imports {
+		if im.Kind != KindFunc {
+			continue
+		}
+		var h HostFunc
+		if imports != nil {
+			h = imports(im.Module, im.Name, m.Types[im.Type])
+		}
+		if h == nil {
+			return nil, fmt.Errorf("kernel: nothing for import %s.%s", im.Module, im.Name)
+		}
+		host = append(host, h)
+	}
+	return host, nil
+}
+
+// With no imported globals, an active segment's offset must be a constant
+// of the type that its memory or table is indexed with.
+func (c Const) offset(is64 bool, size, limit int) (int, bool) {
+	op := byte(0x41)
+	if is64 {
+		op = 0x42
+	}
+	return int(c.Value), c.Op == op && size <= limit && c.Value <= uint64(limit-size)
 }
 
 func (inst *Instance) constant(c Const) (uint64, error) {
@@ -359,7 +398,11 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 		ctx[ctxTarget] = target
 		ctx[ctxSP] = uint64(t.sp)
 		ctx[ctxLimit] = uint64(uintptr(unsafe.Pointer(&t.stack[0]))) + stackReserve
-		swap(inst.resume, unsafe.Pointer(&ctx[0]))
+		if inst.detached {
+			swapDetached(inst.resume, unsafe.Pointer(&ctx[0]))
+		} else {
+			swap(inst.resume, unsafe.Pointer(&ctx[0]))
+		}
 		t.sp = uintptr(ctx[ctxSP])
 		kind, which := ctx[ctxExit], ctx[ctxExitArg]
 		copy(a[:], ctx[ctxArgs:ctxArgs+16])
@@ -368,6 +411,12 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 		case exitDone:
 			return a[0], nil
 		case exitImport:
+			if own := int(which) - len(inst.host); own >= 0 {
+				if code := inst.own(own, a[:]); code >= 0 {
+					return 0, &Trap{code}
+				}
+				continue
+			}
 			skip := t.skip
 			t.skip = 0
 			inst.host[which](t, a[:])

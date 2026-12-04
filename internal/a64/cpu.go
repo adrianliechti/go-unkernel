@@ -46,7 +46,15 @@ type Interpreter struct {
 	// monitor is the exclusive monitor without an Engine: ExclKey of the
 	// last load exclusive, or noPage.
 	monitor uint64
+	seen    [2]uint64 // and what that load read
+	// shared says that the guest has other CPUs, which run on its memory
+	// at the same time (Share).
+	shared  bool
 	foreign func(page []byte) bool
+	// settled, if set, hears after each instruction that stored
+	// (Settled), which wrote says the one that runs did.
+	settled func()
+	wrote   bool
 	// stop, if set, is asked at each branch taken whether Run should stop
 	// at its target.
 	stop func(pc uint64) bool
@@ -62,8 +70,15 @@ type Interpreter struct {
 	acc   uint32 // and its access
 }
 
+// shareAll makes every interpreter and its engine one of several CPUs
+// (Share): the tests set it, to run all of them that way too.
+var shareAll bool
+
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage}
+	if shareAll {
+		s.Share()
+	}
 	s.mem.OnStore(s.stored)
 	return s
 }
@@ -75,7 +90,7 @@ func (s *Interpreter) ISA() uint64 { return s.isa }
 // does not take: it stops before the instruction at a pc that stop accepts,
 // and the monitor of the exclusives is the translator's, which the
 // interpreter takes and gives back.
-func (s *Interpreter) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
+func (s *Interpreter) Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
 	s.monitor, s.stop = *monitor, stop
 	ev := s.Run(cpu, regs, limit)
 	*monitor, s.stop = s.monitor, nil
@@ -117,7 +132,14 @@ func (s *Interpreter) stored(ppn uint64, page []byte) {
 	if s.foreign != nil {
 		s.foreign(page)
 	}
+	s.wrote = true
 }
+
+// Settled names the function that hears after each instruction which
+// stored into the pages that SetForeign's function heard of before: it is
+// for a guest with several CPUs, whose other CPUs' translators have to hear
+// too. While it runs, the translator's Stored and Shut may be called.
+func (s *Interpreter) Settled(f func()) { s.settled = f }
 
 // SetForeign names the function that hears of stores into pages which
 // another translator, of another instruction set, may have code from. Such a
@@ -128,16 +150,6 @@ func (s *Interpreter) SetForeign(f func(page []byte) bool) {
 	if s.fast != nil {
 		s.fast.foreign = f
 	}
-}
-
-// HasCode reports whether the AArch64 translator has code from the page,
-// which is one that UserPage returned.
-func (s *Interpreter) HasCode(page []byte) bool {
-	if s.fast == nil || len(page) == 0 {
-		return false
-	}
-	at := uint64(uintptr(unsafe.Pointer(&page[0])) - s.fast.ramBase)
-	return at >= s.mem.PhysBase && s.fast.pages[(at-s.mem.PhysBase)>>12] != nil
 }
 
 // ClearReservation clears the exclusive monitor, as every entry into the
@@ -151,6 +163,23 @@ func (s *Interpreter) exclusive() *uint64 {
 		return &s.fast.st.pre[slotExcl]
 	}
 	return &s.monitor
+}
+
+// was is what the last load exclusive read, where the monitor is.
+func (s *Interpreter) was() *[2]uint64 {
+	if s.fast != nil {
+		return (*[2]uint64)(unsafe.Pointer(&s.fast.st.pre[slotExclWas]))
+	}
+	return &s.seen
+}
+
+// Share says that other CPUs of the guest run on its memory at the same
+// time as this one, whose translator is to know as well: see Engine.Share.
+func (s *Interpreter) Share() {
+	s.shared = true
+	if s.fast != nil {
+		s.fast.Share()
+	}
 }
 
 // Flush forgets the mappings in [start, end), or all of them if end is 0.
@@ -189,7 +218,7 @@ const (
 // struct kw_cpu is at cpu, until an event, or until it has retired limit
 // instructions (or the budget, if that is less). It keeps the budget and the
 // count, fills in the event and returns its kind.
-func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
+func (s *Interpreter) Run(cpu, frame, limit uint64) int {
 	ram := s.mem.RAM
 	if m := s.mem.Mirror; m != nil {
 		m.Touch(uint64(cpu), 64, true)
@@ -229,6 +258,11 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 		s.next = s.pc + 4
 		if !s.execute(s.word) {
 			s.event, s.addr = evIllegal, s.pc
+		}
+		if s.wrote {
+			if s.wrote = false; s.settled != nil {
+				s.settled()
+			}
 		}
 		if s.event != retired && s.event != EvSyscall {
 			break

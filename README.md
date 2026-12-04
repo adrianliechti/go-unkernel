@@ -58,12 +58,13 @@ hello from Linux 7.3.7+ aarch64
 
 | Field | Purpose |
 | --- | --- |
-| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. |
+| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the kernel for a browser: for one CPU and with 32-bit addresses, which a WebAssembly engine runs faster; it reaches 4 GiB of memory. |
 | `InitFiles` | Executable files added to the initramfs. A name ending in `/` creates a directory. |
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
-| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 4 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
+| `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
 
@@ -165,8 +166,9 @@ tools/cpu           the CPUs' conformance suite
 `Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, and every run gets its own kernel instance.
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
-- Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of an 8 GiB address-space reservation. The kernel addresses it with 32 bits, which limits it to 4 GiB. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.
-- Every Linux task has its own native stack, and all of them run on one goroutine: a task switch is a stack switch.
+- Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of a larger address-space reservation, and loads and stores are unchecked: no address compiled code can form leaves the reservation. The kernel's addresses are 64 bits wide. Up to 4 GiB of memory, an access uses the low 32 bits of its address and the reservation is 8 GiB, as for a kernel with 32-bit addresses. Above that, an access masks its address to the next power of two, and the reservation is that much and 4 GiB more, for the constant an access adds. The price: an out-of-bounds kernel access crashes the process with a Go fatal error, or above 4 GiB may read or write elsewhere in the guest's memory, rather than making `Run` return an error.
+- Every Linux task has its own native stack, and all those of a CPU run on one goroutine: a task switch is a stack switch.
+- The bundled kernel is built for several CPUs (`CONFIG_SMP`). Each CPU is another instance of the compiled module on a goroutine of its own: the instances share the code, the table and the memory, and each has its own globals and stacks. With several CPUs the kernel's atomic accesses compile to the host's locked or exclusive instructions, and with one to plain loads and stores, which is why that kernel costs a guest with one CPU nothing. `memory.atomic.wait` and `notify` are how its CPUs sleep and send each other interrupts, and compiled code runs outside the Go scheduler's view, as a system call does, so that a garbage collection never waits for a CPU that spins for another one.
 - The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 
 The compiler covers what the kernel uses and nothing more: one memory, one table, no SIMD, no integer–float conversions, at most one result. Anything else is an error when `Run` starts. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
@@ -179,7 +181,8 @@ Linux hands the user register frame, page tables and an instruction budget to th
 - A load or store looks its guest page up in a table. Accesses within one block through an unchanged base register, such as a stack frame or one structure's fields, share a single lookup.
 - Branches within a page jump straight to their target's translation. Calls, returns and cross-page branches go through a cache of block entry points, and a block that runs into an existing one jumps there instead of translating it twice.
 - Self-modifying and JIT-compiled code works. After the first store into a page with translated code, the guest writes freely; the next time code runs from that page, only the blocks whose bytes changed are retranslated. `ic ivau` and the kernel's own code writes trigger the same check.
-- Pending interrupts are raised between runs of translated code, never checked per block.
+- A block of AArch64 code looks for a pending interrupt when it starts. A block of x86-64 code does so in a guest with several CPUs, whose CPUs interrupt each other; with one CPU, interrupts are raised between runs of translated code.
+- With several CPUs each has translators and code of its own, and all run at once. Guest atomic instructions, exclusive pairs and LOCK prefixes are the host's, and so are the barriers. Each page of guest memory has a word that says which CPUs run code from it unchecked and which store into it unseen, and no CPU waits for another. A store into a page whose code other CPUs run is the interpreter's, which tells them afterwards if it changed bytes that a CPU made code from: each then looks, before it starts another block, whether code of its own changed, and goes on as it was if none did. A CPU that keeps storing into such a page has its translated code store freely after a while, and the others then compare each block with the page every time before they run the block, until it stores through its translator again.
 
 **AArch64 on ARM64 hosts** copies most register-only instructions as written. The guest has eight more general registers than the host can spare, so x11–x18, the ones code uses least, live in memory. Flags, floating point and AdvSIMD run on the processor with the guest's FPCR; floating-point extensions up to ARMv8.7 are copied where the processor has them.
 
@@ -220,7 +223,9 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 ## Limitations
 
 - macOS on ARM64 and Linux on x86-64 are tested. Linux on ARM64 passes its tests inside a guest, where it boots a guest of its own. The Windows builds and macOS on x86-64 compile but have never run.
-- All guest threads share one CPU. A Java virtual machine, which compiles while it runs, is the slowest workload: its JIT competes with the program for that CPU, and its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
+- On Windows all of a guest's memory counts against what the system can commit from the moment the guest starts, touched or not, so a guest cannot have more memory than the host has in RAM and page file together.
+- With one CPU, the default, all guest threads share it. With several (`Config.CPUs`), guest code runs on all of them at once, with three exceptions that take turns instead: x86-64 code on ARM64 hosts, whose processors order the memory accesses of several cores less strictly than x86-64 code may assume; a guest that runs on the interpreters alone (`ROOMETTE_NATIVE=0`); and a build with Go's race detector. Atomic operations on 16 bytes, or on operands that are misaligned or span two pages, stop the other CPUs for one instruction. On ARM64 hosts a guest with several CPUs runs every LOCK-prefixed x86-64 instruction in the interpreter. A thread that writes code into a page while threads on other CPUs run code from the same page, as a JIT compiler's may, stores through the interpreter, far slower than translated code does, and leaves the others alone unless it changes code of theirs. If it keeps storing, it stores freely after a while and their code from that page runs slower instead: each block is compared with the page before each run, and no block leads straight to another.
+- A Java virtual machine, which compiles while it runs, is the slowest workload: its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
 - x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.
 - A guest offered fewer features than the bundle has (`kw.x86isa`) runs its x86-64 code on the interpreter alone. With `kw.isa`, one that lacks a floating-point extension or one of the eight ARMv8.0 optional extensions runs its AArch64 code on the interpreter alone; the others can be turned off one by one.
 - Translated SSE code on ARM64 hosts takes floating-point exceptions from FPSR, which also reports a denormal input where x86-64 does not.
@@ -233,11 +238,11 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 
 ```sh
 go test ./...            # boots real guests
-task roomette:build      # rebuild bundle/roomette.wasm from source
+task roomette:build      # rebuild bundle/roomette.wasm and roomette32.wasm from source
 task cpu:test            # compare both guest CPUs with hardware references
 ```
 
-The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundle. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
+The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundles: `roomette.wasm` for the Go host, and `roomette32.wasm`, the same kernel with its addresses lowered to 32 bits, for the browser. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
 
 The translators to WebAssembly are tested in Node against the interpreters (the environment is cleared because Go's WebAssembly loader limits its size):
 

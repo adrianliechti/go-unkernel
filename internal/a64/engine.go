@@ -52,18 +52,22 @@ var Available = sync.OnceValue(func() bool {
 // Slots of state.pre. Slot s is 8*(32-s) bytes below state.tlb, where
 // translated code has its pointer to the state.
 const (
-	slotBudget = 31 // instructions left, signed: while code runs, in a register
-	slotTPIDR  = 30
-	slotInfo   = 13 // which exit was taken
-	slotAux    = 21 // the guest pc an exit continues at
-	slotHostLR = 20
-	slotRegs   = 19 // host address of the task's struct kw_regs
-	slotResume = 18 // host address the entry stub jumps to
-	slotFPCR   = 17 // the host's FPCR while guest code runs
-	slotExcl   = 16 // the exclusive monitor: address and size, or all ones
-	slotFlags  = 15 // amd64: the guest's flags as LAHF and SETO leave them
-	slotIRQ    = 12 // host address of the pending-interrupt word (or a constant zero)
-	slotPage   = 14 // the guest address of the page whose code is running
+	slotBudget   = 31 // instructions left, signed: while code runs, in a register
+	slotTPIDR    = 30
+	slotInfo     = 13 // which exit was taken
+	slotAux      = 21 // the guest pc an exit continues at
+	slotHostLR   = 20
+	slotRegs     = 19 // host address of the task's struct kw_regs
+	slotResume   = 18 // host address the entry stub jumps to
+	slotFPCR     = 17 // the host's FPCR while guest code runs
+	slotExcl     = 16 // the exclusive monitor: address and size, or all ones
+	slotExclWas  = 10 // what the load exclusive read, and for a pair of 16 bytes
+	slotExclWas2 = 11 // the second half of it
+	slotFlags    = 15 // amd64: the guest's flags as LAHF and SETO leave them
+	slotSpare    = 9  // arm64: where a host register is while a store exclusive needs it
+	slotSpare2   = 8
+	slotIRQ      = 12 // host address of the pending-interrupt word (or a constant zero)
+	slotPage     = 14 // the guest address of the page whose code is running
 )
 
 func slotOff(slot int) int64 { return -8 * int64(32-slot) }
@@ -255,6 +259,7 @@ type Stats struct {
 	Links                uint64
 	Resets, Drops        uint64 // Drops: blocks whose code the guest changed
 	Loosened, Changed    uint64 // pages that may have changed, and that had
+	Once                 uint64 // blocks that ran after a look at a page which others stored into
 	Unlinks              uint64
 	Steps                map[uint32]uint64 // by instruction class
 	Why                  [4]uint64         // returns to the reference: not translated, budget, misaligned, page not filled
@@ -279,6 +284,7 @@ type Stats struct {
 type Engine struct {
 	pageTables
 	ramBase    uintptr
+	snap       []byte // a page as revalidate read it
 	st         *state
 	code       []byte
 	codeBase   uintptr
@@ -310,6 +316,18 @@ type Engine struct {
 	// foreign reports whether another translator has code from a page:
 	// a store to it is the interpreter's to make.
 	foreign func(page []byte) bool
+	// noted hears of each page that the engine would keep code from as
+	// it is, said of each that the guest says has new code, and closed
+	// that no entry to store through is left (Watch).
+	noted  func(page []byte) bool
+	said   func(page []byte, off uint64)
+	closed func()
+	// covers hears of the bytes of a page that a block was made from
+	// (Covers).
+	covers func(page []byte, from, to int)
+	// shared says that other CPUs of the guest run on its memory at the
+	// same time (Share).
+	shared bool
 
 	Stats Stats
 	Timed bool // measure the durations of Stats, which itself takes time
@@ -326,6 +344,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e.shared = shareAll
 	e.Stats.Steps = map[uint32]uint64{}
 	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
@@ -391,6 +410,9 @@ func (e *Engine) forget() {
 		e.st.tlb[i] = tlbEntry{rtag: noPage, wtag: noPage}
 	}
 	e.tlbUsed = e.tlbUsed[:0]
+	if e.closed != nil {
+		e.closed()
+	}
 }
 
 // SetPGD switches to another address space.
@@ -453,22 +475,6 @@ func (e *Engine) Flush(start, end uint64) {
 	}
 }
 
-// exec translates the page of a guest pc. fresh says that the mapping was
-// read now, so that the page's blocks have to be compared with its contents
-// before they run.
-func (e *Engine) exec(pc uint64) (ppn uint64, fresh, ok bool) {
-	vpn := pc >> 12
-	i := vpn & (xSize - 1)
-	x := &e.xtab[i]
-	if x.vpn == vpn {
-		return x.ppn, false, true
-	}
-	if ppn, ok = e.Walk(pc, pteV|pteX|pteU|pteA); ok {
-		e.xput(vpn, ppn)
-	}
-	return ppn, true, ok
-}
-
 // xput records that guest page vpn is physical page ppn and may be run.
 func (e *Engine) xput(vpn, ppn uint64) {
 	i := vpn & (xSize - 1)
@@ -485,18 +491,139 @@ func (e *Engine) xput(vpn, ppn uint64) {
 }
 
 // notePage starts to track a physical page as code. Guest stores must not
-// reach it unseen, so no write entry may stay.
+// reach it unseen, so no write entry may stay. If another CPU's reach it
+// all the same, the page is loose from the start.
 func (e *Engine) notePage(ppn uint64) *page {
-	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
-	e.pages[ppn] = pg
+	// The others first, and then what the page has: they may store
+	// into it until they have heard.
+	pg := &page{ppn: ppn}
+	pg.loose = !e.keep(pg)
 	at := uint64(e.ramBase) + e.PhysBase + ppn<<12 // where the host has it
+	e.shut(at)
+	pg.was = bytes.Clone(e.PageBytes(ppn))
+	e.pages[ppn] = pg
+	return pg
+}
+
+// keep reports whether nothing stores into the page without the engine's
+// hearing of it, once whoever else did has heard: whether the page's
+// blocks may run as they are, if they are what the page has.
+func (e *Engine) keep(pg *page) bool {
+	return e.noted == nil || e.noted(e.PageBytes(pg.ppn))
+}
+
+// shut takes away the entries that let translated code store into the page
+// which the host has at an address.
+func (e *Engine) shut(at uint64) {
 	for _, i := range e.tlbUsed {
 		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == at {
 			t.wtag = noPage
 		}
 	}
-	return pg
 }
+
+// A guest with several CPUs has an engine for each, and a page that one of
+// them keeps code from takes no store of another's translated code that
+// the one does not hear of. Watch, Stored and Shut are what the engines'
+// owner connects them with, besides the function that SetForeign names.
+// The owner calls Stored and Shut between two blocks of the guest's code,
+// and never while the engine is in one of the functions that it named.
+
+// Share says that other CPUs of the guest run on its memory while this
+// engine's code does: the guest's atomic instructions are then translated
+// to the host's, and what orders the guest's accesses to what orders the
+// host's. It is for an engine without blocks yet.
+func (e *Engine) Share() { e.shared = true }
+
+// Watch names the function that hears of each page which the engine would
+// keep code from as it is, and reports whether it may: if not, something
+// stores into the page that the engine does not hear of, and the engine
+// compares each block with the page before each time that it runs the
+// block; the function that hears of each place in a page where the guest
+// says there is new code (IC IVAU), which is for all of the guest's CPUs;
+// and the one that hears when the engine has no entry left to store
+// through.
+func (e *Engine) Watch(noted func(page []byte) bool, said func(page []byte, off uint64), closed func()) {
+	e.noted, e.said, e.closed = noted, said, closed
+}
+
+// Covers names the function that hears of the bytes of a page which the
+// engine made a block from, before the block runs: whoever stores into the
+// page says so only if it changed such bytes.
+func (e *Engine) Covers(f func(page []byte, from, to int)) { e.covers = f }
+
+// SetForeign names the function that hears of each page which translated
+// code is about to get an entry to store through, and reports whether the
+// store is the interpreter's to make instead.
+func (e *Engine) SetForeign(f func(page []byte) bool) { e.foreign = f }
+
+// Stored tells the engine of a store into a page that did not go through
+// it, and reports whether it has code from that page.
+func (e *Engine) Stored(page []byte) bool {
+	at := uint64(uintptr(unsafe.Pointer(&page[0])) - e.ramBase)
+	if at < e.PhysBase {
+		return false
+	}
+	pg := e.pages[(at-e.PhysBase)>>12]
+	if pg != nil {
+		e.loosen(pg)
+	}
+	return pg != nil
+}
+
+// Changed tells the engine of stores into a page that did not go through
+// it, and that are over: another CPU's, which did not happen to code that
+// the engine was in the middle of. It reports whether the engine goes on
+// running code from the page as it is. It does if none of its blocks is of
+// bytes that changed: whoever writes new code beside code that others run
+// costs them a look. If one is, nothing leads to the page's blocks any more
+// until the page is looked at again (find).
+func (e *Engine) Changed(page []byte) bool {
+	at := uint64(uintptr(unsafe.Pointer(&page[0])) - e.ramBase)
+	if at < e.PhysBase {
+		return false
+	}
+	pg := e.pages[(at-e.PhysBase)>>12]
+	if pg == nil || pg.loose {
+		return false
+	}
+	if now := e.PageBytes(pg.ppn); !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
+		e.loosen(pg)
+		return false
+	}
+	return true
+}
+
+// refresh takes what a page has now for what its blocks were made from, if
+// none of them is of bytes that changed, and reports whether it did.
+func (e *Engine) refresh(pg *page, now []byte) bool {
+	now = e.snapshot(now)
+	for _, b := range pg.blocks {
+		from := uint64(b.key) & 0xfff
+		to := min(from+uint64(b.span), 1<<12)
+		if !bytes.Equal(now[from:to], pg.was[from:to]) {
+			return false
+		}
+	}
+	pg.was, e.snap = now, pg.was
+	return true
+}
+
+// snapshot reads a page that another CPU may be storing into: once, and
+// again if it was not the same afterwards, so that what it has is of no
+// store by halves.
+func (e *Engine) snapshot(now []byte) []byte {
+	for range 4 {
+		if e.snap = append(e.snap[:0], now...); !e.shared || bytes.Equal(e.snap, now) {
+			break
+		}
+	}
+	return e.snap
+}
+
+// Shut makes the engine's translated code store into a page through the
+// engine again: another engine starts to keep code from it.
+func (e *Engine) Shut(page []byte) { e.shut(uint64(uintptr(unsafe.Pointer(&page[0])))) }
 
 // unseen takes the page out of what says where code is, at every guest
 // page that it was found at.
@@ -550,6 +677,10 @@ func (e *Engine) tighten(pg *page) {
 // were made from: the blocks that the difference touches go and the others
 // stay.
 func (e *Engine) revalidate(pg *page, now []byte) {
+	// Another CPU may store into the page while this looks: what the page
+	// has is read once, so that a block which stays is of what the page is
+	// then taken to have.
+	now = e.snapshot(now)
 	e.Stats.Changed++
 	e.unlink(pg)
 	e.unseen(pg)
@@ -565,7 +696,7 @@ func (e *Engine) revalidate(pg *page, now []byte) {
 	}
 	clear(pg.blocks[len(kept):])
 	pg.blocks = kept
-	copy(pg.was, now)
+	pg.was, e.snap = now, pg.was
 }
 
 // icache is IC IVAU of va: the guest says that there is new code at va,
@@ -575,6 +706,9 @@ func (e *Engine) icache(va uint64) {
 	if ppn, ok := e.Walk(va, pteV|pteU); ok {
 		if pg := e.pages[ppn]; pg != nil {
 			e.loosen(pg)
+		}
+		if e.said != nil {
+			e.said(e.PageBytes(ppn), va&0xfff)
 		}
 	}
 }
@@ -607,28 +741,55 @@ func (e *Engine) unmap(vpn uint64) {
 }
 
 // find returns the block that starts at pc, or nil if the reference has to
-// say what happens there.
-func (e *Engine) find(pc uint64) *block {
+// say what happens there. once says that the block is what its page has
+// now, and that nothing may lead to it but find: something stores into the
+// page that the engine does not hear of.
+func (e *Engine) find(pc uint64) (b *block, once bool) {
 	e.Stats.Finds++
 	if pc&3 != 0 {
-		return nil
+		return nil, false
 	}
-	ppn, fresh, ok := e.exec(pc)
-	if !ok {
-		return nil
+	if len(e.code)-e.pos < 64<<10 {
+		e.reset()
+	}
+	// fresh says that the mapping is read now, so that the page's blocks
+	// have to be compared with its contents before they run.
+	vpn := pc >> 12
+	ppn, fresh := uint64(0), true
+	if x := &e.xtab[vpn&(xSize-1)]; x.vpn == vpn {
+		ppn, fresh = x.ppn, false
+	} else if p, ok := e.Walk(pc, pteV|pteX|pteU|pteA); ok {
+		ppn = p
+	} else {
+		return nil, false
 	}
 	pg := e.pages[ppn]
-	if pg != nil && fresh {
+	if pg == nil {
+		pg = e.notePage(ppn)
+	}
+	// A block is made from what the page was last found to have, so the
+	// page is looked at before a new one is made: the kernel may have put
+	// the code there, and says so only where it changed code.
+	// If only other bytes than those of its blocks changed, that is all.
+	now := e.PageBytes(ppn)
+	b = pg.block(pc & 0xfff)
+	if fresh || pg.loose || b == nil && !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
 		e.Stats.Sums++
+		if pg.loose && !e.keep(pg) {
+			return e.findLoose(pc, pg), true
+		}
 		// The kernel may have given the page other contents since, or
 		// the guest, if the page is loose.
-		if now := e.PageBytes(ppn); !bytes.Equal(now, pg.was) {
+		if !bytes.Equal(now, pg.was) {
 			e.revalidate(pg, now)
-			e.xput(pc>>12, ppn) // read a moment ago
 		}
 		if pg.loose {
 			e.tighten(pg)
 		}
+		// Whatever says from here on that the page's code is at vpn
+		// goes when the page's contents may change.
+		e.xput(vpn, ppn)
+		pg.note(vpn)
 		// Code gets to the page's other blocks next: they are good
 		// too, and it need not come here for each. They take no place
 		// that another block has.
@@ -638,22 +799,57 @@ func (e *Engine) find(pc uint64) *block {
 				e.jump(at, b.entry)
 			}
 		}
-	}
-	var b *block
-	if pg != nil {
 		b = pg.block(pc & 0xfff)
 	}
 	if b == nil {
-		var began time.Time
-		if e.Timed {
-			began = time.Now()
-		}
-		b = e.translate(pc, ppn, pg)
-		if e.Timed {
-			e.Stats.Translating += time.Since(began)
+		b = e.make(pc, pg)
+		// Whoever stored into the page while the block was made did not
+		// have to say so.
+		from := pc & 0xfff
+		if to := min(from+uint64(b.span), 1<<12); e.covers != nil && !bytes.Equal(now[from:to], pg.was[from:to]) {
+			e.revalidate(pg, now)
+			return e.findLoose(pc, pg), true
 		}
 	}
-	b.page.note(pc >> 12)
+	pg.note(vpn)
+	return b, false
+}
+
+// findLoose is find for a page that something stores into unheard: the
+// block that starts at pc, if it is what the page has there now.
+func (e *Engine) findLoose(pc uint64, pg *page) *block {
+	now, off := e.PageBytes(pg.ppn), pc&0xfff
+	for range 2 {
+		b := pg.block(off)
+		if b == nil {
+			if !bytes.Equal(now, pg.was) {
+				e.revalidate(pg, now)
+			}
+			b = e.make(pc, pg)
+		}
+		if to := min(off+uint64(b.span), 1<<12); bytes.Equal(now[off:to], pg.was[off:to]) {
+			e.Stats.Once++
+			return b
+		}
+		e.revalidate(pg, now)
+	}
+	return nil
+}
+
+// make translates the block that starts at pc, in page pg.
+func (e *Engine) make(pc uint64, pg *page) *block {
+	var began time.Time
+	if e.Timed {
+		began = time.Now()
+	}
+	b := e.translate(pc, pg)
+	if e.Timed {
+		e.Stats.Translating += time.Since(began)
+	}
+	if e.covers != nil {
+		from := int(pc & 0xfff)
+		e.covers(e.PageBytes(pg.ppn), from, min(from+int(b.span), 1<<12))
+	}
 	return b
 }
 
@@ -735,9 +931,6 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	if how != walkOK {
 		return false
 	}
-	if e.foreign != nil && e.foreign(e.PageBytes(ppn)) {
-		return false
-	}
 	if pg := e.pages[ppn]; pg != nil {
 		// Leave the current block before a first store into translated
 		// code. The interpreter shares this CPU's exclusive monitor.
@@ -748,6 +941,9 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		if !slices.Contains(pg.writable, vpn) {
 			pg.writable = append(pg.writable, vpn)
 		}
+	}
+	if e.foreign != nil && e.foreign(e.PageBytes(ppn)) {
+		return false
 	}
 	if !noTag(t.wtag, vpn) && t.wtag != vpn {
 		e.Stats.PageEvictions++
@@ -761,7 +957,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 // keeps struct kw_cpu's budget and count. fresh says that the kernel ran
 // since the last call. If the guest made a system call instead, event is
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
-func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
+func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	st := e.st
 	regs := e.RAM[regsAt:][:RegV+32*16]
 	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
@@ -810,7 +1006,7 @@ run:
 		case j.pc2:
 			entry = uintptr(j.host2)
 		default:
-			b := e.find(pc)
+			b, once := e.find(pc)
 			if b == nil || b.entry == 0 {
 				e.Stats.Why[0]++
 				if b != nil && b.steps > 1 {
@@ -818,7 +1014,9 @@ run:
 				}
 				break run
 			}
-			e.jump(pc, b.entry)
+			if !once {
+				e.jump(pc, b.entry)
+			}
 			entry = b.entry
 		}
 		st.pre[slotPage] = pc &^ 0xfff
@@ -937,8 +1135,8 @@ func (e *Engine) pcOf(d *exitDesc) uint64 { return e.st.pre[slotPage] + d.pc }
 func (e *Engine) link(id uint64) {
 	d := e.exits.at(id)
 	site, pc, resets := d.site, e.pcOf(d), e.resets
-	b := e.find(pc)
-	if b == nil || b.entry == 0 || resets != e.resets {
+	b, once := e.find(pc)
+	if b == nil || b.entry == 0 || once || resets != e.resets {
 		return
 	}
 	e.patch(site, b.entry)

@@ -104,7 +104,7 @@ func (t *translator) jump(target uint64) {
 		t.probe()
 		return
 	}
-	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 {
+	if b := t.page.block(target & 0xfff); b != nil && b.entry != 0 && !t.page.loose {
 		// Straight there, like a branch that link redirects later: it
 		// has a way back to the engine too, for when the page's code
 		// may have changed.
@@ -440,21 +440,18 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 }
 
 // translate makes the block that starts at pc, whose code is at phys.
-func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
-	if len(e.code)-e.pos < 64<<10 {
-		e.reset()
-		pg = nil
-	}
-	if pg == nil {
-		pg = e.notePage(ppn)
-	}
+func (e *Engine) translate(pc uint64, pg *page) *block {
+	ppn := pg.ppn
 	phys := ppn<<12 | pc&0xfff
 	b := &block{key: blockKey(phys), page: pg}
 	pg.insert(b)
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
 	t.w = e.words[:0]
-	code := e.RAM[e.PhysBase+phys:]
+	// From what the page had when it was last looked at, which is what
+	// the block is compared with later, and not from what it has now:
+	// another CPU of the guest may be storing into it.
+	code := pg.was[pc&0xfff:]
 
 	t.loadSlot(rT0, slotIRQ)
 	t.ldrW(rT0, rT0, 0)

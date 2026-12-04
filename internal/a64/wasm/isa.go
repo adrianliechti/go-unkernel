@@ -40,6 +40,6 @@ func (a *ISA) Translate(page []byte, off uint64) (wasm.Func, int, []uint64) {
 
 func (a *ISA) Takes(page []byte, off uint64) bool { return translates(page, off, a.ref.ISA()) }
 
-func (a *ISA) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
+func (a *ISA) Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
 	return a.ref.Interpret(cpu, regs, limit, stop, monitor)
 }

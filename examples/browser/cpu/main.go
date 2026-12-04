@@ -193,8 +193,8 @@ func main() {
 			b, _ := json.Marshal(map[string]any{"a64": h.jit.Stats, "x64": h.x86.Stats})
 			return string(b)
 		}),
-		"run":    fn(func(a []js.Value) any { return h.cpu.Run(uint32(u64(a[0])), uint32(u64(a[1]))) }),
-		"runX64": fn(func(a []js.Value) any { return h.cpu.RunX64(uint32(u64(a[0])), uint32(u64(a[1]))) }),
+		"run":    fn(func(a []js.Value) any { return h.cpu.Run(u64(a[0]), u64(a[1])) }),
+		"runX64": fn(func(a []js.Value) any { return h.cpu.RunX64(u64(a[0]), u64(a[1])) }),
 		"flush": fn(func(a []js.Value) any {
 			h.cpu.Flush(u64(a[0]), u64(a[1]))
 			for _, j := range h.jits() {
@@ -220,7 +220,7 @@ func main() {
 			return str(mask)
 		}),
 		"loadSegment": fn(func(a []js.Value) any {
-			return str(h.cpu.LoadSegment(uint32(u64(a[0])), uint32(u64(a[1])), uint32(u64(a[2]))))
+			return str(h.cpu.LoadSegment(u64(a[0]), uint32(u64(a[1])), uint32(u64(a[2]))))
 		}),
 	}
 	js.Global().Set("roometteCPU", js.ValueOf(api))

@@ -56,7 +56,7 @@ type ISA interface {
 	// instructions: it returns the event, or 0 with budget left if it ran
 	// limit of them or stop said to stop at the target of a branch. The
 	// interpreter's exclusive monitor is *monitor before and after.
-	Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int
+	Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, monitor *uint64) int
 	// ExecPage returns the page that has the code at pc, or nil.
 	ExecPage(pc uint64) []byte
 	// SetFeatures tells the translator what the host's WebAssembly does
@@ -380,7 +380,7 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 		}
 		began := j.now()
 		monitor := j.host.Monitor()
-		ev := j.isa.Interpret(cpu, regs, max(limit, 1), stop, &monitor)
+		ev := j.isa.Interpret(uint64(cpu), uint64(regs), max(limit, 1), stop, &monitor)
 		j.host.SetMonitor(monitor)
 		j.since(began, &j.Stats.InterpMS)
 		left := j.u64(uint64(cpu) + cpuBudget)

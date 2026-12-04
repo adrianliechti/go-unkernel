@@ -12,6 +12,7 @@ const (
 	ctxMem             // the address of the memory
 	ctxMemBytes        // its size
 	ctxMemPages        // and in pages
+	ctxMemMask         // the bits of a 64-bit address that count
 	ctxExit            // why compiled code left: exit*
 	ctxExitArg         // which import or hook, or which trap; a hook's answer
 	ctxTarget          // the function a task starts with
@@ -36,6 +37,8 @@ const (
 	trapTable
 	trapStack
 	trapMemory
+	trapAtomic
 )
 
-var trapNames = [...]string{"unreachable executed", "integer divide by zero", "integer overflow", "indirect call of nothing, or of another type", "stack exhausted", "memory access out of bounds"}
+var trapNames = [...]string{"unreachable executed", "integer divide by zero", "integer overflow", "indirect call of nothing, or of another type", "stack exhausted", "memory access out of bounds",
+	"wait or notification at an address that is not aligned or not in the memory"}

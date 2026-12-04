@@ -68,6 +68,7 @@ var (
 )
 
 type machine struct {
+	memMode
 	w       []uint32
 	trapAt  int  // the stub that traps with the code in X16
 	hookAt  int  // the stub that asks the host with the hook in X16
@@ -330,7 +331,11 @@ func (m *machine) callSlot(off int32) {
 // indirect checks that entry x of the table is a function of type typeID
 // and writes its address to the frame at off.
 func (m *machine) indirect(x reg, typeID uint32, at int32) {
-	m.emit(0x2a0003e0 | uint32(x)<<16 | uint32(tmpReg)) // mov w16, w
+	if m.table64 {
+		m.emit(0xaa0003e0 | uint32(x)<<16 | uint32(tmpReg)) // mov x16, x
+	} else {
+		m.emit(0x2a0003e0 | uint32(x)<<16 | uint32(tmpReg)) // mov w16, w
+	}
 	m.ctx(true, tmpReg2, ctxTableLen, I64)
 	m.emit(0xeb11021f) // cmp x16, x17
 	m.trapIf(ccHS, trapTable)
@@ -367,7 +372,9 @@ func (m *machine) selCond(d reg, cc cond, x, y reg, t ValType) {
 	}
 }
 
-// Memory. The address is the memory's plus the 32 bits of a, plus off.
+// Memory. The address is the memory's plus the 32 bits of a, plus off. Of
+// a 64-bit address of which more than 32 bits count (wide), it is those
+// that count: whatever a is, the sum is inside what the memory reserves.
 
 func (m *machine) address(off uint64) uint32 {
 	if off == 0 {
@@ -377,17 +384,30 @@ func (m *machine) address(off uint64) uint32 {
 	return uint32(tmpReg)
 }
 
+// index is the register of an access that holds the address, with how the
+// access extends it. It comes after address, which may use the same
+// temporary.
+func (m *machine) index(a reg) uint32 {
+	if !m.wide {
+		return uint32(a)<<16 | 2<<13 // uxtw
+	}
+	m.emit(0x92400000 | uint32(m.maskBits-1)<<10 | uint32(a)<<5 | uint32(tmpReg2)) // and x17, a, #mask
+	return uint32(tmpReg2)<<16 | 3<<13
+}
+
 func (m *machine) load(op byte, d, a reg, off uint64) {
 	// size, and opc: 1 unsigned, 2 signed to 64 bits, 3 signed to 32
 	kind := [...]uint32{2<<30 | 1<<22, 3<<30 | 1<<22, 2<<30 | 1<<26 | 1<<22, 3<<30 | 1<<26 | 1<<22,
 		0<<30 | 3<<22, 0<<30 | 1<<22, 1<<30 | 3<<22, 1<<30 | 1<<22,
 		0<<30 | 2<<22, 0<<30 | 1<<22, 1<<30 | 2<<22, 1<<30 | 1<<22, 2<<30 | 2<<22, 2<<30 | 1<<22}[op-0x28]
-	m.emit(0x38204800 | kind | uint32(a)<<16 | m.address(off)<<5 | f(d))
+	base := m.address(off)
+	m.emit(0x38200800 | kind | m.index(a) | base<<5 | f(d))
 }
 
 func (m *machine) store(op byte, x, a reg, off uint64) {
 	kind := [...]uint32{2 << 30, 3 << 30, 2<<30 | 1<<26, 3<<30 | 1<<26, 0, 1 << 30, 0, 1 << 30, 2 << 30}[op-0x36]
-	m.emit(0x38204800 | kind | uint32(a)<<16 | m.address(off)<<5 | f(x))
+	base := m.address(off)
+	m.emit(0x38200800 | kind | m.index(a) | base<<5 | f(x))
 }
 
 // One operand.
@@ -812,14 +832,25 @@ func (m *machine) preamble(imports int) (s stubs) {
 	// memory.copy(to, from, n) and memory.fill(to, byte, n), 16 bytes at a
 	// time and then one. Both first check the range.
 	inside := func(r reg) {
+		if m.mem64 {
+			// The sum of two 64-bit numbers may wrap.
+			m.emit(0xeb10005f) // cmp x2, x16
+			m.trapIf(ccHI, trapMemory)
+			m.emit(0xcb020211)                // sub x17, x16, x2
+			m.emit(0xeb11001f | uint32(r)<<5) // cmp r, x17
+			m.trapIf(ccHI, trapMemory)
+			return
+		}
 		m.emit(0x8b020000 | uint32(r)<<5 | uint32(tmpReg2)) // add x17, r, x2
 		m.emit(0xeb10023f)                                  // cmp x17, x16
 		m.trapIf(ccHI, trapMemory)
 	}
 	s.copy = m.pos()
-	m.emit(0x2a0003e0) // mov w0, w0
-	m.emit(0x2a0103e1) // mov w1, w1
-	m.emit(0x2a0203e2) // mov w2, w2
+	if !m.mem64 {
+		m.emit(0x2a0003e0) // mov w0, w0
+		m.emit(0x2a0103e1) // mov w1, w1
+		m.emit(0x2a0203e2) // mov w2, w2
+	}
 	m.ctx(true, tmpReg, ctxMemBytes, I64)
 	inside(0)
 	inside(1)
@@ -862,8 +893,10 @@ func (m *machine) preamble(imports int) (s stubs) {
 	m.emit(0xd65f03c0) // done: ret
 
 	s.fill = m.pos()
-	m.emit(0x2a0003e0) // mov w0, w0
-	m.emit(0x2a0203e2) // mov w2, w2
+	if !m.mem64 {
+		m.emit(0x2a0003e0) // mov w0, w0
+		m.emit(0x2a0203e2) // mov w2, w2
+	}
 	m.ctx(true, tmpReg, ctxMemBytes, I64)
 	inside(0)
 	m.emit(0x92401c21) // and x1, x1, #0xff

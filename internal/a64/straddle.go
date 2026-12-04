@@ -4,6 +4,17 @@ package a64
 
 import "encoding/binary"
 
+// storable reports whether the engine may store into two physical pages
+// itself, as translated code would through an entry for each: neither has
+// code that a translator of this CPU keeps, and whoever else has to hear of
+// such stores has.
+func (e *Engine) storable(p1, p2 uint64) bool {
+	if e.pages[p1] != nil || e.pages[p2] != nil {
+		return false
+	}
+	return e.foreign == nil || !e.foreign(e.PageBytes(p1)) && !e.foreign(e.PageBytes(p2))
+}
+
 // straddle makes a load or store of DecodeMem that spans two pages, which
 // translated code cannot: its table translates one page at a time. It
 // reports false if the reference has to make the access, because a page is
@@ -19,7 +30,7 @@ func (e *Engine) straddle(regs []byte, m memOp, inst uint32, va uint64) bool {
 	}
 	p1, ok1 := e.Walk(va, need)
 	p2, ok2 := e.Walk(va+uint64(n)-1, need)
-	if !ok1 || !ok2 || m.Store && (e.pages[p1] != nil || e.pages[p2] != nil) {
+	if !ok1 || !ok2 || m.Store && !e.storable(p1, p2) {
 		return false
 	}
 	first := e.PageBytes(p1)[va&0xfff:]
@@ -102,7 +113,7 @@ func (e *Engine) straddleStructs(regs []byte, m memOp, inst uint32, va uint64) b
 	}
 	p1, ok1 := e.Walk(va, need)
 	p2, ok2 := e.Walk(va+uint64(n)-1, need)
-	if n != int(m.Total) || !ok1 || !ok2 || m.Store && (e.pages[p1] != nil || e.pages[p2] != nil) {
+	if n != int(m.Total) || !ok1 || !ok2 || m.Store && !e.storable(p1, p2) {
 		return false
 	}
 	first := e.PageBytes(p1)[va&0xfff:]

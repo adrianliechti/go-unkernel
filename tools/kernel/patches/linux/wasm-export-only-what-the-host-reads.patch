@@ -11,22 +11,27 @@ compiled at every start.
 
 Export the entry points, the address of the host's word of pending
 interrupts, the CPU adapter's ABI version, and crc32c, which the host
-may compute in its place, as unkernel's port does.
+may compute in its place, as unkernel's port does. A kernel for several
+CPUs also exports the entry point of the CPUs after the first, the flag
+that says whether the shared memory has its data, which a host answers
+wasm_init_flag() with, and each instance's kw_irq_word: the address of
+its CPU's word of pending interrupts, where a host that cannot end a
+CPU's thread raises the stop when the session ends.
 
 Without --export-all, wasm-ld no longer defines the symbols of the
 linker script that nothing refers to, and asm-generic's INIT_TASK_DATA
 ends the initial stack at __start_init_stack + THREAD_SIZE. Take the
 end from init_stack instead, which head.S refers to.
 ---
- arch/wasm/Makefile             |  8 ++++++++
+ arch/wasm/Makefile             | 17 +++++++++++++++++
  arch/wasm/kernel/vmlinux.lds.S | 17 +++++++++++++++++
- 2 files changed, 25 insertions(+)
+ 2 files changed, 34 insertions(+)
 
 diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
 index f62b4796e..118a4bf28 100644
 --- a/arch/wasm/Makefile
 +++ b/arch/wasm/Makefile
-@@ -31,6 +31,14 @@ KCFLAGS += -matomics -mbulk-memory
+@@ -31,6 +31,23 @@ KCFLAGS += -matomics -mbulk-memory
  KAFLAGS += -matomics -mbulk-memory
  endif
  
@@ -37,6 +42,15 @@ index f62b4796e..118a4bf28 100644
 +LDFLAGS_vmlinux += --export=_start --export=ret_from_fork
 +LDFLAGS_vmlinux += --export=wasm_host_irqs --export=kw_abi_version
 +LDFLAGS_vmlinux += --export-if-defined=crc32c
++
++# A kernel for several CPUs has three more: where the CPUs after the first
++# begin, the flag of the shared memory's data, whose address the host has
++# for wasm_init_flag(), and the global of each instance that has the
++# address of its CPU's word of pending interrupts.
++ifeq ($(CONFIG_SMP),y)
++LDFLAGS_vmlinux += --export=kw_secondary_entry --export=kw_irq_word
++LDFLAGS_vmlinux += --export=__wasm_init_memory_flag
++endif
 +
  core-y += arch/wasm/kernel/
  core-y += arch/wasm/mm/

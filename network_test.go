@@ -16,11 +16,17 @@ import (
 // Ethernet device and TCP even on hosts with no Internet access. The guest
 // also reaches a server on the host's loopback, by address and by name, and
 // two services on one port at addresses of their own. The host reaches a
-// port of the guest.
+// port of the guest. A guest with several CPUs has the network device on
+// its first, and the programs that use it anywhere.
 func TestGuestNetwork(t *testing.T) {
 	if testing.Short() {
 		t.Skip("guest boot")
 	}
+	t.Run("1 CPU", func(t *testing.T) { guestNetwork(t, 1) })
+	t.Run("4 CPUs", func(t *testing.T) { guestNetwork(t, 4) })
+}
+
+func guestNetwork(t *testing.T, cpus int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	n, err := NewNetwork(ctx)
@@ -90,7 +96,7 @@ case "$1" in
     ;;
 esac
 `
-	err = Run(ctx, Config{Kernel: Bundle, Network: n, Console: &output, InitFiles: map[string][]byte{"init": []byte(init), "configure": []byte(configure)}})
+	err = Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Network: n, Console: &output, InitFiles: map[string][]byte{"init": []byte(init), "configure": []byte(configure)}})
 	for _, want := range []string{"GUEST-NETWORK-OK", "HOST-LOOPBACK-OK", "Address: " + HostIP, "SERVICE-AT-192.0.2.1", "SERVICE-AT-192.0.2.2"} {
 		if err != nil || !strings.Contains(output.String(), want) {
 			t.Fatalf("guest network without %s: %v\n%s", want, err, output.String())

@@ -62,7 +62,7 @@ func prepareDisks(configured []Disk) ([]Disk, error) {
 }
 
 func (m *machine) blockInfo(s []uint64) {
-	i, p := s[0], uint32(s[1])
+	i, p := s[0], s[1]
 	if i >= uint64(len(m.disks)) {
 		s[0] = ^uint64(18)
 		return
@@ -83,7 +83,7 @@ func (m *machine) blockInfo(s []uint64) {
 	s[0] = 0
 }
 func (m *machine) submit(s []uint64) {
-	p := uint32(s[0])
+	p := s[0]
 	s[0] = ^uint64(4) // EIO
 	req, ok := m.mem.Read(p, 32)
 	if !ok {
@@ -128,7 +128,7 @@ func (m *machine) submit(s []uint64) {
 	if length > uint64(d.Size-off) {
 		return
 	}
-	segs, ok := m.mem.records(p+32, n, 16)
+	segs, ok := m.mem.records(p+32, uint64(n), 16)
 	if !ok {
 		return
 	}
@@ -139,10 +139,10 @@ func (m *machine) submit(s []uint64) {
 	for len(segs) > 0 {
 		a, l := binary.LittleEndian.Uint64(segs), binary.LittleEndian.Uint64(segs[8:])
 		segs = segs[16:]
-		if a > 0xffffffff || l > 0xffffffff || l > length {
+		if l > length {
 			return
 		}
-		b, ok := m.mem.Read(uint32(a), uint32(l))
+		b, ok := m.mem.Read(a, l)
 		if !ok {
 			return
 		}
