@@ -309,7 +309,32 @@ func aluWord(r *rand.Rand) uint32 {
 }
 
 func anyALUWord(r *rand.Rand) uint32 {
-	switch r.Intn(20) {
+	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
+	switch r.Intn(26) {
+	case 8: // AdvSIMD three same, of integers
+		return 0x0e200400 | r.Uint32()&0x60df03ff | pick(0x06, 0x07, 0x10, 0x11, 0x0c, 0x0d, 0x0e, 0x12, 0x13, 0x14, 0x15, 0x17)<<11
+	case 9: // AdvSIMD two-register miscellaneous
+		return 0x0e200800 | r.Uint32()&0x60c003ff | pick(0, 1, 2, 5, 8, 9, 10, 11, 0x12)<<12
+	case 10: // AdvSIMD across lanes
+		return 0x0e300800 | r.Uint32()&0x60c003ff | pick(0x03, 0x0a, 0x1a, 0x1b)<<12
+	case 11: // AdvSIMD shift by immediate
+		return 0x0f000400 | r.Uint32()&0x607f03ff | uint32(1+r.Intn(15))<<19 | pick(0, 2, 0x0a, 0x10, 0x14)<<11
+	case 12: // UZP, TRN, ZIP; EXT; TBL, TBX
+		switch r.Intn(3) {
+		case 0:
+			return 0x0e000800 | r.Uint32()&0x40df03ff | pick(1, 2, 3, 5, 6, 7)<<12
+		case 1:
+			return 0x2e000000 | r.Uint32()&0x401f7bff
+		}
+		return 0x0e000000 | r.Uint32()&0x401f73ff
+	case 13: // SHA1, SHA256; ADDP of a scalar
+		switch r.Intn(3) {
+		case 0:
+			return 0x5e000000 | r.Uint32()&0x1f03ff | uint32(r.Intn(7))<<12
+		case 1:
+			return 0x5e280800 | r.Uint32()&0x3ff | uint32(r.Intn(3))<<12
+		}
+		return 0x5ef1b800 | r.Uint32()&0x3ff
 	case 0: // two sources
 		ops := []uint32{2, 3, 8, 9, 10, 11}
 		return 0x1ac00000 | uint32(r.Intn(2))<<31 | r.Uint32()&0x1f03ff | ops[r.Intn(len(ops))]<<10
@@ -388,6 +413,17 @@ func memWord(r *rand.Rand) uint32 {
 		return w
 	case 0:
 		return 0xd50b7420 | base // DC ZVA
+	case 3: // the atomic memory operations, SWP and LDAPR; CAS
+		ar := uint32(r.Intn(4))
+		switch r.Intn(4) {
+		case 0:
+			return 0x38200000 | size<<30 | ar<<22 | uint32(5+r.Intn(11))<<16 | 1<<15 | base<<5 | rt
+		case 1:
+			return 0x38bfc000 | size<<30 | base<<5 | rt
+		case 2:
+			return 0x08a07c00 | size<<30 | ar&1<<22 | uint32(5+r.Intn(11))<<16 | ar>>1<<15 | base<<5 | rt
+		}
+		return 0x38200000 | size<<30 | ar<<22 | uint32(5+r.Intn(11))<<16 | uint32(r.Intn(8))<<12 | base<<5 | rt
 	case 1, 2: // LDXR, STXR, their acquire and release forms; LDAR, STLR
 		if r.Intn(4) == 0 {
 			return 0x08dffc00 | size<<30 | uint32(r.Intn(2))<<22 | base<<5 | rt

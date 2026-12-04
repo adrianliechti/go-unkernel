@@ -250,3 +250,197 @@ func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32
 	}
 	return true
 }
+
+// words loads the four 32-bit words of Vk into i32 scratch locals.
+func (t *wtr) words(k uint32) (l [4]uint32) {
+	c := &t.c
+	for j := range l {
+		l[j] = t.itmp()
+		c.LocalGet(lRegs)
+		c.Mem(w.I32Load, 0, 2, vOff(k)+4*uint32(j))
+		c.LocalSet(l[j])
+	}
+	return l
+}
+
+// sha translates the SHA1 and SHA256 instructions of three registers
+// (sha3Reg) and of two (sha2Reg), with the words of the registers in i32
+// locals: each word a round makes is a new local, and the rotation of the
+// state from round to round only renames them.
+func (t *wtr) sha(inst uint32) bool {
+	c := &t.c
+	three := inst&0xff208c00 == 0x5e000000
+	op := inst >> 12 & 31
+	if three {
+		op &= 7
+	}
+	sha1 := op <= 3 && three || op <= 1 && !three
+	switch {
+	case inst>>22&3 != 0, three && op == 7, !three && op > 2:
+		return false
+	case sha1 && t.isa&isaSHA1 == 0, !sha1 && t.isa&isaSHA2 == 0:
+		return false
+	}
+	t.iln = 0
+	d := rd(inst)
+	x, y := t.words(d), t.words(rn(inst))
+	var m [4]uint32
+	if three {
+		m = t.words(rm(inst))
+	}
+	get := c.LocalGet
+	op2 := func(op byte) { c.Op(op) }
+	rot := func(l uint32, n int32, right bool) {
+		get(l)
+		c.I32Const(n)
+		if right {
+			op2(w.I32Rotr)
+		} else {
+			op2(w.I32Rotl)
+		}
+	}
+	// sigma is l rotated right by a, by b, and rotated (or shifted) by k,
+	// exclusive-ored.
+	sigma := func(l uint32, a, b, k int32, shift bool) {
+		rot(l, a, true)
+		rot(l, b, true)
+		op2(w.I32Xor)
+		if shift {
+			get(l)
+			c.I32Const(k)
+			op2(w.I32ShrU)
+		} else {
+			rot(l, k, true)
+		}
+		op2(w.I32Xor)
+	}
+	choose := func(a, b, d uint32) {
+		get(b)
+		get(d)
+		op2(w.I32Xor)
+		get(a)
+		op2(w.I32And)
+		get(d)
+		op2(w.I32Xor)
+	}
+	majority := func(a, b, d uint32) {
+		get(a)
+		get(b)
+		op2(w.I32And)
+		get(a)
+		get(b)
+		op2(w.I32Or)
+		get(d)
+		op2(w.I32And)
+		op2(w.I32Or)
+	}
+	parity := func(a, b, d uint32) { get(a); get(b); op2(w.I32Xor); get(d); op2(w.I32Xor) }
+	set := func() uint32 { l := t.itmp(); c.LocalSet(l); return l }
+	switch {
+	case three && op <= 2: // SHA1C, SHA1P, SHA1M
+		f := [3]func(a, b, d uint32){choose, parity, majority}[op]
+		e := y[0]
+		for k := range 4 {
+			get(e)
+			rot(x[0], 5, false)
+			op2(w.I32Add)
+			f(x[1], x[2], x[3])
+			op2(w.I32Add)
+			get(m[k])
+			op2(w.I32Add)
+			ne := set()
+			rot(x[1], 30, false)
+			x1 := set()
+			x, e = [4]uint32{ne, x[0], x1, x[2]}, x[3]
+		}
+	case three && op == 3: // SHA1SU0
+		src := [4][3]uint32{{x[2], x[0], m[0]}, {x[3], x[1], m[1]}, {y[0], x[2], m[2]}, {y[1], x[3], m[3]}}
+		for k, s := range src {
+			parity(s[0], s[1], s[2])
+			x[k] = set()
+		}
+	case three && op <= 5: // SHA256H, SHA256H2
+		if op == 5 {
+			x, y = y, x
+		}
+		for k := range 4 {
+			get(y[3])
+			sigma(y[0], 6, 11, 25, false)
+			op2(w.I32Add)
+			choose(y[0], y[1], y[2])
+			op2(w.I32Add)
+			get(m[k])
+			op2(w.I32Add)
+			tt := set()
+			get(x[3])
+			get(tt)
+			op2(w.I32Add)
+			x3 := set()
+			get(tt)
+			sigma(x[0], 2, 13, 22, false)
+			op2(w.I32Add)
+			majority(x[0], x[1], x[2])
+			op2(w.I32Add)
+			y3 := set()
+			x, y = [4]uint32{y3, x[0], x[1], x[2]}, [4]uint32{x3, y[0], y[1], y[2]}
+		}
+		if op == 5 {
+			x = y
+		}
+	case three: // SHA256SU1
+		t0 := [4]uint32{y[1], y[2], y[3], m[0]}
+		var r [4]uint32
+		for k := range 4 {
+			e := m[k%2+2]
+			if k >= 2 {
+				e = r[k-2]
+			}
+			sigma(e, 17, 19, 10, true)
+			get(x[k])
+			op2(w.I32Add)
+			get(t0[k])
+			op2(w.I32Add)
+			r[k] = set()
+		}
+		x = r
+	case op == 0: // SHA1H
+		rot(y[0], 30, false)
+		x[0] = set()
+		c.I32Const(0)
+		x[1] = set()
+		x[2], x[3] = x[1], x[1]
+	case op == 1: // SHA1SU1
+		tt := [4]uint32{}
+		for k := range 3 {
+			get(x[k])
+			get(y[k+1])
+			op2(w.I32Xor)
+			tt[k] = set()
+		}
+		tt[3] = x[3]
+		for k := range 4 {
+			rot(tt[k], 1, false)
+			if k == 3 {
+				rot(tt[0], 2, false)
+				op2(w.I32Xor)
+			}
+			x[k] = set()
+		}
+	default: // SHA256SU0
+		tt := [4]uint32{x[1], x[2], x[3], y[0]}
+		var r [4]uint32
+		for k := range 4 {
+			get(x[k])
+			sigma(tt[k], 7, 18, 3, true)
+			op2(w.I32Add)
+			r[k] = set()
+		}
+		x = r
+	}
+	for j, l := range x {
+		c.LocalGet(lRegs)
+		c.LocalGet(l)
+		c.Mem(w.I32Store, 0, 2, vOff(d)+4*uint32(j))
+	}
+	return true
+}

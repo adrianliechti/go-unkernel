@@ -64,6 +64,12 @@ func (t *wtr) simd(inst uint32) bool {
 		return t.modifiedImmediate(inst)
 	case inst&0x9f20fc00 == 0x0e201c00:
 		return t.vectorLogic(inst)
+	case inst&0xff208c00 == 0x5e000000, inst&0xff3e0c00 == 0x5e280800:
+		return t.sha(inst)
+	case inst&0xfffffc00 == 0x5ef1b800:
+		return t.vpair(inst)
+	case inst>>31 == 0 && inst>>28&1 == 0:
+		return t.vint(inst)
 	}
 	return t.fmov(inst)
 }

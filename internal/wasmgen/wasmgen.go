@@ -35,7 +35,7 @@ type Module struct {
 	exports []byte
 	nExport int
 	data    [][]byte // active segments
-	nFuncs  uint32 // imported functions
+	nFuncs  uint32   // imported functions
 }
 
 // Type returns the index of the function type with these parameters and

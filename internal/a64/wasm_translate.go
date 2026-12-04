@@ -87,6 +87,12 @@ type wtr struct {
 	follow int64 // where the next instruction is, if not after this one
 	n      int   // the instructions of the block, for its last code
 	end    int64 // the end of the bytes that the block was made from
+
+	// Scratch locals of the vector instructions, made when first wanted:
+	// v128 ones by number, and i32 ones that an instruction takes in turn.
+	vl  [4]uint32
+	il  []uint32
+	iln int
 }
 
 type wrefund struct{ at, done int }
@@ -1719,6 +1725,8 @@ func (t *wtr) mem(inst uint32) bool {
 		return t.structures(inst)
 	case inst&0xbf9f0000 == 0x0d000000, inst&0xbf800000 == 0x0d800000:
 		return t.structure(inst)
+	case inst&0x3f200c00 == 0x38200000:
+		return t.atomic(inst)
 	}
 	m, ok := decodeMem(inst)
 	if !ok {
@@ -1849,7 +1857,7 @@ func (t *wtr) mem(inst uint32) bool {
 }
 
 // exclusive translates the exclusive loads and stores of one register,
-// LDAR and STLR. The exclusive monitor is in the runtime's memory, at
+// LDAR, STLR and CAS. The exclusive monitor is in the runtime's memory, at
 // wasmjit.MonitorAt.
 func (t *wtr) exclusive(inst uint32) bool {
 	c := &t.c
@@ -1857,21 +1865,18 @@ func (t *wtr) exclusive(inst uint32) bool {
 	bytes := 1 << size
 	n, r, st, r2 := rn(inst), rd(inst), rm(inst), ra(inst)
 	excl := o2 == 0 && o1 == 0
-	if !excl && !(o2 == 1 && o1 == 0 && o0 == 1 && st == 31 && r2 == 31) {
+	cas := o2 == 1 && o1 == 1 && r2 == 31 && t.isa&isaLSE != 0
+	if !excl && !cas && !(o2 == 1 && o1 == 0 && o0 == 1 && st == 31 && r2 == 31) {
 		return false
 	}
 	t.gsp(n)
 	c.LocalSet(t.va)
-	if bytes > 1 {
-		// Not aligned: the interpreter judges.
-		c.LocalGet(t.va)
-		c.Op(w.I32WrapI64)
-		c.I32Const(int32(bytes - 1))
-		c.Op(w.I32And)
-		c.If(w.Void)
-		t.exitAt(t.i, wbHost)
-		c.End()
+	if cas {
+		t.compareSwap(bytes, st, r)
+		return true
 	}
+	// Not aligned: the interpreter judges.
+	t.aligned(bytes)
 	key := int64(exclKey(0, uint8(bytes)))
 	setMonitor := func(v func()) {
 		c.I32Const(0)
