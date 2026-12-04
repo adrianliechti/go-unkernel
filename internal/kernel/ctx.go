@@ -37,6 +37,8 @@ const (
 	trapTable
 	trapStack
 	trapMemory
+	trapAtomic
 )
 
-var trapNames = [...]string{"unreachable executed", "integer divide by zero", "integer overflow", "indirect call of nothing, or of another type", "stack exhausted", "memory access out of bounds"}
+var trapNames = [...]string{"unreachable executed", "integer divide by zero", "integer overflow", "indirect call of nothing, or of another type", "stack exhausted", "memory access out of bounds",
+	"wait or notification at an address that is not aligned or not in the memory"}

@@ -117,7 +117,46 @@ type callFix struct {
 const (
 	stubCopy = -1 - iota // memory.copy
 	stubFill             // memory.fill
+	stubOwn              // the first of the runtime's functions; the others follow it
 )
+
+// The runtime's own functions: what the code calls as it calls an import,
+// for an instruction that waits or that works on the module's data. They
+// are the imports after the module's.
+const (
+	ownNotify = iota // memory.atomic.notify(address, count, offset)
+	ownWait32        // memory.atomic.wait32(address, expected, timeout, offset)
+	ownWait64
+	ownInit // memory.init(to, from, n, segment)
+	ownDrop // data.drop(segment)
+	ownCount
+)
+
+// ownType is what one of the runtime's functions takes and returns.
+func (c *compiler) ownType(own int) *FuncType {
+	a := c.addrType()
+	switch own {
+	case ownNotify:
+		return &FuncType{Params: []ValType{a, I32, I64}, Results: []ValType{I32}}
+	case ownWait32:
+		return &FuncType{Params: []ValType{a, I32, I64, I64}, Results: []ValType{I32}}
+	case ownWait64:
+		return &FuncType{Params: []ValType{a, I64, I64, I64}, Results: []ValType{I32}}
+	case ownInit:
+		return &FuncType{Params: []ValType{a, I32, I32, I32}}
+	}
+	return &FuncType{Params: []ValType{I32}}
+}
+
+// own emits the call of one of the runtime's functions, whose arguments are
+// on the stack but for the last, which the instruction itself names.
+func (c *compiler) own(own int, last uint64) {
+	ft := c.ownType(own)
+	c.push(val{k: vConst, t: ft.Params[len(ft.Params)-1], bits: last})
+	c.args(ft)
+	c.calls = append(c.calls, callFix{c.call(), stubOwn - own})
+	c.result(ft)
+}
 
 // A memMode is how the module's code addresses its memory and its table,
 // which the machine's instructions for them depend on.
@@ -235,8 +274,8 @@ const pieceBytes = 64 << 10
 // code is the same however many compile at a time.
 func (c *compiler) module() (st stubs, err error) {
 	m := c.m
-	st = c.preamble(m.ImportedFuncs)
-	c.starts = append(c.starts, st.imports...)
+	st = c.preamble(m.ImportedFuncs + ownCount)
+	c.starts = append(c.starts, st.imports[:m.ImportedFuncs]...)
 
 	type piece struct {
 		from, to, size int
@@ -299,11 +338,13 @@ func (c *compiler) module() (st stubs, err error) {
 		return st, errors.New("kernel: " + p)
 	}
 	for _, f := range c.calls {
-		switch f.target {
-		case stubCopy:
+		switch {
+		case f.target == stubCopy:
 			c.link(f.pos, st.copy)
-		case stubFill:
+		case f.target == stubFill:
 			c.link(f.pos, st.fill)
+		case f.target <= stubOwn:
+			c.link(f.pos, st.imports[m.ImportedFuncs+stubOwn-f.target])
 		default:
 			c.link(f.pos, c.starts[f.target])
 		}
@@ -398,12 +439,24 @@ func (c *compiler) skip(op byte) {
 		c.pc += 8
 	case op == 0xfc:
 		switch c.u32() {
+		case 8:
+			c.u32()
+			c.pc++
+		case 9:
+			c.u32()
 		case 10:
 			c.pc += 2
 		case 11:
 			c.pc++
 		default:
 			c.fail("unsupported instruction")
+		}
+	case op == 0xfe:
+		if sub := c.u32(); sub == 3 {
+			c.pc++
+		} else {
+			c.u32()
+			c.u32()
 		}
 	}
 }
@@ -1414,11 +1467,91 @@ func (c *compiler) instruction(op byte) {
 			}
 			c.args(t)
 			c.calls = append(c.calls, callFix{c.call(), stubCopy - int(sub-10)})
+		case 8: // memory.init
+			segment := c.u32()
+			c.pc++
+			c.own(ownInit, uint64(segment))
+		case 9: // data.drop
+			c.own(ownDrop, uint64(c.u32()))
 		default:
 			c.fail("unsupported instruction fc %d", sub)
 		}
+	case op == 0xfe:
+		c.atomic(c.u32())
 	default:
 		c.fail("unsupported instruction %#x", op)
+	}
+}
+
+// atomic compiles an instruction of the threads proposal: an access that
+// is atomic, a wait for another thread or what ends one. An access is not
+// checked for its alignment: a module whose accesses are not aligned as
+// they must be is wrong, and it may fault or not be atomic.
+func (c *compiler) atomic(sub uint32) {
+	if !c.m.Mems[0].Shared {
+		c.fail("atomic instruction, and the memory is not shared")
+		return
+	}
+	switch {
+	case sub == 3: // atomic.fence
+		c.pc++
+		c.fence()
+		return
+	case sub <= 2: // memory.atomic.notify, wait32, wait64
+		c.own([...]int{ownNotify, ownWait32, ownWait64}[sub], c.offset())
+		return
+	case sub < 0x10 || sub > 0x4e:
+		c.fail("unsupported instruction fe %d", sub)
+		return
+	}
+	off := c.offset()
+	kind, form := (sub-0x10)/7, (sub-0x10)%7
+	t := [...]ValType{I32, I64, I32, I32, I64, I64, I64}[form]
+	width := [...]int{4, 8, 1, 2, 1, 2, 4}[form]
+	if kind == 0 {
+		a, oa := c.popReg()
+		d := c.dst(t, a, oa, noReg, false)
+		c.atomicLoad(width, d.r, a, off)
+		c.done(d, t, a, oa, noReg, false)
+		return
+	}
+	// What the access stores, and for a compare and exchange before it
+	// what it expects; then the address.
+	var r [3]reg
+	var owned [3]bool
+	n := 2
+	if kind == 8 {
+		n = 3
+	}
+	for i := range n {
+		r[i], owned[i] = c.popReg()
+	}
+	a := r[n-1]
+	s := noReg
+	if atomicScratch {
+		s = c.alloc(I64)
+	}
+	d := noReg
+	switch kind {
+	case 1:
+		c.atomicStore(width, r[0], a, s, off)
+	case 8:
+		d = c.alloc(t)
+		c.cmpxchg(width, d, a, r[1], r[0], s, off)
+	default:
+		d = c.alloc(t)
+		c.rmw(int(kind)-2, width, d, a, r[0], s, off)
+	}
+	if s != noReg {
+		c.release(s)
+	}
+	for i := range n {
+		if owned[i] {
+			c.release(r[i])
+		}
+	}
+	if d != noReg {
+		c.pushReg(d, t)
 	}
 }
 
