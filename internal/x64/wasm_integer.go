@@ -459,3 +459,219 @@ func (t *xwtr) carryArith(op x.Op, a, b x.Arg, n int) bool {
 	dst.set(func() { c.LocalGet(t.fr) })
 	return true
 }
+
+// div translates DIV and IDIV. A divide error, and a dividend of 128 bits
+// that RAX alone does not have, are the interpreter's.
+func (t *xwtr) div(op x.Op, a x.Arg, n int) bool {
+	c := &t.c
+	src, ok := t.operand(a, n, wasmjit.Load)
+	if !ok {
+		return false
+	}
+	signed := op == x.IDIV
+	// All registers are read before the branches below.
+	src.get()
+	if signed {
+		t.sext(n)
+	}
+	c.LocalSet(t.t1)
+	switch {
+	case n == 1:
+		if !t.readReg(x.AX) {
+			return false
+		}
+		if signed {
+			t.sext(2)
+		}
+	case n < 8:
+		t.readReg(high(n))
+		c.I64Const(int64(8 * n))
+		c.Op(w.I64Shl)
+		t.readReg(acc(n))
+		c.Op(w.I64Or)
+		if signed && n == 2 {
+			t.sext(4)
+		}
+	default:
+		t.readReg(x.RAX)
+	}
+	c.LocalSet(t.t0)
+	if n == 8 {
+		// RDX has to be what extends RAX.
+		t.readReg(x.RDX)
+		if signed {
+			c.LocalGet(t.t0)
+			c.I64Const(63)
+			c.Op(w.I64ShrS)
+		} else {
+			c.I64Const(0)
+		}
+		c.Op(w.I64Ne)
+	} else {
+		c.I32Const(0)
+	}
+	c.LocalGet(t.t1)
+	c.Op(w.I64Eqz, w.I32Or)
+	if signed {
+		// A divisor of -1 may overflow WebAssembly's division.
+		c.LocalGet(t.t1)
+		c.I64Const(-1)
+		c.Op(w.I64Eq, w.I32Or)
+	}
+	c.If(w.Void)
+	t.exitHere()
+	c.End()
+	divOp, remOp := byte(w.I64DivU), byte(w.I64RemU)
+	if signed {
+		divOp, remOp = w.I64DivS, w.I64RemS
+	}
+	c.LocalGet(t.t0)
+	c.LocalGet(t.t1)
+	c.Op(divOp)
+	c.LocalSet(t.t2)
+	c.LocalGet(t.t0)
+	c.LocalGet(t.t1)
+	c.Op(remOp)
+	c.LocalSet(t.t3)
+	if n < 8 {
+		// A quotient too big for the register is a divide error.
+		c.LocalGet(t.t2)
+		if signed {
+			c.LocalGet(t.t2)
+			t.mask(n)
+			t.sext(n)
+			c.Op(w.I64Ne)
+		} else {
+			c.I64Const(int64(mask(n)))
+			c.Op(w.I64GtU)
+		}
+		c.If(w.Void)
+		t.exitHere()
+		c.End()
+	}
+	if n == 1 {
+		return t.writeReg(x.AX, func() {
+			c.LocalGet(t.t3)
+			c.I64Const(0xff)
+			c.Op(w.I64And)
+			c.I64Const(8)
+			c.Op(w.I64Shl)
+			c.LocalGet(t.t2)
+			c.I64Const(0xff)
+			c.Op(w.I64And, w.I64Or)
+		})
+	}
+	return t.writeReg(acc(n), func() { c.LocalGet(t.t2); t.mask(n) }) && t.writeReg(high(n), func() { c.LocalGet(t.t3); t.mask(n) })
+}
+
+// xchgMem translates XCHG of a register and memory. The guest has one
+// processor, so the lock it implies is nothing here.
+func (t *xwtr) xchgMem(a, b x.Arg, n int) bool {
+	c := &t.c
+	r, ok := b.(x.Reg)
+	m := a
+	if !ok {
+		r, m = a.(x.Reg), b
+	}
+	dst, ok := t.operand(m, n, wasmjit.Modify)
+	if !ok {
+		return false
+	}
+	reg, ok := t.operand(r, n, wasmjit.Store)
+	if !ok {
+		return false
+	}
+	dst.get()
+	c.LocalSet(t.t0)
+	reg.get()
+	c.LocalSet(t.t1)
+	dst.set(func() { c.LocalGet(t.t1) })
+	reg.set(func() { c.LocalGet(t.t0) })
+	return true
+}
+
+// xadd translates XADD: the sum to the destination, which the source gets
+// what was in before; the flags of the sum.
+func (t *xwtr) xadd(a, b x.Arg, n int) bool {
+	c := &t.c
+	dst, ok := t.operand(a, n, wasmjit.Modify)
+	if !ok {
+		return false
+	}
+	src, ok := t.operand(b, n, wasmjit.Store)
+	if !ok {
+		return false
+	}
+	dst.get()
+	c.LocalSet(t.fa)
+	src.get()
+	c.LocalSet(t.fb)
+	c.LocalGet(t.fa)
+	c.LocalGet(t.fb)
+	c.Op(w.I64Add)
+	t.mask(n)
+	c.LocalSet(t.fr)
+	t.setFlags(xfAdd, n)
+	dst.set(func() { c.LocalGet(t.fr) })
+	if a != b {
+		src.set(func() { c.LocalGet(t.fa) })
+	}
+	return true
+}
+
+// cmpxchg translates CMPXCHG: the flags of comparing the accumulator with
+// the destination; if they are equal the destination gets the source,
+// else the accumulator gets the destination, which memory is written
+// with either way.
+func (t *xwtr) cmpxchg(a, b x.Arg, n int) bool {
+	c := &t.c
+	dst, ok := t.operand(a, n, wasmjit.Modify)
+	if !ok {
+		return false
+	}
+	src, ok := t.operand(b, n, wasmjit.Load)
+	if !ok {
+		return false
+	}
+	// All registers are read before the branches below.
+	if !t.readReg(acc(n)) {
+		return false
+	}
+	c.LocalSet(t.fa)
+	dst.get()
+	c.LocalSet(t.fb)
+	src.get()
+	c.LocalSet(t.t0)
+	c.LocalGet(t.fa)
+	c.LocalGet(t.fb)
+	c.Op(w.I64Sub)
+	t.mask(n)
+	c.LocalSet(t.fr)
+	t.setFlags(xfSub, n)
+	if _, mem := a.(x.Mem); mem {
+		dst.set(func() {
+			c.LocalGet(t.t0)
+			c.LocalGet(t.fb)
+			c.LocalGet(t.fa)
+			c.LocalGet(t.fb)
+			c.Op(w.I64Eq)
+			c.Select()
+		})
+		c.LocalGet(t.fa)
+		c.LocalGet(t.fb)
+		c.Op(w.I64Ne)
+		c.If(w.Void)
+		t.writeReg(acc(n), func() { c.LocalGet(t.fb) })
+		c.End()
+		return true
+	}
+	c.LocalGet(t.fa)
+	c.LocalGet(t.fb)
+	c.Op(w.I64Eq)
+	c.If(w.Void)
+	dst.set(func() { c.LocalGet(t.t0) })
+	c.Else()
+	t.writeReg(acc(n), func() { c.LocalGet(t.fb) })
+	c.End()
+	return true
+}

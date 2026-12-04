@@ -210,6 +210,24 @@ func (t *xwtr) sse() (ok bool) {
 			}
 		})
 		return true
+	case x.UCOMISD, x.COMISD, x.UCOMISS, x.COMISS:
+		return t.comis(op, a, b)
+	case x.MOVMSKPS, x.MOVMSKPD:
+		r, isReg := a.(x.Reg)
+		s, isX := xmmOf(b)
+		if !isReg || !isX {
+			return false
+		}
+		return t.writeReg(r, func() {
+			c.LocalGet(xlRegs)
+			c.V128Load(0, ymmOff(s))
+			if op == x.MOVMSKPS {
+				c.SIMD(0xa4) // i32x4.bitmask
+			} else {
+				c.SIMD(0xc4) // i64x2.bitmask
+			}
+			c.Op(w.I64ExtendI32U)
+		})
 	case x.PMOVMSKB:
 		r, isReg := a.(x.Reg)
 		s, isX := xmmOf(b)
@@ -223,7 +241,7 @@ func (t *xwtr) sse() (ok bool) {
 			c.Op(w.I64ExtendI32U)
 		})
 	}
-	return false
+	return t.packed()
 }
 
 // avx translates the AVX moves and VZEROUPPER, which the guest may run

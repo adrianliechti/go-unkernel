@@ -5,6 +5,7 @@ package x64
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"runtime"
 	"syscall/js"
@@ -320,7 +321,67 @@ func (a *xasm) alu() {
 	if w == 1 {
 		op8 = 1
 	}
-	switch r.Intn(20) {
+	switch r.Intn(26) {
+	case 23, 24: // packed integers of SSE2; their shifts and shuffles by a constant
+		x1, x2 := r.Intn(16), r.Intn(16)
+		rex := func() {
+			if x1 >= 8 || x2 >= 8 {
+				a.b = append(a.b, 0x40|byte(x1>>3)<<2|byte(x2>>3))
+			}
+		}
+		switch r.Intn(4) {
+		case 0, 1:
+			ops := []byte{0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9,
+				0xda, 0xde, 0xea, 0xee, 0xe0, 0xe3, 0xd5, 0xf5, 0xf4, 0x64, 0x65, 0x66, 0x63, 0x67, 0x6b,
+				0x60, 0x61, 0x62, 0x6c, 0x68, 0x69, 0x6a, 0x6d}
+			a.b = append(a.b, 0x66)
+			rex()
+			a.b = append(a.b, 0x0f, ops[r.Intn(len(ops))], 0xc0|byte(x1&7)<<3|byte(x2&7))
+		case 2:
+			op, ext := []byte{0x71, 0x72, 0x73}[r.Intn(3)], []byte{2, 4, 6}[r.Intn(3)]
+			if op == 0x73 {
+				ext = []byte{2, 3, 6, 7}[r.Intn(4)]
+			}
+			x1 = 0
+			a.b = append(a.b, 0x66)
+			rex()
+			a.b = append(a.b, 0x0f, op, 0xc0|ext<<3|byte(x2&7), []byte{0, 1, 7, 15, 16, 31, 33, 63, 64, 200}[r.Intn(10)])
+		default:
+			a.b = append(a.b, []byte{0x66, 0xf2, 0xf3}[r.Intn(3)])
+			rex()
+			a.b = append(a.b, 0x0f, 0x70, 0xc0|byte(x1&7)<<3|byte(x2&7), byte(r.Intn(256)))
+		}
+	case 25: // UCOMISD, COMISD, UCOMISS, COMISS; MOVMSKPS, MOVMSKPD
+		x1, x2 := r.Intn(4), r.Intn(4)
+		if r.Intn(4) == 0 {
+			if r.Intn(2) == 0 {
+				a.b = append(a.b, 0x66)
+			}
+			g := a.dst()
+			if g >= 8 {
+				a.b = append(a.b, 0x44)
+			}
+			a.b = append(a.b, 0x0f, 0x50, 0xc0|byte(g&7)<<3|byte(x2))
+			break
+		}
+		if r.Intn(2) == 0 {
+			a.b = append(a.b, 0x66)
+		}
+		a.b = append(a.b, 0x0f, 0x2e+byte(r.Intn(2)), 0xc0|byte(x1)<<3|byte(x2))
+	case 20: // DIV, IDIV, after what makes the dividend fit, mostly
+		switch r.Intn(4) {
+		case 0:
+			a.b = append(a.b, 0x31, 0xd2) // XOR EDX, EDX
+		case 1:
+			a.b = append(a.b, []byte{0x99, 0x48}[r.Intn(2)], 0x99) // CDQ, CQO
+		case 2:
+			a.b = append(a.b, 0x0f, 0xb6, 0xc0) // MOVZX EAX, AL
+		}
+		a.rr(w, []byte{0xf7 - op8}, 6+r.Intn(2), a.any())
+	case 21: // XADD, CMPXCHG of registers
+		a.rr(w, []byte{0x0f, []byte{0xc1, 0xb1}[r.Intn(2)] - op8}, a.dst(), a.dst())
+	case 22: // XCHG r, r of any size
+		a.rr(w, []byte{0x87 - op8}, a.dst(), a.dst())
 	case 0, 1: // ADD OR ADC SBB AND SUB XOR CMP r/m, r
 		code := []byte{0, 0x08, 0x20, 0x28, 0x30, 0x38, 0x10, 0x18}[n%8]
 		a.rr(w, []byte{code + 1 - op8}, a.any(), a.dst())
@@ -483,7 +544,20 @@ func (a *xasm) mem() {
 		op8 = 1
 	}
 	seg := r.Intn(8) == 0
-	switch r.Intn(8) {
+	switch r.Intn(9) {
+	case 8: // XCHG, XADD, CMPXCHG with memory, locked or not; DIV of memory
+		switch r.Intn(4) {
+		case 0:
+			a.rm(w, []byte{0x87 - op8}, a.dst(), seg)
+		case 1, 2:
+			if r.Intn(2) == 0 {
+				a.b = append(a.b, 0xf0) // LOCK
+			}
+			a.rm(w, []byte{0x0f, []byte{0xc1, 0xb1}[r.Intn(2)] - op8}, a.dst(), seg)
+		default:
+			a.b = append(a.b, 0x31, 0xd2) // XOR EDX, EDX
+			a.rm(w, []byte{0xf7 - op8}, 6+r.Intn(2), seg)
+		}
 	case 0: // MOV r, m
 		a.rm(w, []byte{0x8b - op8}, a.dst(), seg)
 	case 1: // MOV m, r
@@ -554,6 +628,11 @@ func (a *xasm) branch() {
 var xtValues = []uint64{0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
 	0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff}
 
+// xtFloats are numbers for the comparisons of floating point: equal,
+// ordered, NaNs, infinities, denormals and zeros of both signs.
+var xtFloats = []float64{0, math.Copysign(0, -1), 1, -1, 1, 0.5, -2.5, 1e300, math.Inf(1), math.Inf(-1), math.NaN(),
+	math.Float64frombits(0x7ff0000000000001), 0x1p-1030, 0x1p-130, 0x1p-1022, 0x1p-126, math.MaxFloat64}
+
 func xRandomImage(r *rand.Rand, code []byte) []byte {
 	m := newXMachine()
 	m.code(append(code, 0x0f, 0x05)) // SYSCALL
@@ -573,6 +652,16 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 	le.PutUint64(m.ram[xtRegs+xrXCR0:], 7)
 	le.PutUint32(m.ram[xtRegs+284:], 0x1f80) // MXCSR
 	r.Read(m.ram[xtRegs+xrYMM:][:512])
+	// XMM0 to XMM3 have numbers, single or double, in their low lanes.
+	for k := range 4 {
+		at := xtRegs + xrYMM + 32*k
+		f := xtFloats[r.Intn(len(xtFloats))]
+		if r.Intn(2) == 0 {
+			le.PutUint64(m.ram[at:], math.Float64bits(f))
+		} else {
+			le.PutUint32(m.ram[at:], math.Float32bits(float32(f)))
+		}
+	}
 	r.Read(m.ram[m.phys(xtData):][:4096])
 	r.Read(m.ram[m.phys(xtData+0x1000):][:4096])
 	return m.ram

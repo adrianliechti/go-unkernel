@@ -987,9 +987,18 @@ func (t *xwtr) one() (ok, end bool) {
 			c.Op(w.I64ShrS)
 			t.mask(w2)
 		}), false
+	case x.DIV, x.IDIV:
+		return t.div(op, a, n), false
+	case x.XADD:
+		return t.xadd(a, b, n), false
+	case x.CMPXCHG:
+		return t.cmpxchg(a, b, n), false
 	case x.XCHG:
 		ra, oka := a.(x.Reg)
 		rb, okb := b.(x.Reg)
+		if oka != okb {
+			return t.xchgMem(a, b, n), false
+		}
 		if !oka || !okb {
 			return false, false
 		}
