@@ -22,7 +22,19 @@ type Config struct {
 	Disks     []Disk
 	Console   io.Writer
 	Network   *Network
+	// Memory is the guest's memory in bytes: a multiple of 64 KiB, from
+	// MinMemory to MaxMemory. 0 means DefaultMemory. Only the pages the
+	// guest touches take the host's memory.
+	Memory int64
 }
+
+// The guest's memory: what Config.Memory may be, and what it is if 0.
+// The kernel addresses its memory with 32 bits, so it reaches 4 GiB.
+const (
+	MinMemory     = 64 << 20
+	MaxMemory     = 4 << 30
+	DefaultMemory = 3 << 30
+)
 
 const (
 	wasiBadFile = 8
@@ -86,6 +98,14 @@ func (r ram) WriteUint64Le(offset uint32, v uint64) bool {
 	}
 	binary.LittleEndian.PutUint64(r[offset:], v)
 	return true
+}
+
+// hostTime is how often the kernel called one function of the host and how
+// long that took in all.
+type hostTime struct {
+	calls int
+	bytes uint64
+	d     time.Duration
 }
 
 type machine struct {

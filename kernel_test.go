@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -74,6 +75,34 @@ func TestKernelPoweroff(t *testing.T) {
 	err := Run(ctx, Config{Kernel: Bundle, Console: &console, InitFiles: files})
 	if err != nil || !strings.Contains(console.String(), "GO-GUEST-READY") {
 		t.Fatalf("boot: %v\n%s", err, console.String())
+	}
+}
+
+// The guest has the memory that Config.Memory asks for, from the least to
+// the most, and Run refuses a size that it cannot give.
+func TestGuestMemory(t *testing.T) {
+	for _, size := range []int64{-1, MinMemory - 64<<10, MaxMemory + 64<<10, 100<<20 + 4096} {
+		if err := Run(t.Context(), Config{Kernel: Bundle, Memory: size}); err == nil {
+			t.Errorf("memory of %d bytes: no error", size)
+		}
+	}
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	const script = "#!/bin/busybox sh\n/bin/busybox mount -t proc proc /proc\n/bin/busybox grep MemTotal /proc/meminfo\nexec /bin/busybox poweroff -f\n"
+	for _, size := range []int64{MinMemory, MaxMemory} {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, Memory: size, Console: &console, InitFiles: map[string][]byte{"init": []byte(script)}})
+		cancel()
+		var kb int64
+		if _, after, ok := strings.Cut(console.String(), "MemTotal:"); ok {
+			fmt.Sscan(after, &kb)
+		}
+		// The kernel keeps its image and a page structure per page.
+		if err != nil || kb<<10 > size || kb<<10 < size-size/16-16<<20 {
+			t.Fatalf("memory of %d MiB: MemTotal %d kB: %v\n%s", size>>20, kb, err, console.String())
+		}
 	}
 }
 

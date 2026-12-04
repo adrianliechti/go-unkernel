@@ -4,6 +4,7 @@
 //	go run ./examples/debian
 //	go run ./examples/debian 'apt-get update && apt-get install -y jq'
 //	go run ./examples/debian 'jq --version && uname -a'
+//	go run ./examples/debian -memory 1024 'free -m'
 //
 // The first run downloads the Debian image of mola
 // (github.com/adrianliechti/mola, about 40 MB) to the user cache directory,
@@ -13,6 +14,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -45,14 +47,16 @@ exec /bin/busybox halt -f
 `
 
 func main() {
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
+	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, flag.Args(), *memory<<20); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, args []string) error {
+func run(ctx context.Context, args []string, memory int64) error {
 	command := "cat /etc/os-release"
 	if len(args) > 0 {
 		command = strings.Join(args, " ")
@@ -94,6 +98,7 @@ func run(ctx context.Context, args []string) error {
 		Console: os.Stdout,
 		Network: network,
 		Disks:   []roomette.Disk{root, data},
+		Memory:  memory,
 		InitFiles: map[string][]byte{
 			// Files below kw/layer/ are overlaid on the Debian root.
 			"kw/layer/usr/local/sbin/":        nil,
@@ -107,11 +112,11 @@ func run(ctx context.Context, args []string) error {
 
 // openDisk attaches a file as a block device of whole 512-byte sectors.
 func openDisk(path string, readOnly bool) (roomette.Disk, error) {
-	flag := os.O_RDWR
+	mode := os.O_RDWR
 	if readOnly {
-		flag = os.O_RDONLY
+		mode = os.O_RDONLY
 	}
-	f, err := os.OpenFile(path, flag, 0)
+	f, err := os.OpenFile(path, mode, 0)
 	if err != nil {
 		return roomette.Disk{}, err
 	}

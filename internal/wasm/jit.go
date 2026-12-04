@@ -59,6 +59,18 @@ type ISA interface {
 	Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int
 	// ExecPage returns the page that has the code at pc, or nil.
 	ExecPage(pc uint64) []byte
+	// SetFeatures tells the translator what the host's WebAssembly does
+	// beyond what every translation needs, for the blocks it makes from
+	// now on.
+	SetFeatures(Features)
+}
+
+// Features are what a host's WebAssembly does beyond what every
+// translation needs.
+type Features struct {
+	// FusedMulAdd says that the relaxed multiply-adds of f32x4 and f64x2
+	// round once here, as a fused multiply-add does.
+	FusedMulAdd bool
 }
 
 // Host is what a JIT needs of the WebAssembly host that runs its blocks:

@@ -7,7 +7,8 @@
 // WebAssembly where it is hot, on the interpreters compiled to WebAssembly
 // (./cpu) where it is not. The kernel switches its tasks with JSPI, which
 // Chrome and Edge have. Add ?jit=0 to the address for the interpreters
-// alone.
+// alone, and ?mem= for the guest's memory in MiB (256 if not given, or
+// what -memory says).
 //
 // The page boots the initramfs, which has no distro disk: it opens the
 // base shell on the console, which the page shows and types into.
@@ -25,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +38,11 @@ var web embed.FS
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address to serve the page at")
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, roomette.MaxMemory>>20))
 	flag.Parse()
+	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > roomette.MaxMemory>>20) {
+		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, roomette.MaxMemory>>20)
+	}
 	files, err := build()
 	if err != nil {
 		log.Fatal(err)
@@ -45,6 +51,12 @@ func main() {
 	served := http.FileServer(http.FS(static))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/")
+		// The page reads its memory from its address.
+		if q := r.URL.Query(); name == "" && *memory != 0 && !q.Has("mem") {
+			q.Set("mem", strconv.FormatInt(*memory, 10))
+			http.Redirect(w, r, "/?"+q.Encode(), http.StatusFound)
+			return
+		}
 		if strings.HasSuffix(name, ".wasm") {
 			w.Header().Set("Content-Type", "application/wasm")
 		}

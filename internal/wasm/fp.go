@@ -61,6 +61,13 @@ type Emitter struct {
 	// Denormal has a denormal operand of the arithmetic leave for the
 	// interpreter: on x86-64 it raises an exception of its own.
 	Denormal bool
+	// Fused says that the host's relaxed multiply-adds round once
+	// (Features.FusedMulAdd), and Sticky, if not nil, pushes an i32 of
+	// whether the guest has Inexact raised already. While it has, FMA
+	// takes the host's fused sum: whether this one is exact no longer
+	// matters.
+	Fused  bool
+	Sticky func()
 }
 
 // Bounds of the doubles for which Dekker's product is exact: none of its
@@ -445,8 +452,74 @@ func (m *Emitter) RoundOdd(s, e uint32) {
 // the product is exact as a double, and the sum rounded to odd as a double
 // rounds to nearest as a single as the sum would.
 func (m *Emitter) FMA(k K, c0, a, b, r uint32) {
-	c := m.C
 	m.Operands(k, c0, a, b)
+	if !m.Fused || m.Sticky == nil {
+		m.exactFMA(k, c0, a, b, r)
+		return
+	}
+	c := m.C
+	m.Sticky()
+	c.If(Void)
+	m.FusedFMA(k, c0, a, b, r)
+	c.Else()
+	m.exactFMA(k, c0, a, b, r)
+	c.End()
+}
+
+// FusedFMA leaves c0 + a*b in r by the host's fused multiply-add, for a
+// guest that has Inexact raised already, and leaves for the interpreter
+// unless the sum raises nothing but Inexact (FusedOK).
+func (m *Emitter) FusedFMA(k K, c0, a, b, r uint32) {
+	c := m.C
+	splat, madd, extract := uint32(F32x4Splat), uint32(F32x4RelaxedMadd), uint32(F32x4Extract)
+	if k.Dbl {
+		splat, madd, extract = F64x2Splat, F64x2RelaxedMadd, F64x2Extract
+	}
+	for _, l := range []uint32{a, b, c0} {
+		c.LocalGet(l)
+		c.SIMD(splat)
+	}
+	c.SIMD(madd)
+	c.SIMDLane(extract, 0)
+	c.LocalSet(r)
+	// A finite sum of at least the bound, or an exact zero.
+	c.LocalGet(r)
+	c.Op(k.Op(F32Abs))
+	m.Const(k, FusedLeast(k))
+	c.Op(k.Cmp(F32Ge))
+	m.AbsLess(k, r, math.Inf(1))
+	c.Op(I32And)
+	zero := func(l uint32) {
+		c.LocalGet(l)
+		m.Const(k, 0)
+		c.Op(k.Cmp(F32Eq))
+	}
+	zero(r)
+	zero(c0)
+	c.Op(I32And)
+	zero(a)
+	zero(b)
+	c.Op(I32Or, I32And, I32Or, I32Eqz)
+	m.Bail()
+}
+
+// FusedLeast is the least magnitude of a fused sum of format k that
+// FusedFMA keeps: twice the least normal number, which a tiny sum does not
+// round to, whether the guest tells tininess before rounding (AArch64) or
+// after (x86-64). Besides, a sum that raises nothing but Inexact is a
+// finite one, which no NaN or infinite operand and no overflow gives, or a
+// zero from a zero addend and a zero factor, which is exact; anything else
+// is the interpreter's.
+func FusedLeast(k K) float64 {
+	if k.Dbl {
+		return 0x1p-1021
+	}
+	return 0x1p-125
+}
+
+// exactFMA is FMA by arithmetic that rounds as the guest does.
+func (m *Emitter) exactFMA(k K, c0, a, b, r uint32) {
+	c := m.C
 	D := Double
 	if !k.Dbl {
 		a64, b64, c64 := m.Temp(F64), m.Temp(F64), m.Temp(F64)

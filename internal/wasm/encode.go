@@ -479,6 +479,8 @@ const (
 	I8x16Bitmask = 100
 
 	I64x2Splat    = 0x12
+	F32x4Splat    = 0x13
+	F64x2Splat    = 0x14
 	I16x8Extract  = 0x19 // extract_lane_u
 	I16x8Replace  = 0x1a
 	I32x4Extract  = 0x1b
@@ -493,6 +495,25 @@ const (
 	V128Bitselect = 0x52
 	V128AnyTrue   = 0x53
 	I8x16Popcnt   = 0x62
+	I32x4AllTrue  = 0xa3
+	I64x2AllTrue  = 0xc3
+
+	// Comparisons and the sign of floating point: the f64x2 instruction
+	// of each is the f32x4 one + F64x2CmpDelta or + F64x2Delta.
+	F32x4Eq       = 0x41
+	F32x4Lt       = 0x43
+	F32x4Ge       = 0x46
+	F64x2CmpDelta = 6
+	F32x4Abs      = 0xe0
+	F32x4Neg      = 0xe1
+	F64x2Delta    = 12
+
+	// Relaxed SIMD's multiply-adds: a*b + c, and -(a*b) + c, rounded once
+	// or twice as the host has it (Features.FusedMulAdd).
+	F32x4RelaxedMadd  = 0x105
+	F32x4RelaxedNmadd = 0x106
+	F64x2RelaxedMadd  = 0x107
+	F64x2RelaxedNmadd = 0x108
 )
 
 // SIMD instructions by the size of their lanes: 8, 16, 32 and 64 bits; 0

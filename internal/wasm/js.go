@@ -4,6 +4,7 @@ package wasm
 
 import (
 	"fmt"
+	"sync"
 	"syscall/js"
 )
 
@@ -87,11 +88,51 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 		"env": map[string]any{"memory": memory, "jit": mem, "table": table},
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
+	isa.SetFeatures(HostFeatures())
 	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}
 	h.loader = js.Global().Get("Function").New("imports", "table", loaderJS).Invoke(imports, table)
 	h.load = h.loader.Get("load")
 	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear"), FlushRuntime: rt.Get("flush"),
 		Runtime: rt, Slots: js.Global().Get("Int32Array").New(mem.Get("buffer"))}, nil
+}
+
+// HostFeatures finds out, once, what the host's WebAssembly does beyond
+// what every translation needs.
+var HostFeatures = sync.OnceValue(func() Features { return Features{FusedMulAdd: fusedMulAdd()} })
+
+// fusedMulAdd says whether the relaxed multiply-adds of both formats round
+// once: of (1+2^-30)^2 - (1+2^-29) the fused sum leaves 2^-60 and a
+// rounded product 0, of the singles (1+2^-12)^2 - (1+2^-11) 2^-24 and 0.
+// The operands are parameters, so that no compiler folds the sum its own
+// way. An engine without relaxed SIMD refuses the module.
+func fusedMulAdd() (fused bool) {
+	defer func() {
+		if recover() != nil {
+			fused = false
+		}
+	}()
+	var m Module
+	for _, k := range []K{Single, Double} {
+		splat, madd, extract, name := uint32(F32x4Splat), uint32(F32x4RelaxedMadd), uint32(F32x4Extract), "s"
+		if k.Dbl {
+			splat, madd, extract, name = F64x2Splat, F64x2RelaxedMadd, F64x2Extract, "d"
+		}
+		var c Code
+		for l := range uint32(3) {
+			c.LocalGet(l)
+			c.SIMD(splat)
+		}
+		c.SIMD(madd)
+		c.SIMDLane(extract, 0)
+		c.End()
+		ty := k.Ty()
+		m.Export(name, KindFunc, m.Func(m.Type([]byte{ty, ty, ty}, []byte{ty}), nil, &c))
+	}
+	wa := js.Global().Get("WebAssembly")
+	ex := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(m.Bytes()))).Get("exports")
+	d := ex.Call("d", 1+0x1p-30, 1+0x1p-30, -(1 + 0x1p-29)).Float()
+	s := ex.Call("s", 1+0x1p-12, 1+0x1p-12, -(1 + 0x1p-11)).Float()
+	return d == 0x1p-60 && s == 0x1p-24
 }
 
 func (h *jsHost) Load(module []byte, base, n int) {

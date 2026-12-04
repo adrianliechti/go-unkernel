@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -32,6 +33,8 @@ done
 `, roomette.GatewayIP, hostService, guestPort, guestPort)
 
 func main() {
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
+	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -60,6 +63,7 @@ func main() {
 		Kernel:  roomette.Bundle,
 		Console: os.Stdout,
 		Network: network,
+		Memory:  *memory << 20,
 		InitFiles: map[string][]byte{
 			"etc/inittab": []byte("::sysinit:/bin/sh /serve\n"),
 			"serve":       []byte(script),

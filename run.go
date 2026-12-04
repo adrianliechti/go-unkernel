@@ -23,14 +23,11 @@ import (
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
-// The guest has 3 GiB of memory at the start of 8 GiB of address space. The
-// kernel's code is compiled without a check on its accesses: an address is
-// 32 bits and so is the constant added to it, so none leaves the 8 GiB, and
-// one past the memory faults.
-const (
-	guestBytes   = 49152 << 16
-	guestReserve = 8 << 30
-)
+// The guest's memory (Config.Memory, at most 4 GiB) is at the start of
+// 8 GiB of address space. The kernel's code is compiled without a check on
+// its accesses: an address is 32 bits and so is the constant added to it,
+// so none leaves the 8 GiB, and one past the memory faults.
+const guestReserve = 8 << 30
 
 // The part of WASI that the kernel uses: its command line, its console, a
 // source of random numbers and one file, the initramfs, in the directory
@@ -167,6 +164,13 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 // code (internal/kernel) and serves what it imports: the devices, the clock
 // and the switch between Linux tasks.
 func Run(parent context.Context, c Config) error {
+	size := c.Memory
+	if size == 0 {
+		size = DefaultMemory
+	}
+	if size < MinMemory || size > MaxMemory || size%(64<<10) != 0 {
+		return fmt.Errorf("roomette: memory of %d bytes: it must be a multiple of 64 KiB from %d MiB to %d GiB", size, MinMemory>>20, MaxMemory>>30)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mod, err := kernel.Decode(c.Kernel)
@@ -191,10 +195,10 @@ func Run(parent context.Context, c Config) error {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	defer host.Release(reserved)
-	if err := host.Commit(reserved[:guestBytes]); err != nil {
+	if err := host.Commit(reserved[:size]); err != nil {
 		return fmt.Errorf("guest memory: %w", err)
 	}
-	mem := ram(reserved[:guestBytes])
+	mem := ram(reserved[:size])
 	m := &machine{mem: mem, net: c.Network, disks: disks, unsynced: make([]bool, len(disks)), boot: time.Now(), finished: make(chan error, 1)}
 	w := &wasi{mem: mem, console: c.Console, args: []string{"vmlinux", "console=hvc0 rdinit=/init quiet"},
 		initrd: append(bytes.Clone(initrd), initArchive(c.InitFiles)...), open: map[uint32]int{}, next: 4}
@@ -485,14 +489,6 @@ func Run(parent context.Context, c Config) error {
 	cancel()
 	<-stopped
 	return err
-}
-
-// hostTime is how often the kernel called one function of the host and how
-// long that took in all.
-type hostTime struct {
-	calls int
-	bytes uint64
-	d     time.Duration
 }
 
 func reportHostTime(spent map[string]*hostTime, disks [][3]hostTime) {

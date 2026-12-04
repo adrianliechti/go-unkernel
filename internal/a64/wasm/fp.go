@@ -636,7 +636,16 @@ func (t *wtr) fpFixed(inst uint32) bool {
 
 // fpe is the emitter of floating point for the instruction.
 func (t *wtr) fpe() *w.Emitter {
-	return &w.Emitter{C: &t.C, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact}
+	return &w.Emitter{C: &t.C, Temp: t.fpTemp, Bail: t.bail, Inexact: t.inexact, Fused: t.feat.FusedMulAdd && !t.exactFMA, Sticky: t.sticky}
+}
+
+// sticky pushes an i32 of whether FPSR has Inexact (IXC) raised.
+func (t *wtr) sticky() {
+	c := &t.C
+	c.LocalGet(lRegs)
+	c.Mem(w.I32Load, 0, 2, a64.RegFPSR)
+	c.I32Const(fpsrIXC)
+	c.Op(w.I32And)
 }
 
 func (t *wtr) fpTemp(ty byte) uint32 {

@@ -80,9 +80,17 @@ func newJSGuest(t testing.TB, image []byte) *jsGuest {
 	g := wasmtest.NewGuest(image)
 	ref := a64.NewInterpreter(g.RAM, nil)
 	ref.SetMirror(g.Mirror)
-	g.Start(t, NewISA(ref, func(page []byte) { g.JIT.Written(page) }), wtHot)
+	isa := NewISA(ref, func(page []byte) { g.JIT.Written(page) })
+	g.Start(t, isa, wtHot)
+	if wtExactFMA {
+		isa.SetFeatures(wasm.Features{})
+	}
 	return g
 }
+
+// wtExactFMA has the blocks make every fused multiply-add by arithmetic,
+// as for a host whose relaxed multiply-adds are not fused.
+var wtExactFMA bool
 
 // wtHot is the JIT's Hot in the tests: 1 translates everything.
 var wtHot uint32 = 1
@@ -731,12 +739,32 @@ func TestWasmRandomFloat(t *testing.T) {
 // TestWasmFusedMultiplyAdd runs FMADD and its kin, of vectors too, on
 // sums that nearly cancel: c is minus the rounded product a*b, moved a few
 // units in the last place, where the fused sum shows what the product
-// rounded off.
+// rounded off. Now and then an element is one whose fused sum the host's
+// multiply-add must leave to the interpreter: tiny, near the least that it
+// keeps, zero, infinite or NaN. It runs the blocks with the host's fused
+// multiply-adds, where it has them, with FPSR.IXC raised before or not, and
+// with arithmetic alone.
 func TestWasmFusedMultiplyAdd(t *testing.T) {
+	fused := wasm.HostFeatures().FusedMulAdd
+	t.Logf("the host's relaxed multiply-adds are fused: %v", fused)
+	for _, exact := range []bool{false, true} {
+		if !exact && !fused {
+			continue
+		}
+		wtExactFMA = exact
+		testFusedMultiplyAdd(t)
+		wtExactFMA = false
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+func testFusedMultiplyAdd(t *testing.T) {
 	r := rand.New(rand.NewSource(8))
 	total, interpreted := wtTotal, wtInterpreted
 	defer func() {
-		t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
+		t.Logf("exact %v: %d instructions, %d of them translated", wtExactFMA, wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
 	}()
 	words := []uint32{
 		0x1f420020, // fmadd d0, d1, d2, d0
@@ -745,9 +773,17 @@ func TestWasmFusedMultiplyAdd(t *testing.T) {
 		0x1f02a0c6, // fmsub s6, s6, s2, s8
 		0x4e62cc27, // fmla v7.2d, v1.2d, v2.2d
 		0x4ea2cd28, // fmls v8.4s, v9.4s, v2.4s
+		0x0f821923, // fmla v3.2s, v9.2s, v2.s[2]
+		0x4fc2582b, // fmls v11.2d, v1.2d, v2.d[1]
 	}
 	for n := range 2000 {
 		image := randomImage(r, words)
+		le.PutUint32(image[wtRegs+a64.RegFPCR:], 0)
+		fpsr := uint32(0)
+		if n%4 < 2 {
+			fpsr = fpsrIXC
+		}
+		le.PutUint32(image[wtRegs+a64.RegFPSR:], fpsr)
 		set := func(v, e int, single bool, x float64) {
 			at := wtRegs + a64.RegV + 16*v
 			if single {
@@ -776,11 +812,32 @@ func TestWasmFusedMultiplyAdd(t *testing.T) {
 				ulp = math.Abs(p) * 0x1p-23
 			}
 			c := -p + float64(r.Intn(9)-4)*ulp
+			least := 0x1p-1022
+			if single {
+				least = 0x1p-126
+			}
+			switch r.Intn(12) {
+			case 0: // a sum near the least normal number
+				a, b = least*float64(1+r.Intn(4)), 1+float64(r.Intn(3))/4
+				c = -least * float64(r.Intn(5))
+			case 1: // zeros: of a factor, the addend or both
+				a, c = 0, []float64{0, math.Copysign(0, -1), 1}[r.Intn(3)]
+			case 2: // a sum that cancels exactly
+				a, b, c = 3, 5, -15
+			case 3: // infinities and NaNs
+				a = []float64{math.Inf(1), math.Inf(-1), math.NaN()}[r.Intn(3)]
+				b = []float64{0, 2, math.Inf(1)}[r.Intn(3)]
+			case 4: // overflow
+				a, b = math.MaxFloat64, 2
+				if single {
+					a = math.MaxFloat32
+				}
+			}
 			for _, v := range []int{1, 9} {
 				set(v, k, single, a)
 			}
 			set(2, k, single, b)
-			for _, v := range []int{0, 7, 8} {
+			for _, v := range []int{0, 3, 7, 8, 11} {
 				set(v, k, single, c)
 			}
 			set(5, k, single, a)
@@ -1098,7 +1155,7 @@ func TestWasmValidAnyWord(t *testing.T) {
 		}
 		var funcs []wasm.Func
 		for off := uint64(0); off < 4096; off += 4 {
-			if f, n, _ := translate(page, off, a64.SupportedISA, 0); n > 0 {
+			if f, n, _ := translate(page, off, a64.SupportedISA, 0, wtFeatures); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4092 && len(funcs) > 0 {
