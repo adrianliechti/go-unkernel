@@ -1,13 +1,14 @@
 // Package guest runs a Linux guest's user code on the interpreters, for a
 // host that has no translator to its own code: a browser. There the
 // kernel's memory belongs to another WebAssembly instance than Go's, and
-// ram is a copy of it that an a64.Mirror keeps.
+// ram is a copy of it that an mmu.Mirror keeps.
 package guest
 
 import (
 	"encoding/binary"
 
 	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -23,18 +24,18 @@ const (
 // the rest) on the interpreters.
 type CPU struct {
 	ram    []byte
-	mirror *a64.Mirror
+	mirror *mmu.Mirror
 	ref    *a64.Interpreter
 	x86    *x64.CPU
 }
 
 // New makes a CPU on ram: the kernel's memory, or with mirror a copy of it.
-func New(ram []byte, mirror *a64.Mirror) *CPU {
+func New(ram []byte, mirror *mmu.Mirror) *CPU {
 	c := &CPU{ram: ram, mirror: mirror, ref: a64.NewInterpreter(ram, nil)}
 	if mirror != nil {
 		c.ref.SetMirror(mirror)
 	}
-	c.x86 = x64.New(ram, c.ref)
+	c.x86 = x64.New(ram, c.ref.Space())
 	return c
 }
 

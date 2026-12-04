@@ -150,7 +150,7 @@ type wblock struct {
 
 // New makes a JIT for a guest whose memory is ram. If ram is a copy of the
 // kernel's memory, touch makes the n bytes at off current before they are
-// read (a64.Mirror's Touch). The JIT has to hear of the interpreter's
+// read (mmu.Mirror's Touch). The JIT has to hear of the interpreter's
 // stores (Written).
 func New(ram []byte, touch func(off, n uint64, write bool), isa ISA, host Host) *JIT {
 	j := &JIT{ram: ram, touch: touch, isa: isa, host: host, Hot: hotVisits, Spec: DefaultSpec}

@@ -17,13 +17,13 @@ func (e *Engine) straddle(regs []byte, m memOp, inst uint32, va uint64) bool {
 	if m.store {
 		need |= pteW | pteD
 	}
-	p1, ok1 := e.walk(va, need)
-	p2, ok2 := e.walk(va+uint64(n)-1, need)
+	p1, ok1 := e.Walk(va, need)
+	p2, ok2 := e.Walk(va+uint64(n)-1, need)
 	if !ok1 || !ok2 || m.store && (e.pages[p1] != nil || e.pages[p2] != nil) {
 		return false
 	}
-	first := e.pageBytes(p1)[va&0xfff:]
-	second := e.pageBytes(p2)
+	first := e.PageBytes(p1)[va&0xfff:]
+	second := e.PageBytes(p2)
 	var buf [32]byte
 	elem := int(m.elem)
 	both := [...]uint8{m.rt, m.rt2}
@@ -100,13 +100,13 @@ func (e *Engine) straddleStructs(regs []byte, m memOp, inst uint32, va uint64) b
 	if m.store {
 		need |= pteW | pteD
 	}
-	p1, ok1 := e.walk(va, need)
-	p2, ok2 := e.walk(va+uint64(n)-1, need)
+	p1, ok1 := e.Walk(va, need)
+	p2, ok2 := e.Walk(va+uint64(n)-1, need)
 	if n != int(m.total) || !ok1 || !ok2 || m.store && (e.pages[p1] != nil || e.pages[p2] != nil) {
 		return false
 	}
-	first := e.pageBytes(p1)[va&0xfff:]
-	second := e.pageBytes(p2)
+	first := e.PageBytes(p1)[va&0xfff:]
+	second := e.PageBytes(p2)
 	var buf [64]byte
 	v := func(i int) []byte { return regs[regV+16*((int(inst&31)+i)&31):][:16] }
 	if m.store {

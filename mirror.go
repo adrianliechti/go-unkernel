@@ -3,8 +3,8 @@
 package roomette
 
 import (
-	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/guest"
+	"github.com/adrianliechti/roomette/internal/mmu"
 )
 
 // mirrorTier runs guest code the way the browser host does
@@ -13,13 +13,13 @@ import (
 // call. ROOMETTE_MIRROR=1 selects it, to test that path on a native host.
 type mirrorTier struct {
 	mem, copy []byte
-	mirror    *a64.Mirror
+	mirror    *mmu.Mirror
 	cpu       *guest.CPU
 }
 
 func newMirrorTier(mem []byte) *mirrorTier {
 	t := &mirrorTier{mem: mem, copy: make([]byte, len(mem))}
-	t.mirror = a64.NewMirror(uint64(len(mem))>>12, func(p uint64) {
+	t.mirror = mmu.NewMirror(uint64(len(mem))>>12, func(p uint64) {
 		copy(t.copy[p<<12:][:1<<12], t.mem[p<<12:])
 	})
 	t.cpu = guest.New(t.copy, t.mirror)

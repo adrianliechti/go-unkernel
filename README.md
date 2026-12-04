@@ -134,7 +134,7 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 | Layer | What Roomette does |
 | --- | --- |
 | Kernel execution | [`internal/wasm`](internal/wasm) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Networking uses gVisor through gvisor-tap-vsock. |
-| Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. |
+| Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |
 
@@ -167,7 +167,7 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
-**In a browser** ([examples/browser](examples/browser)), [`internal/wasmjit`](internal/wasmjit) translates both architectures' blocks to WebAssembly modules that the browser compiles. They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and instructions without a translation: floating point, most vector arithmetic and x86 string instructions. In headless Chrome a shell loop and an x86-64 loop run about 20 times as fast as on the interpreters alone.
+**In a browser** ([examples/browser](examples/browser)), [`internal/wasmjit`](internal/wasmjit) translates both architectures' blocks to WebAssembly modules that the browser compiles. They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them). In headless Chrome a shell loop and an x86-64 loop run about 20 times as fast as on the interpreters alone.
 
 Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
 
@@ -237,7 +237,12 @@ GOOS=js GOARCH=wasm go test -c -o /tmp/a64.test ./internal/a64
 cd internal/a64 && env -i PATH="$PATH" node "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" /tmp/a64.test -test.run Wasm
 ```
 
-The same for `./internal/x64`, and `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright).
+The same for `./internal/x64`, and `node examples/browser/e2e.cjs` boots the browser example in headless Chromium (Playwright). To list the instructions that a translator still leaves to its interpreter, and to time translation:
+
+```sh
+WT_COVERAGE=1 go test -run WasmCoverage -v ./internal/a64 ./internal/x64
+go test -run '^$' -bench WasmTranslate ./internal/a64 ./internal/x64
+```
 
 To run an x86-64 program, for example the Go assembler built as a static x86-64-v2 executable:
 

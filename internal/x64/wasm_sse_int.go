@@ -10,9 +10,9 @@ import (
 // WebAssembly, whose SIMD has most of them as they are: x86 sets no flags
 // for them, not even when they saturate.
 
-// packedOps are the instructions of a destination and a source that are
+// ssePacked are the instructions of a destination and a source that are
 // one of WebAssembly's.
-var packedOps = map[x.Op]uint32{
+var ssePacked = map[x.Op]uint32{
 	x.PADDB: 0x6e, x.PADDW: 0x8e, x.PADDD: 0xae, x.PADDQ: 0xce,
 	x.PSUBB: 0x71, x.PSUBW: 0x91, x.PSUBD: 0xb1, x.PSUBQ: 0xd1,
 	x.PADDSB: 0x6f, x.PADDSW: 0x8f, x.PADDUSB: 0x70, x.PADDUSW: 0x90,
@@ -156,7 +156,7 @@ func (t *xwtr) packed() bool {
 		})
 		return true
 	}
-	code, ok := packedOps[op]
+	code, ok := ssePacked[op]
 	if op == x.PMULUDQ {
 		code, ok = 0xd5, true // i64x2.mul of the low halves
 	}

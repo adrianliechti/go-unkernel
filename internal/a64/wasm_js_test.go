@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/wasmjit/jittest"
 )
 
 // These tests run in Node (GOOS=js): the blocks run in its WebAssembly,
@@ -22,74 +23,30 @@ import (
 //	GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run Wasm ./internal/a64
 
 const (
-	wtCPU    = 0x1000
-	wtRegs   = 0x2000
-	wtPGD    = 0x10000
-	wtCode   = 0x400000
-	wtData   = 0x800000
-	wtStack  = 0x7ff000
-	wtRAM    = 1 << 20
-	wtBudget = 1 << 24
+	wtCPU    = jittest.CPU
+	wtRegs   = jittest.Regs
+	wtCode   = jittest.Code
+	wtData   = jittest.Data
+	wtStack  = jittest.Stack
+	wtBudget = jittest.Budget
 )
 
 // A wmachine is guest memory with page tables, a struct kw_cpu and a
 // struct kw_regs, as the kernel would have them.
-type wmachine struct {
-	ram  []byte
-	next uint64
-}
+type wmachine struct{ *jittest.Machine }
 
-func newWMachine(codeFlags uint64) *wmachine {
-	m := &wmachine{ram: make([]byte, wtRAM), next: wtPGD + 0x1000}
-	le.PutUint64(m.ram[wtCPU+cpuPGD:], wtPGD)
-	m.mapPage(wtCode, codeFlags)
-	m.mapPage(wtCode+0x1000, codeFlags)
-	m.mapPage(wtData, pteR|pteW|pteD)
-	m.mapPage(wtData+0x1000, pteR|pteW|pteD)
-	m.mapPage(wtStack, pteR|pteW|pteD)
-	return m
-}
-
-func (m *wmachine) mapPage(va, flags uint64) uint64 {
-	table := uint64(wtPGD)
-	for level := 3; level > 0; level-- {
-		at := table + (va>>(12+9*uint(level))&511)*8
-		pte := le.Uint64(m.ram[at:])
-		if pte == 0 {
-			pte = m.next>>12<<10 | pteV
-			m.next += 0x1000
-			le.PutUint64(m.ram[at:], pte)
-		}
-		table = pte >> 10 << 12
-	}
-	phys := m.next
-	m.next += 0x1000
-	le.PutUint64(m.ram[table+(va>>12&511)*8:], phys>>12<<10|flags|pteV|pteU|pteA)
-	return phys
-}
-
-func (m *wmachine) phys(va uint64) uint64 {
-	pt := pageTables{ram: m.ram, pgd: wtPGD}
-	ppn, ok := pt.walk(va, pteV)
-	if !ok {
-		panic(fmt.Sprintf("%#x is not mapped", va))
-	}
-	return ppn<<12 | va&0xfff
-}
+func newWMachine(codeFlags uint64) *wmachine { return &wmachine{jittest.NewMachine(codeFlags)} }
 
 func (m *wmachine) code(at uint64, words []uint32) {
 	for i, w := range words {
-		le.PutUint32(m.ram[m.phys(at+4*uint64(i)):], w)
+		le.PutUint32(m.RAM[m.Phys(at+4*uint64(i)):], w)
 	}
 }
 
-func (m *wmachine) setReg(g int, v uint64) { le.PutUint64(m.ram[wtRegs+regOff(g):], v) }
+func (m *wmachine) setReg(g int, v uint64) { le.PutUint64(m.RAM[wtRegs+regOff(g):], v) }
 
 // A step is what one cpu_run ended with.
-type wstep struct {
-	event uint32
-	pc    uint64
-}
+type wstep = jittest.Step
 
 // runRef runs the program on the interpreter, cpu_run by cpu_run with
 // budget instructions each, until an event other than the budget's.
@@ -105,7 +62,7 @@ func runRef(ram []byte, budget uint64) []wstep {
 				break
 			}
 		}
-		steps = append(steps, wstep{uint32(ev), le.Uint64(ram[wtRegs+regPC:])})
+		steps = append(steps, wstep{Event: uint64(ev), PC: le.Uint64(ram[wtRegs+regPC:])})
 		if ev != evBudget {
 			break
 		}
@@ -113,87 +70,16 @@ func runRef(ram []byte, budget uint64) []wstep {
 	return steps
 }
 
-// A jsGuest is the kernel's memory in a WebAssembly.Memory, and a JSJIT on
-// a mirror of it.
-type jsGuest struct {
-	mem, view js.Value
-	ram       []byte
-	mirror    *Mirror
-	jit       *wasmjit.JS
-}
+// A jsGuest is the kernel's memory in a WebAssembly.Memory, and a JIT on a
+// mirror of it.
+type jsGuest = jittest.Guest
 
 func newJSGuest(t testing.TB, image []byte) *jsGuest {
-	g := &jsGuest{ram: make([]byte, len(image))}
-	g.mem = js.Global().Get("WebAssembly").Get("Memory").New(map[string]any{"initial": len(image) >> 16})
-	g.view = js.Global().Get("Uint8Array").New(g.mem.Get("buffer"))
-	js.CopyBytesToJS(g.view, image)
-	g.mirror = NewMirror(uint64(len(image))>>12, func(p uint64) {
-		js.CopyBytesToGo(g.ram[p<<12:][:4096], g.view.Call("subarray", p<<12, (p+1)<<12))
-	})
-	ref := NewInterpreter(g.ram, nil)
-	ref.SetMirror(g.mirror)
-	isa := NewWasmISA(ref, func(page []byte) { g.jit.Written(page) })
-	jit, err := wasmjit.NewJS(g.mem, g.ram, g.mirror.Touch, isa)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jit.Hot = wtHot
-	g.jit = jit
+	g := jittest.NewGuest(image)
+	ref := NewInterpreter(g.RAM, nil)
+	ref.SetMirror(g.Mirror)
+	g.Start(t, NewWasmISA(ref, func(page []byte) { g.JIT.Written(page) }), wtHot)
 	return g
-}
-
-// call runs f as the host runs Go: on a mirror made current, whose writes
-// go back after.
-func (g *jsGuest) call(f func() int) int {
-	g.mirror.Begin()
-	r := f()
-	for _, p := range g.mirror.Written {
-		js.CopyBytesToJS(g.view.Call("subarray", p<<12, (p+1)<<12), g.ram[p<<12:][:4096])
-	}
-	return r
-}
-
-func (g *jsGuest) cpuRun() int {
-	for n := 0; ; n++ {
-		if n == 100000 {
-			panic(fmt.Sprintf("cpu_run does not end: %+v", g.jit.Stats))
-		}
-		ev := g.jit.Run.Invoke(wtCPU, wtRegs).Int()
-		if ev >= 0 {
-			return ev
-		}
-		ev = g.call(func() int { return g.jit.Miss(wtCPU, wtRegs, ev) })
-		if ev >= 0 {
-			return ev
-		}
-	}
-}
-
-func (g *jsGuest) setBudget(b uint64) {
-	var buf [8]byte
-	le.PutUint64(buf[:], b)
-	js.CopyBytesToJS(g.view.Call("subarray", wtCPU+cpuBudget, wtCPU+cpuBudget+8), buf[:])
-}
-
-func (g *jsGuest) memory() []byte {
-	b := make([]byte, g.view.Get("length").Int())
-	js.CopyBytesToGo(b, g.view)
-	return b
-}
-
-func (g *jsGuest) run(budget uint64) []wstep {
-	var steps []wstep
-	for len(steps) < 100000 {
-		g.setBudget(budget)
-		ev := g.cpuRun()
-		var pc [8]byte
-		js.CopyBytesToGo(pc[:], g.view.Call("subarray", wtRegs+regPC, wtRegs+regPC+8))
-		steps = append(steps, wstep{uint32(ev), le.Uint64(pc[:])})
-		if ev != evBudget {
-			break
-		}
-	}
-	return steps
 }
 
 // wtHot is the JIT's Hot in the tests: 1 translates everything.
@@ -213,14 +99,14 @@ func compare(t *testing.T, name string, image []byte, budget uint64) *jsGuest {
 	ref := bytes.Clone(image)
 	want := runRef(ref, budget)
 	g := newJSGuest(t, image)
-	got := g.run(budget)
+	got := g.Run(budget, regPC, evBudget)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("%s: steps %v, want %v", name, short(got), short(want))
 		return g
 	}
-	mem := g.memory()
+	mem := g.Memory()
 	wtTotal += le.Uint64(mem[wtCPU+cpuICount:])
-	wtInterpreted += g.jit.Stats.Steps
+	wtInterpreted += g.JIT.Stats.Steps
 	if d := diffState(mem, ref); d != "" {
 		t.Errorf("%s: %s", name, d)
 	}
@@ -702,11 +588,11 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 	m.setReg(3, wtData+0x3000) // not mapped
 	m.setReg(4, uint64(r.Intn(64)))
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	le.PutUint32(m.ram[wtRegs+regNZCV:], r.Uint32()&0xf0000000)
-	le.PutUint64(m.ram[wtRegs+regTPIDR:], r.Uint64())
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	le.PutUint32(m.RAM[wtRegs+regNZCV:], r.Uint32()&0xf0000000)
+	le.PutUint64(m.RAM[wtRegs+regTPIDR:], r.Uint64())
 	for i := range 512 {
-		m.ram[wtRegs+regV+i] = byte(r.Intn(256))
+		m.RAM[wtRegs+regV+i] = byte(r.Intn(256))
 	}
 	// V8 to V11 have the edges of saturation, a byte to a half.
 	for v := 8; v < 12; v++ {
@@ -714,7 +600,7 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 			at := wtRegs + regV + 16*v + 8*h
 			if b := []int{0, 0x7f, 0x80, 0xff, -1}[r.Intn(5)]; b >= 0 {
 				for k := range 8 {
-					m.ram[at+k] = byte(b)
+					m.RAM[at+k] = byte(b)
 				}
 			}
 		}
@@ -737,7 +623,7 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 				if r.Intn(2) == 0 {
 					frac &= 0x3c0
 				}
-				le.PutUint16(m.ram[wtRegs+regV+16*v+2*e:], uint16(r.Intn(2))<<15|ex<<10|frac)
+				le.PutUint16(m.RAM[wtRegs+regV+16*v+2*e:], uint16(r.Intn(2))<<15|ex<<10|frac)
 			}
 			continue
 		}
@@ -753,21 +639,21 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 			}
 			switch {
 			case single:
-				le.PutUint32(m.ram[at:], math.Float32bits(float32(x)))
+				le.PutUint32(m.RAM[at:], math.Float32bits(float32(x)))
 			case e%2 == 0:
-				le.PutUint64(m.ram[at:], math.Float64bits(x))
+				le.PutUint64(m.RAM[at:], math.Float64bits(x))
 			}
 		}
 	}
 	if r.Intn(8) == 0 {
-		le.PutUint32(m.ram[wtRegs+regFPCR:], []uint32{fpcrFZ, 1 << 22, 2 << 22, fpcrDN, fpcrAH, fpcrNEP, fpcrFZ16, fpcrAHP}[r.Intn(8)])
+		le.PutUint32(m.RAM[wtRegs+regFPCR:], []uint32{fpcrFZ, 1 << 22, 2 << 22, fpcrDN, fpcrAH, fpcrNEP, fpcrFZ16, fpcrAHP}[r.Intn(8)])
 	}
 	if r.Intn(4) == 0 {
-		le.PutUint32(m.ram[wtRegs+regFPSR:], r.Uint32()&fpsrMask)
+		le.PutUint32(m.RAM[wtRegs+regFPSR:], r.Uint32()&fpsrMask)
 	}
-	r.Read(m.ram[m.phys(wtData):][:4096])
-	r.Read(m.ram[m.phys(wtData+0x1000):][:4096])
-	return m.ram
+	r.Read(m.RAM[m.Phys(wtData):][:4096])
+	r.Read(m.RAM[m.Phys(wtData+0x1000):][:4096])
+	return m.RAM
 }
 
 func TestWasmRandomALU(t *testing.T) {
@@ -995,9 +881,9 @@ func TestWasmLoop(t *testing.T) {
 	m.code(wtCode, wtLoop)
 	m.setReg(0, 1000)
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	compare(t, "loop", m.ram, wtBudget)
-	compare(t, "loop in slices", m.ram, 97)
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	compare(t, "loop", m.RAM, wtBudget)
+	compare(t, "loop in slices", m.RAM, 97)
 }
 
 // TestWasmSelfModifying stores an instruction into its own page and runs
@@ -1027,9 +913,9 @@ func TestWasmSelfModifying(t *testing.T) {
 		0x91002800, // insn: add x0, x0, #10
 	})
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	g := compare(t, "self-modifying", m.ram, wtBudget)
-	if mem := g.memory(); le.Uint64(mem[wtRegs:]) != 12 {
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	g := compare(t, "self-modifying", m.RAM, wtBudget)
+	if mem := g.Memory(); le.Uint64(mem[wtRegs:]) != 12 {
 		t.Errorf("x0 = %d, want 12", le.Uint64(mem[wtRegs:]))
 	}
 }
@@ -1062,8 +948,8 @@ func TestWasmTiers(t *testing.T) {
 	m.code(wtCode, wtLoop)
 	m.setReg(0, 1000)
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	if g := compare(t, "loop", m.ram, wtBudget); g.jit.Stats.Blocks == 0 {
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	if g := compare(t, "loop", m.RAM, wtBudget); g.JIT.Stats.Blocks == 0 {
 		t.Errorf("the loop was not translated")
 	}
 }
@@ -1073,8 +959,8 @@ func BenchmarkWasmLoop(b *testing.B) {
 	m.code(wtCode, wtLoop)
 	m.setReg(0, 1_000_000)
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	image := m.ram
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	image := m.RAM
 	b.Run("interpreter", func(b *testing.B) {
 		for range b.N {
 			ram := bytes.Clone(image)
@@ -1084,7 +970,7 @@ func BenchmarkWasmLoop(b *testing.B) {
 	b.Run("wasm", func(b *testing.B) {
 		for range b.N {
 			g := newJSGuest(b, image)
-			g.run(wtBudget)
+			g.Run(wtBudget, regPC, evBudget)
 		}
 	})
 }
@@ -1098,11 +984,11 @@ func TestWasmFlush(t *testing.T) {
 		0xd4000001, // svc #0
 	})
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	g := newJSGuest(t, m.ram)
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	g := newJSGuest(t, m.RAM)
 	reg0 := func() uint64 {
 		var b [8]byte
-		js.CopyBytesToGo(b[:], g.view.Call("subarray", wtRegs, wtRegs+8))
+		js.CopyBytesToGo(b[:], g.View.Call("subarray", wtRegs, wtRegs+8))
 		return le.Uint64(b[:])
 	}
 	for round, want := range []uint64{42, 42, 42, 7, 7} {
@@ -1110,32 +996,32 @@ func TestWasmFlush(t *testing.T) {
 		case 2:
 			// A flush that changes nothing: the runtime finds the page
 			// good by its hash, without the JIT.
-			g.jit.Flush(wtCode, wtCode+0x1000)
+			g.JIT.Flush(wtCode, wtCode+0x1000)
 		}
 		if round == 3 {
 			// The kernel writes the page and flushes it.
 			var b [4]byte
 			le.PutUint32(b[:], 0xd28000e0) // mov x0, #7
-			at := m.phys(wtCode)
-			js.CopyBytesToJS(g.view.Call("subarray", at, at+4), b[:])
-			g.jit.Flush(wtCode, wtCode+0x1000)
+			at := m.Phys(wtCode)
+			js.CopyBytesToJS(g.View.Call("subarray", at, at+4), b[:])
+			g.JIT.Flush(wtCode, wtCode+0x1000)
 		}
 		var pc [8]byte
 		le.PutUint64(pc[:], wtCode)
-		js.CopyBytesToJS(g.view.Call("subarray", wtRegs+regPC, wtRegs+regPC+8), pc[:])
-		g.setBudget(wtBudget)
-		if ev := g.cpuRun(); ev != evSyscall {
+		js.CopyBytesToJS(g.View.Call("subarray", wtRegs+regPC, wtRegs+regPC+8), pc[:])
+		g.Put(wtCPU+cpuBudget, wtBudget)
+		if ev := g.CPURun(); ev != evSyscall {
 			t.Fatalf("round %d: event %d", round, ev)
 		}
 		if got := reg0(); got != want {
 			t.Errorf("round %d: x0 = %d, want %d", round, got, want)
 		}
 	}
-	if g.jit.Stats.Changed != 1 {
-		t.Errorf("%d pages found changed, want 1", g.jit.Stats.Changed)
+	if g.JIT.Stats.Changed != 1 {
+		t.Errorf("%d pages found changed, want 1", g.JIT.Stats.Changed)
 	}
-	if g.jit.Stats.Compares != 1 {
-		t.Errorf("the JIT compared the page %d times, want 1 (after it changed)", g.jit.Stats.Compares)
+	if g.JIT.Stats.Compares != 1 {
+		t.Errorf("the JIT compared the page %d times, want 1 (after it changed)", g.JIT.Stats.Compares)
 	}
 }
 
@@ -1157,9 +1043,9 @@ func TestWasmExclusive(t *testing.T) {
 	})
 	m.setReg(1, wtData+0x800)
 	m.setReg(31, wtStack+0x800)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
-	g := compare(t, "exclusive", m.ram, wtBudget)
-	if v := le.Uint32(g.memory()[m.phys(wtData+0x800):]); v != 10 {
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
+	g := compare(t, "exclusive", m.RAM, wtBudget)
+	if v := le.Uint32(g.Memory()[m.Phys(wtData+0x800):]); v != 10 {
 		t.Errorf("counted to %d, want 10", v)
 	}
 }
@@ -1179,19 +1065,19 @@ func BenchmarkWasmTightLoop(b *testing.B) {
 	m := newWMachine(pteR | pteX)
 	m.code(wtCode, wtTight)
 	m.setReg(0, 10_000_000)
-	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	le.PutUint64(m.RAM[wtRegs+regPC:], wtCode)
 	b.Run("blocks", func(b *testing.B) {
 		wasmLoops = false
 		defer func() { wasmLoops = true }()
 		for range b.N {
-			newJSGuest(b, m.ram).run(wtBudget)
+			newJSGuest(b, m.RAM).Run(wtBudget, regPC, evBudget)
 		}
 	})
 	b.Run("loops", func(b *testing.B) {
 		for range b.N {
-			g := newJSGuest(b, m.ram)
-			g.run(wtBudget)
-			if v := g.memory(); le.Uint64(v[wtRegs+8:]) != 49999995000000 {
+			g := newJSGuest(b, m.RAM)
+			g.Run(wtBudget, regPC, evBudget)
+			if v := g.Memory(); le.Uint64(v[wtRegs+8:]) != 49999995000000 {
 				b.Fatalf("x1 = %d", le.Uint64(v[wtRegs+8:]))
 			}
 		}

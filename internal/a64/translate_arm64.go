@@ -454,7 +454,7 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
 	t.w = e.words[:0]
-	code := e.ram[e.physBase+phys:]
+	code := e.RAM[e.PhysBase+phys:]
 
 	t.loadSlot(rT0, slotIRQ)
 	t.ldrW(rT0, rT0, 0)

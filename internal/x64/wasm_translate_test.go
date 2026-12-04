@@ -1,7 +1,11 @@
 package x64
 
 import (
+	"fmt"
 	"math/rand"
+	"os"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/wasmjit"
@@ -73,4 +77,62 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestWasmCoverage lists the instructions that the interpreter decodes and
+// the translator leaves to it, among random bytes after the prefixes of
+// each opcode map, with how many of each it left and an example. It runs
+// with WT_COVERAGE=1.
+func TestWasmCoverage(t *testing.T) {
+	if os.Getenv("WT_COVERAGE") == "" {
+		t.Skip("WT_COVERAGE=1 lists what the translator leaves to the interpreter")
+	}
+	r := rand.New(rand.NewSource(7))
+	cpu := New(nil, nil)
+	type count struct {
+		all, took int
+		example   []byte
+	}
+	by := map[string]*count{}
+	page := make([]byte, 4096)
+	starts := [][]byte{{}, {0x0f}, {0x66, 0x0f}, {0xf3, 0x0f}, {0xf2, 0x0f}, {0x66, 0x0f, 0x38}, {0x66, 0x0f, 0x3a}, {0x0f, 0x38},
+		{0x48}, {0x48, 0x0f}, {0xc5}, {0xc4}, {0xc4, 0xe2}, {0xc4, 0xe3}, {0xc4, 0xe1}, {0xf3, 0x48, 0x0f}, {0x66, 0x48, 0x0f}, {0x0f, 0xae}}
+	for range 3000000 {
+		n := copy(page, starts[r.Intn(len(starts))])
+		r.Read(page[n:32])
+		inst, ok := (&xwtr{cpu: cpu, page: page}).decode(0)
+		if !ok {
+			continue
+		}
+		c := by[inst.Op.String()]
+		if c == nil {
+			c = &count{}
+			by[inst.Op.String()] = c
+		}
+		c.all++
+		if _, k, _ := translateWasm(cpu, page, 0); k > 0 {
+			c.took++
+		} else {
+			c.example = append([]byte(nil), page[:inst.Len]...)
+		}
+	}
+	var names []string
+	for name, c := range by {
+		if c.took < c.all {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := by[names[i]], by[names[j]]
+		if a.all-a.took != b.all-b.took {
+			return a.all-a.took > b.all-b.took
+		}
+		return names[i] < names[j]
+	})
+	var b strings.Builder
+	for _, name := range names {
+		c := by[name]
+		fmt.Fprintf(&b, "%-14s %6d of %-6d % x\n", name, c.all-c.took, c.all, c.example)
+	}
+	t.Logf("%d ops, %d not all translated:\n%s", len(by), len(names), b.String())
 }

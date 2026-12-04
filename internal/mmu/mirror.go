@@ -1,4 +1,4 @@
-package a64
+package mmu
 
 // A Mirror keeps ram, a copy of memory that lives elsewhere, up to date a
 // page at a time. In a browser the guest's memory is the kernel's

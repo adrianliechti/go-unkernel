@@ -1,10 +1,15 @@
 package a64
 
 import (
+	"fmt"
 	"math/rand"
+	"os"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"golang.org/x/arch/arm64/arm64asm"
 )
 
 // TestWasmTranslateAnyWord translates blocks of random words: whatever the
@@ -132,4 +137,75 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestWasmCoverage lists the instructions that the interpreter takes and
+// the translator leaves to it, among random words, with how many of each
+// it left and an example: by the disassembler's name, or the word's top
+// bits where it has none. It runs with WT_COVERAGE=1.
+func TestWasmCoverage(t *testing.T) {
+	if os.Getenv("WT_COVERAGE") == "" {
+		t.Skip("WT_COVERAGE=1 lists what the translator leaves to the interpreter")
+	}
+	// An access of no memory panics, which means the interpreter got that
+	// far: it takes the word.
+	takes := func(w uint32) (ok bool) {
+		defer func() {
+			if recover() != nil {
+				ok = true
+			}
+		}()
+		var regs registers
+		s := NewInterpreter(nil, nil)
+		s.r = &regs
+		return s.execute(w)
+	}
+	r := rand.New(rand.NewSource(7))
+	type count struct {
+		all, took int
+		example   uint32
+	}
+	by := map[string]*count{}
+	page := make([]byte, 4096)
+	for range 3000000 {
+		w := r.Uint32()
+		if !takes(w) {
+			continue
+		}
+		name := fmt.Sprintf("?%02x/%x", w>>24, w>>21&7)
+		if inst, err := arm64asm.Decode(le.AppendUint32(nil, w)); err == nil {
+			name = inst.Op.String()
+		}
+		c := by[name]
+		if c == nil {
+			c = &count{}
+			by[name] = c
+		}
+		c.all++
+		le.PutUint32(page, w)
+		if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n > 0 {
+			c.took++
+		} else {
+			c.example = w
+		}
+	}
+	var names []string
+	for name, c := range by {
+		if c.took < c.all {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := by[names[i]], by[names[j]]
+		if a.all-a.took != b.all-b.took {
+			return a.all-a.took > b.all-b.took
+		}
+		return names[i] < names[j]
+	})
+	var b strings.Builder
+	for _, name := range names {
+		c := by[name]
+		fmt.Fprintf(&b, "%-12s %6d of %-6d %08x\n", name, c.all-c.took, c.all, c.example)
+	}
+	t.Logf("%d kinds, %d not all translated:\n%s", len(by), len(names), b.String())
 }

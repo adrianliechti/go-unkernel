@@ -70,7 +70,7 @@ func (m *machine) pteAt(va uint64) uint64 {
 }
 
 func (m *machine) phys(va uint64) uint64 {
-	ppn, ok := m.e.walk(va, pteV)
+	ppn, ok := m.e.Walk(va, pteV)
 	if !ok {
 		m.t.Fatalf("%#x is not mapped", va)
 	}
@@ -98,7 +98,7 @@ func (m *machine) pc() uint64 { return binary.LittleEndian.Uint64(m.ram[testRegs
 // run executes the program until its system call and returns the
 // instructions it retired before that.
 func (m *machine) run(code ...uint32) uint64 {
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	at := m.phys(codeVA)
 	for i, w := range code {
 		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
@@ -243,7 +243,7 @@ func TestNullPage(t *testing.T) {
 		"jump":  {0xd61f0020, 0x10, -1, 0},                      // br x1
 	} {
 		m := newMachine(t)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range []uint32{0xd2800201, c.inst, svc} { // mov x1, #0x10
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
@@ -277,7 +277,7 @@ func TestWriteFault(t *testing.T) {
 		m := newMachine(t)
 		const va = dataVA + 0x5000
 		phys := m.mapPage(va, flags)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range []uint32{
 			0xd2800ee0, // mov x0, #0x77
@@ -314,7 +314,7 @@ func TestBudget(t *testing.T) {
 		0x17fffffe} // b loop
 	for _, budget := range []uint64{4095, 4096, 5096, 7} {
 		m := newMachine(t)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range loop {
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
@@ -338,7 +338,7 @@ func TestBudget(t *testing.T) {
 // moved on.
 func TestStraddleStructures(t *testing.T) {
 	m := newMachine(t)
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	m.mapPage(dataVA+0x1000, pteR|pteW|pteD)
 	lo, hi := m.phys(dataVA), m.phys(dataVA+0x1000)
 	for i := range 0x1000 {
@@ -445,7 +445,7 @@ func movW11(inst uint32) []uint32 {
 
 // code writes instructions where the guest has va, as the kernel would.
 func (m *machine) code(va uint64, code ...uint32) {
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	at := m.phys(va)
 	for i, w := range code {
 		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
@@ -457,7 +457,7 @@ func (m *machine) code(va uint64, code ...uint32) {
 // no reference here, so step makes it.
 func (m *machine) start(pc uint64) {
 	m.t.Helper()
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
 	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], pc)
 	for i := 0; ; i++ {

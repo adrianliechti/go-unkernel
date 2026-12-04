@@ -11,7 +11,7 @@ type WasmISA struct {
 
 // NewWasmISA makes the architecture for a JIT whose interpreter is cpu. If
 // cpu's memory is a copy of the kernel's, touch makes parts of it current
-// (a64.Mirror's Touch).
+// (mmu.Mirror's Touch).
 func NewWasmISA(cpu *CPU, touch func(off, n uint64, write bool)) *WasmISA {
 	return &WasmISA{cpu: cpu, touch: touch}
 }

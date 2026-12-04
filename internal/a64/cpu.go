@@ -3,6 +3,8 @@ package a64
 import (
 	"encoding/binary"
 	"unsafe"
+
+	"github.com/adrianliechti/roomette/internal/mmu"
 )
 
 var le = binary.LittleEndian
@@ -38,9 +40,8 @@ const (
 // shares the page tables, the exclusive monitor and the knowledge of which
 // pages hold translated code with an Engine, if it has one.
 type Interpreter struct {
-	mmu  pageTables
+	mem  *mmu.Space
 	fast *Engine
-	tlb  [256]tlbLine
 	isa  uint64
 	// monitor is the exclusive monitor without an Engine: exclKey of the
 	// last load exclusive, or noPage.
@@ -61,16 +62,33 @@ type Interpreter struct {
 	acc   uint32 // and its access
 }
 
-// A tlbLine is a guest page that the page tables allow some accesses to.
-type tlbLine struct{ vpn, ppn, perms uint64 }
-
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
-	return &Interpreter{mmu: pageTables{ram: ram}, fast: fast, isa: SupportedISA, monitor: noPage}
+	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage}
+	s.mem.OnStore(s.stored)
+	return s
 }
 
+// Space is the guest's user memory that the interpreter reads and writes:
+// the x86-64 interpreter's too, whose stores the translators of AArch64
+// code then hear of as well.
+func (s *Interpreter) Space() *mmu.Space { return s.mem }
+
 // SetMirror makes ram a copy of memory elsewhere that m keeps current
-// (Mirror): in a browser, where the guest's memory is not Go's.
-func (s *Interpreter) SetMirror(m *Mirror) { s.mmu.mirror = m }
+// (mmu.Mirror): in a browser, where the guest's memory is not Go's.
+func (s *Interpreter) SetMirror(m *mmu.Mirror) { s.mem.Mirror = m }
+
+// stored hears of a page that is about to be written: the translators look
+// at it again before they run code from it.
+func (s *Interpreter) stored(ppn uint64, page []byte) {
+	if s.fast != nil {
+		if pg := s.fast.pages[ppn]; pg != nil {
+			s.fast.loosen(pg)
+		}
+	}
+	if s.foreign != nil {
+		s.foreign(page)
+	}
+}
 
 // SetForeign names the function that hears of stores into pages which
 // another translator, of another instruction set, may have code from. Such a
@@ -90,7 +108,7 @@ func (s *Interpreter) HasCode(page []byte) bool {
 		return false
 	}
 	at := uint64(uintptr(unsafe.Pointer(&page[0])) - s.fast.ramBase)
-	return at >= s.mmu.physBase && s.fast.pages[(at-s.mmu.physBase)>>12] != nil
+	return at >= s.mem.PhysBase && s.fast.pages[(at-s.mem.PhysBase)>>12] != nil
 }
 
 // ClearReservation clears the exclusive monitor, as every entry into the
@@ -108,7 +126,7 @@ func (s *Interpreter) exclusive() *uint64 {
 
 // Flush forgets the mappings in [start, end), or all of them if end is 0.
 func (s *Interpreter) Flush(start, end uint64) {
-	clear(s.tlb[:])
+	s.mem.Flush()
 	if s.fast != nil {
 		s.fast.Flush(start, end)
 	}
@@ -143,8 +161,8 @@ const (
 // instructions (or the budget, if that is less). It keeps the budget and the
 // count, fills in the event and returns its kind.
 func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
-	ram := s.mmu.ram
-	if m := s.mmu.mirror; m != nil {
+	ram := s.mem.RAM
+	if m := s.mem.Mirror; m != nil {
 		m.Touch(uint64(cpu), 64, true)
 		m.Touch(uint64(frame), regsFrame, true)
 	}
@@ -154,8 +172,8 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 	budget := le.Uint64(c[cpuBudget:])
 	s.count = le.Uint64(c[cpuICount:])
 	irq := le.Uint64(c[cpuIRQ:])
-	if irq != 0 && s.mmu.mirror != nil {
-		s.mmu.mirror.Touch(irq, 4, false)
+	if irq != 0 && s.mem.Mirror != nil {
+		s.mem.Mirror.Touch(irq, 4, false)
 	}
 	left := min(budget, limit)
 	var n uint64
@@ -212,53 +230,12 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 
 // SetAddressSpace selects the page tables at pgd, in the physical memory
 // that starts at base.
-func (s *Interpreter) SetAddressSpace(base, pgd uint64) {
-	if s.mmu.physBase != base || s.mmu.pgd != pgd {
-		clear(s.tlb[:])
-		s.mmu.physBase, s.mmu.pgd = base, pgd
-	}
-}
-
-// accessPerms are the bits of a page table entry that an access needs.
-var accessPerms = [3]uint64{
-	accRead:  pteV | pteU | pteA | pteR,
-	accWrite: pteV | pteU | pteA | pteR | pteW | pteD,
-	accExec:  pteV | pteU | pteA | pteX,
-}
+func (s *Interpreter) SetAddressSpace(base, pgd uint64) { s.mem.SetAddressSpace(base, pgd) }
 
 // UserPage returns the page of va for a read, a write or a fetch, or nil if
 // the page tables do not allow it. A write makes the translators look at
 // the page again before they run code from it.
-func (s *Interpreter) UserPage(va uint64, access uint32) []byte {
-	need := accessPerms[access]
-	vpn := va >> 12
-	line := &s.tlb[vpn%uint64(len(s.tlb))]
-	if line.vpn != vpn || line.perms&need != need {
-		ppn, ok := s.mmu.walk(va, need)
-		if !ok {
-			return nil
-		}
-		if line.vpn != vpn || line.ppn != ppn {
-			*line = tlbLine{vpn: vpn, ppn: ppn}
-		}
-		line.perms |= need
-	}
-	page := s.mmu.pageBytes(line.ppn)
-	if access == accWrite {
-		if m := s.mmu.mirror; m != nil {
-			m.touch(s.mmu.physBase>>12+line.ppn, true)
-		}
-		if s.fast != nil {
-			if pg := s.fast.pages[line.ppn]; pg != nil {
-				s.fast.loosen(pg)
-			}
-		}
-		if s.foreign != nil {
-			s.foreign(page)
-		}
-	}
-	return page
-}
+func (s *Interpreter) UserPage(va uint64, access uint32) []byte { return s.mem.UserPage(va, access) }
 
 // page is UserPage that records a fault.
 func (s *Interpreter) page(va uint64, access uint32) []byte {

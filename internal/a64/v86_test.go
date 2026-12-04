@@ -44,7 +44,7 @@ func (p *tiers) load(code ...uint32) {
 // the reference for what it leaves, as roomette's native tier does, or with
 // the interpreter alone.
 func runTier(m *machine, translate bool, isa uint64) (event int) {
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	c := m.ram[testCPU:][:64]
 	le.PutUint64(c[cpuBudget:], 1<<16)
 	le.PutUint64(m.ram[testRegs+regPC:], codeVA)

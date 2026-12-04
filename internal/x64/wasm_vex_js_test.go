@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"testing"
+
+	"github.com/adrianliechti/roomette/internal/wasmjit/jittest"
 )
 
 // The VEX instructions of the random programs: AVX and AVX2 on the lanes
@@ -309,9 +311,9 @@ func vexImage(r *rand.Rand, code []byte) []byte {
 	}
 	// Numbers in memory as well, now and then.
 	if r.Intn(2) == 0 {
-		m := &xmachine{ram: ram}
+		m := &xmachine{&jittest.Machine{RAM: ram}}
 		for at := uint64(0); at < 0x2000; at += 8 {
-			p := m.phys(xtData + at)
+			p := m.Phys(xtData + at)
 			f := xtFloats[r.Intn(len(xtFloats))]
 			if r.Intn(3) == 0 {
 				f = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)

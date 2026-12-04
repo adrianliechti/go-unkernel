@@ -5,7 +5,7 @@
 // kernel and calls these for its cpu_* imports (see ../web/worker.js).
 //
 // The kernel's memory is a WebAssembly.Memory that this module cannot
-// address, so the interpreters work on a copy (a64.Mirror): each call
+// address, so the interpreters work on a copy (mmu.Mirror): each call
 // fetches the pages it touches and writes back the ones it changed.
 //
 // AArch64 and x86-64 code is translated to WebAssembly besides (wasmjit):
@@ -21,6 +21,7 @@ import (
 
 	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/guest"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	"github.com/adrianliechti/roomette/internal/wasmjit"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
@@ -32,7 +33,7 @@ type host struct {
 	// of syscall/js has a finalizer, and a page made one each time.
 	stage, get, put js.Value
 	ram             []byte
-	mirror          *a64.Mirror
+	mirror          *mmu.Mirror
 	cpu             *guest.CPU
 	jit             *wasmjit.JS // AArch64
 	x86             *wasmjit.JS
@@ -125,7 +126,7 @@ func main() {
 			h.stage, h.get, h.put = pager.Get("stage"), pager.Get("get"), pager.Get("put")
 			size := uint64(h.memory.Get("buffer").Get("byteLength").Int())
 			h.ram = make([]byte, size)
-			h.mirror = a64.NewMirror(size>>12, h.fetch)
+			h.mirror = mmu.NewMirror(size>>12, h.fetch)
 			h.cpu = guest.New(h.ram, h.mirror)
 			if len(args) < 2 || !args[1].Truthy() {
 				return nil

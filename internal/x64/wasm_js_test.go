@@ -11,97 +11,42 @@ import (
 	"syscall/js"
 	"testing"
 
-	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	"github.com/adrianliechti/roomette/internal/wasmjit"
+	"github.com/adrianliechti/roomette/internal/wasmjit/jittest"
 )
 
 // These tests run in Node (GOOS=js): the blocks of x86-64 code run in its
 // WebAssembly, against the interpreter on a copy of the same memory.
 
 const (
-	xtCPU    = 0x1000
-	xtRegs   = 0x2000
-	xtPGD    = 0x10000
-	xtCode   = 0x400000
-	xtData   = 0x800000
-	xtStack  = 0x7ff000
-	xtRAM    = 1 << 20
-	xtBudget = 1 << 24
+	xtCPU    = jittest.CPU
+	xtRegs   = jittest.Regs
+	xtCode   = jittest.Code
+	xtData   = jittest.Data
+	xtStack  = jittest.Stack
+	xtBudget = jittest.Budget
 )
 
-// Page table entries, as the kernel writes them.
-const (
-	xpteV = 1 << iota
-	xpteR
-	xpteW
-	xpteX
-	xpteU
-	xpteG
-	xpteA
-	xpteD
-)
+type xmachine struct{ *jittest.Machine }
 
-type xmachine struct {
-	ram  []byte
-	next uint64
-}
-
-func newXMachine() *xmachine {
-	m := &xmachine{ram: make([]byte, xtRAM), next: xtPGD + 0x1000}
-	le.PutUint64(m.ram[xtCPU+8:], xtPGD)
-	m.mapPage(xtCode, xpteR|xpteX)
-	m.mapPage(xtCode+0x1000, xpteR|xpteX)
-	m.mapPage(xtData, xpteR|xpteW|xpteD)
-	m.mapPage(xtData+0x1000, xpteR|xpteW|xpteD)
-	m.mapPage(xtStack, xpteR|xpteW|xpteD)
-	return m
-}
-
-func (m *xmachine) mapPage(va, flags uint64) {
-	table := uint64(xtPGD)
-	for level := 3; level > 0; level-- {
-		at := table + (va>>(12+9*uint(level))&511)*8
-		pte := le.Uint64(m.ram[at:])
-		if pte == 0 {
-			pte = m.next>>12<<10 | xpteV
-			m.next += 0x1000
-			le.PutUint64(m.ram[at:], pte)
-		}
-		table = pte >> 10 << 12
-	}
-	phys := m.next
-	m.next += 0x1000
-	le.PutUint64(m.ram[table+(va>>12&511)*8:], phys>>12<<10|flags|xpteV|xpteU|xpteA)
-}
-
-func (m *xmachine) phys(va uint64) uint64 {
-	table := uint64(xtPGD)
-	for level := 3; level >= 0; level-- {
-		pte := le.Uint64(m.ram[table+(va>>(12+9*uint(level))&511)*8:])
-		table = pte >> 10 << 12
-	}
-	return table | va&0xfff
-}
+func newXMachine() *xmachine { return &xmachine{jittest.NewMachine(mmu.R | mmu.X)} }
 
 func (m *xmachine) code(b []byte) {
 	for i, v := range b {
-		m.ram[m.phys(xtCode+uint64(i))] = v
+		m.RAM[m.Phys(xtCode+uint64(i))] = v
 	}
 }
 
-type xstep struct {
-	event uint64
-	pc    uint64
-}
+type xstep = jittest.Step
 
 func xRunRef(ram []byte, slice uint64) []xstep {
-	mem := a64.NewInterpreter(ram, nil)
-	cpu := New(ram, mem)
+	cpu := New(ram, mmu.NewSpace(ram))
 	var steps []xstep
 	for len(steps) < 100000 {
 		le.PutUint64(ram[xtCPU+24:], slice)
 		ev := cpu.Run(xtCPU, xtRegs)
-		steps = append(steps, xstep{ev, le.Uint64(ram[xtRegs+xrRIP:])})
+		steps = append(steps, xstep{Event: ev, PC: le.Uint64(ram[xtRegs+xrRIP:])})
 		if ev != budget {
 			break
 		}
@@ -109,90 +54,17 @@ func xRunRef(ram []byte, slice uint64) []xstep {
 	return steps
 }
 
-type xjsGuest struct {
-	mem, view js.Value
-	ram       []byte
-	mirror    *a64.Mirror
-	jit       *wasmjit.JS
-}
+type xjsGuest = jittest.Guest
 
 var xtHot uint32 = 1
 
 func newXJSGuest(t testing.TB, image []byte) *xjsGuest {
-	g := &xjsGuest{ram: make([]byte, len(image))}
-	g.mem = js.Global().Get("WebAssembly").Get("Memory").New(map[string]any{"initial": len(image) >> 16})
-	g.view = js.Global().Get("Uint8Array").New(g.mem.Get("buffer"))
-	js.CopyBytesToJS(g.view, image)
-	g.mirror = a64.NewMirror(uint64(len(image))>>12, func(p uint64) {
-		js.CopyBytesToGo(g.ram[p<<12:][:4096], g.view.Call("subarray", p<<12, (p+1)<<12))
-	})
-	mem := a64.NewInterpreter(g.ram, nil)
-	mem.SetMirror(g.mirror)
-	mem.SetForeign(func(page []byte) bool { g.jit.Written(page); return false })
-	cpu := New(g.ram, mem)
-	jit, err := wasmjit.NewJS(g.mem, g.ram, g.mirror.Touch, NewWasmISA(cpu, g.mirror.Touch))
-	if err != nil {
-		t.Fatal(err)
-	}
-	jit.Hot = xtHot
-	g.jit = jit
+	g := jittest.NewGuest(image)
+	mem := mmu.NewSpace(g.RAM)
+	mem.Mirror = g.Mirror
+	mem.OnStore(func(_ uint64, page []byte) { g.JIT.Written(page) })
+	g.Start(t, NewWasmISA(New(g.RAM, mem), g.Mirror.Touch), xtHot)
 	return g
-}
-
-func (g *xjsGuest) call(f func() int) int {
-	g.mirror.Begin()
-	r := f()
-	for _, p := range g.mirror.Written {
-		js.CopyBytesToJS(g.view.Call("subarray", p<<12, (p+1)<<12), g.ram[p<<12:][:4096])
-	}
-	return r
-}
-
-func (g *xjsGuest) cpuRun() int {
-	for n := 0; ; n++ {
-		if n == 100000 {
-			panic(fmt.Sprintf("cpu_x64_run does not end: %+v", g.jit.Stats))
-		}
-		ev := g.jit.Run.Invoke(xtCPU, xtRegs).Int()
-		if ev >= 0 {
-			return ev
-		}
-		ev = g.call(func() int { return g.jit.Miss(xtCPU, xtRegs, ev) })
-		if ev >= 0 {
-			return ev
-		}
-	}
-}
-
-func (g *xjsGuest) put(at int, v uint64) {
-	var b [8]byte
-	le.PutUint64(b[:], v)
-	js.CopyBytesToJS(g.view.Call("subarray", at, at+8), b[:])
-}
-
-func (g *xjsGuest) get(at int) uint64 {
-	var b [8]byte
-	js.CopyBytesToGo(b[:], g.view.Call("subarray", at, at+8))
-	return le.Uint64(b[:])
-}
-
-func (g *xjsGuest) memory() []byte {
-	b := make([]byte, g.view.Get("length").Int())
-	js.CopyBytesToGo(b, g.view)
-	return b
-}
-
-func (g *xjsGuest) run(slice uint64) []xstep {
-	var steps []xstep
-	for len(steps) < 100000 {
-		g.put(xtCPU+24, slice)
-		ev := g.cpuRun()
-		steps = append(steps, xstep{uint64(ev), g.get(xtRegs + xrRIP)})
-		if ev != budget {
-			break
-		}
-	}
-	return steps
 }
 
 var xtTotal, xtInterpreted, xtCompares uint64
@@ -210,14 +82,14 @@ func xcompare(t *testing.T, name string, image []byte, slice uint64) *xjsGuest {
 	ref := bytes.Clone(image)
 	want := xRunRef(ref, slice)
 	g := newXJSGuest(t, image)
-	got := g.run(slice)
+	got := g.Run(slice, xrRIP, budget)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("%s: steps %v, want %v", name, got[:min(len(got), 6)], want[:min(len(want), 6)])
 		return g
 	}
-	mem := g.memory()
+	mem := g.Memory()
 	xtTotal += le.Uint64(mem[xtCPU+32:])
-	xtInterpreted += g.jit.Stats.Steps
+	xtInterpreted += g.JIT.Stats.Steps
 	for i := range 16 {
 		if a, b := le.Uint64(mem[xtRegs+8*i:]), le.Uint64(ref[xtRegs+8*i:]); a != b {
 			t.Errorf("%s: %s = %#x, want %#x", name, x86Regs[i], a, b)
@@ -895,17 +767,17 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 		if r.Intn(2) == 0 {
 			v = xtValues[r.Intn(len(xtValues))]
 		}
-		le.PutUint64(m.ram[xtRegs+8*i:], v)
+		le.PutUint64(m.RAM[xtRegs+8*i:], v)
 	}
-	le.PutUint64(m.ram[xtRegs+8*3:], xtData+0x800) // rbx
-	le.PutUint64(m.ram[xtRegs+8*12:], uint64(r.Intn(64)))
-	le.PutUint64(m.ram[xtRegs+8*4:], xtStack+0x800)
-	le.PutUint64(m.ram[xtRegs+xrRIP:], xtCode)
-	le.PutUint64(m.ram[xtRegs+xrFlags:], 0x202|uint64(r.Intn(1<<12))&xArith)
-	le.PutUint64(m.ram[xtRegs+xrFS:], xtData+0x400)
-	le.PutUint64(m.ram[xtRegs+xrXCR0:], 7)
-	le.PutUint32(m.ram[xtRegs+284:], 0x1f80) // MXCSR
-	r.Read(m.ram[xtRegs+xrYMM:][:512])
+	le.PutUint64(m.RAM[xtRegs+8*3:], xtData+0x800) // rbx
+	le.PutUint64(m.RAM[xtRegs+8*12:], uint64(r.Intn(64)))
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800)
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], xtCode)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202|uint64(r.Intn(1<<12))&xArith)
+	le.PutUint64(m.RAM[xtRegs+xrFS:], xtData+0x400)
+	le.PutUint64(m.RAM[xtRegs+xrXCR0:], 7)
+	le.PutUint32(m.RAM[xtRegs+284:], 0x1f80) // MXCSR
+	r.Read(m.RAM[xtRegs+xrYMM:][:512])
 	// XMM0 to XMM7 have numbers, single or double, in their lanes; MXCSR
 	// is now and then not the default, or has flags.
 	for k := range 8 {
@@ -918,21 +790,21 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 			}
 			switch {
 			case single:
-				le.PutUint32(m.ram[at:], math.Float32bits(float32(f)))
+				le.PutUint32(m.RAM[at:], math.Float32bits(float32(f)))
 			case e%2 == 0:
-				le.PutUint64(m.ram[at:], math.Float64bits(f))
+				le.PutUint64(m.RAM[at:], math.Float64bits(f))
 			}
 		}
 	}
 	switch r.Intn(10) {
 	case 0:
-		le.PutUint32(m.ram[xtRegs+284:], []uint32{0x9f80, 0x3f80, 0x1f00, 0x1f40, 0x5f80}[r.Intn(5)])
+		le.PutUint32(m.RAM[xtRegs+284:], []uint32{0x9f80, 0x3f80, 0x1f00, 0x1f40, 0x5f80}[r.Intn(5)])
 	case 1:
-		le.PutUint32(m.ram[xtRegs+284:], 0x1f80|uint32(r.Intn(64)))
+		le.PutUint32(m.RAM[xtRegs+284:], 0x1f80|uint32(r.Intn(64)))
 	}
-	r.Read(m.ram[m.phys(xtData):][:4096])
-	r.Read(m.ram[m.phys(xtData+0x1000):][:4096])
-	return m.ram
+	r.Read(m.RAM[m.Phys(xtData):][:4096])
+	r.Read(m.RAM[m.Phys(xtData+0x1000):][:4096])
+	return m.RAM
 }
 
 // TestWasmRandomSSE runs programs of SSE alone: its floating point, with
@@ -1036,32 +908,32 @@ var xtLoop = []byte{
 func TestWasmLoopX86(t *testing.T) {
 	m := newXMachine()
 	m.code(xtLoop)
-	le.PutUint64(m.ram[xtRegs+8*7:], 1000)
-	le.PutUint64(m.ram[xtRegs+8*4:], xtStack+0x800)
-	le.PutUint64(m.ram[xtRegs+xrRIP:], xtCode)
-	le.PutUint64(m.ram[xtRegs+xrFlags:], 0x202)
-	g := xcompare(t, "loop", m.ram, xtBudget)
-	if v := g.get(xtRegs); v != 332833500 {
+	le.PutUint64(m.RAM[xtRegs+8*7:], 1000)
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800)
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], xtCode)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202)
+	g := xcompare(t, "loop", m.RAM, xtBudget)
+	if v := g.Get(xtRegs); v != 332833500 {
 		t.Errorf("rax = %d, want 332833500", v)
 	}
-	xcompare(t, "loop in slices", m.ram, 97)
+	xcompare(t, "loop in slices", m.RAM, 97)
 }
 
 func BenchmarkWasmLoopX86(b *testing.B) {
 	m := newXMachine()
 	m.code(xtLoop)
-	le.PutUint64(m.ram[xtRegs+8*7:], 1_000_000)
-	le.PutUint64(m.ram[xtRegs+8*4:], xtStack+0x800)
-	le.PutUint64(m.ram[xtRegs+xrRIP:], xtCode)
-	le.PutUint64(m.ram[xtRegs+xrFlags:], 0x202)
+	le.PutUint64(m.RAM[xtRegs+8*7:], 1_000_000)
+	le.PutUint64(m.RAM[xtRegs+8*4:], xtStack+0x800)
+	le.PutUint64(m.RAM[xtRegs+xrRIP:], xtCode)
+	le.PutUint64(m.RAM[xtRegs+xrFlags:], 0x202)
 	b.Run("interpreter", func(b *testing.B) {
 		for range b.N {
-			xRunRef(bytes.Clone(m.ram), xtBudget)
+			xRunRef(bytes.Clone(m.RAM), xtBudget)
 		}
 	})
 	b.Run("wasm", func(b *testing.B) {
 		for range b.N {
-			newXJSGuest(b, m.ram).run(xtBudget)
+			newXJSGuest(b, m.RAM).Run(xtBudget, xrRIP, budget)
 		}
 	})
 }
