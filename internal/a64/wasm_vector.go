@@ -110,24 +110,37 @@ func (t *wtr) vshuffle(a, b uint32, lanes [16]byte) {
 func (t *wtr) vint(inst uint32) bool {
 	switch {
 	case inst>>24&1 != 0:
-		if inst>>10&1 == 0 || inst>>23&1 != 0 || inst>>19&15 == 0 {
+		switch {
+		case inst>>10&1 == 0:
+			return t.vbyElem(inst, false)
+		case inst>>23&1 != 0 || inst>>19&15 == 0:
 			return false
 		}
-		return t.vshift(inst)
+		return t.vshift(inst) || t.vshiftLanes(inst, false)
 	case inst>>21&1 != 0:
 		switch inst >> 10 & 3 {
+		case 0:
+			return t.vdiff(inst, false)
 		case 1, 3:
-			return t.vsame(inst)
+			return t.vsame(inst) || t.vsameLanes(inst, false)
 		case 2:
 			switch inst >> 17 & 15 {
 			case 0:
-				return t.vmisc(inst)
+				return t.vmisc(inst) || t.vmiscLanes(inst, false)
 			case 8:
 				return t.vacross(inst)
 			}
 		}
 		return false
-	case inst>>10&1 != 0, inst>>15&1 != 0:
+	case inst>>10&1 != 0:
+		switch {
+		case inst>>15&1 != 0:
+			return t.vextension(inst, false)
+		case inst>>21&7 == 0 && inst>>29&1 == 1:
+			return t.insElement(inst)
+		}
+		return false
+	case inst>>15&1 != 0:
 		return false
 	case inst>>29&1 != 0:
 		return t.vext(inst)
@@ -319,9 +332,40 @@ func (t *wtr) vmisc(inst uint32) bool {
 		case u == 1 && size == 0:
 			t.vget(n)
 			c.SIMD(w.V128Not)
+		case u == 1 && size == 1: // RBIT: each nibble reversed, from a table
+			var rev [16]byte
+			for k := range rev {
+				rev[k] = byte(bits.Reverse8(uint8(k)) >> 4)
+			}
+			x := t.vtmp(0)
+			t.vget(n)
+			c.LocalSet(x)
+			c.V128Const(rev)
+			c.LocalGet(x)
+			c.V128Const(bytes16(15))
+			c.SIMD(w.V128And)
+			c.SIMD(sSwizzle)
+			c.I32Const(4)
+			c.SIMD(sShl[0])
+			c.V128Const(rev)
+			c.LocalGet(x)
+			c.I32Const(4)
+			c.SIMD(sShrU[0])
+			c.SIMD(sSwizzle)
+			c.SIMD(w.V128Or)
 		default:
 			return false
 		}
+	case 0x13: // SHLL: widened, shifted by the size
+		if u == 0 || size == 3 {
+			return false
+		}
+		t.vget(n)
+		c.SIMD(sExtend[size+1] + q + 2)
+		c.I32Const(int32(eb * 8))
+		c.SIMD(sShl[size+1])
+		t.vput(d, 1)
+		return true
 	case 0x08, 0x09, 0x0a, 0x0b: // the comparisons with zero, ABS, NEG
 		if size == 3 && q == 0 || op == 0x0a && u == 1 {
 			return false

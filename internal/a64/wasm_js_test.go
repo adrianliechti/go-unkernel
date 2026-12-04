@@ -324,7 +324,49 @@ func aluWord(r *rand.Rand) uint32 {
 func anyALUWord(r *rand.Rand) uint32 {
 	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
 	fr := func() uint32 { return uint32(r.Intn(8)) } // the registers of wtFloats
-	switch r.Intn(29) {
+	switch r.Intn(36) {
+	case 29: // AdvSIMD three same of integers, element by element; of scalars
+		if r.Intn(2) == 0 {
+			return 0x5e200400 | r.Uint32()&0x20df03ff | pick(0x01, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x11, 0x16)<<11
+		}
+		return 0x0e200400 | r.Uint32()&0x60df03ff | pick(0x00, 0x01, 0x02, 0x04, 0x05, 0x08, 0x09, 0x0a, 0x0b, 0x0f, 0x12, 0x13, 0x16)<<11
+	case 30: // AdvSIMD two-register miscellaneous, element by element; of scalars
+		if r.Intn(2) == 0 {
+			return 0x5e200800 | r.Uint32()&0x20c003ff | pick(3, 7, 8, 9, 10, 11, 0x12, 0x14)<<12
+		}
+		return 0x0e200800 | r.Uint32()&0x60c003ff | pick(2, 3, 4, 5, 6, 7, 0x12, 0x13, 0x14)<<12
+	case 31: // AdvSIMD three different; of scalars
+		if r.Intn(4) == 0 {
+			return 0x5e200000 | r.Uint32()&0x00df03ff | pick(9, 11, 13)<<12
+		}
+		return 0x0e200000 | r.Uint32()&0x60df03ff | uint32(r.Intn(14))<<12
+	case 32: // AdvSIMD by element; of scalars
+		if r.Intn(4) == 0 {
+			return 0x5f000000 | r.Uint32()&0x20fff3ff | pick(3, 7, 11, 12, 13, 15)<<12
+		}
+		return 0x0f000000 | r.Uint32()&0x60fff3ff | pick(0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 15)<<12
+	case 33: // AdvSIMD shift by immediate, all of them; of scalars
+		op := pick(0, 2, 4, 6, 8, 0x0a, 0x0c, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x14)
+		if r.Intn(3) == 0 {
+			return 0x5f000400 | r.Uint32()&0x207f03ff | uint32(1+r.Intn(15))<<19 | op<<11
+		}
+		return 0x0f000400 | r.Uint32()&0x607f03ff | uint32(1+r.Intn(15))<<19 | op<<11
+	case 34: // INS (element), DUP (element) of a scalar
+		if r.Intn(2) == 0 {
+			return 0x6e000400 | r.Uint32()&0x001f7bff
+		}
+		return 0x5e000400 | r.Uint32()&0x001f03ff
+	case 35: // RBIT, CLZ, CLS; SQRDMLAH, SQRDMLSH, SDOT, UDOT; PMUL, PMULL
+		switch r.Intn(4) {
+		case 0:
+			return 0x2e605800 | r.Uint32()&0x400003ff | uint32(r.Intn(2))<<29 | uint32(r.Intn(2))<<22 | 4<<12&^(1<<14)
+		case 1:
+			return 0x0e008400 | r.Uint32()&0x60df03ff | pick(0, 1, 2)<<11
+		case 2:
+			return 0x0e20e000 | r.Uint32()&0x40df03ff
+		}
+		return 0x2e209c00 | r.Uint32()&0x401f03ff
+
 	case 26: // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
 		return 0x1e200800 | uint32(r.Intn(2))<<22 | fr()<<16 | uint32(r.Intn(9))<<12 | fr()<<5 | r.Uint32()&31
 	case 27: // FABS, FNEG, FSQRT, FCVT, FRINT; FCMP, FCCMP, FCSEL, FMOV
@@ -515,6 +557,17 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 	for i := range 512 {
 		m.ram[wtRegs+regV+i] = byte(r.Intn(256))
 	}
+	// V8 to V11 have the edges of saturation, a byte to a half.
+	for v := 8; v < 12; v++ {
+		for h := range 2 {
+			at := wtRegs + regV + 16*v + 8*h
+			if b := []int{0, 0x7f, 0x80, 0xff, -1}[r.Intn(5)]; b >= 0 {
+				for k := range 8 {
+					m.ram[at+k] = byte(b)
+				}
+			}
+		}
+	}
 	// V0 to V7 have numbers of single or double precision, and now and
 	// then FPCR is not the default and FPSR has flags.
 	for v := range 8 {
@@ -599,6 +652,26 @@ func TestWasmRandomFloat(t *testing.T) {
 		var words []uint32
 		for len(words) < 30 {
 			if w := anyALUWord(r); w>>24&0x5f == 0x1e && legal(w) {
+				words = append(words, w)
+			}
+		}
+		compare(t, fmt.Sprintf("program %d %08x", n, words), randomImage(r, words), wtBudget)
+		if t.Failed() {
+			return
+		}
+	}
+	t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
+}
+
+// TestWasmRandomVector runs programs of AdvSIMD, of vectors and scalars,
+// with the edges of saturation in V8 to V11.
+func TestWasmRandomVector(t *testing.T) {
+	r := rand.New(rand.NewSource(6))
+	total, interpreted := wtTotal, wtInterpreted
+	for n := range 3000 {
+		var words []uint32
+		for len(words) < 30 {
+			if w := anyALUWord(r); w>>25&7 == 7 && w>>24&0x5f != 0x1e && legal(w) {
 				words = append(words, w)
 			}
 		}

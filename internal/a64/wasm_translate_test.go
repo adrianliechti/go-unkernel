@@ -56,3 +56,34 @@ func BenchmarkTranslateWasm(b *testing.B) {
 	}
 	b.ReportMetric(float64(insts)/float64(b.N), "insts/block")
 }
+
+// TestWasmTakesOnlyLegal translates random words: the translator must take
+// only what the interpreter takes, else it would run what is undefined.
+// Without memory, an access panics in the interpreter, which took it then.
+func TestWasmTakesOnlyLegal(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	page := make([]byte, 4096)
+	takes := func(w uint32) (ok bool) {
+		defer func() {
+			if recover() != nil {
+				ok = true
+			}
+		}()
+		var regs registers
+		s := &Interpreter{isa: SupportedISA, monitor: noPage, r: &regs}
+		return s.execute(w)
+	}
+	bad := 0
+	for range 2000000 {
+		w := r.Uint32()
+		if r.Intn(2) == 0 {
+			w = w&0x9fffffff | 0x0e000000 // AdvSIMD, more often
+		}
+		le.PutUint32(page, w)
+		if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n > 0 && !takes(w) {
+			if bad++; bad < 20 {
+				t.Errorf("%08x: translated, but the interpreter does not take it", w)
+			}
+		}
+	}
+}
