@@ -304,8 +304,11 @@ func TestDiskDiscardAndWriteZeroes(t *testing.T) {
 		}
 		return b
 	}
-	if status := submit(0, blkDiscard, 1<<20, 1<<20); status != 0 || !m.disks[0].unsynced.Load() {
+	if status := submit(0, blkDiscard, 1<<20, 1<<20); status != 0 {
 		t.Fatalf("discard returned %d", status)
+	}
+	if punched := !m.disks[0].noPunch.Load(); m.disks[0].unsynced.Load() != punched {
+		t.Fatalf("a discard that freed space (%t) left the disk to flush (%t)", punched, m.disks[0].unsynced.Load())
 	}
 	if got := stored(1<<20, 1<<20); canPunch && !m.disks[0].noPunch.Load() && !bytes.Equal(got, make([]byte, 1<<20)) {
 		t.Fatal("a discard that the file system took left data")
