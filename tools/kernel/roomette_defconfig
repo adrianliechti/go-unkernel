@@ -101,8 +101,9 @@ CONFIG_BLK_DEV_LOOP=y
 CONFIG_BLK_DEV_LOOP_MIN_COUNT=0
 CONFIG_BLK_DEV_KWBLK=y
 CONFIG_NETDEVICES=y
-# a throwaway interface (ip link add type dummy)
+# a throwaway interface (ip link add type dummy); none at boot
 CONFIG_DUMMY=y
+CONFIG_DUMMY_NUMDUMMIES=0
 # /dev/net/tun: openvpn, wireguard-go, tailscale
 CONFIG_TUN=y
 # a link into a network namespace (containers, ip netns)
