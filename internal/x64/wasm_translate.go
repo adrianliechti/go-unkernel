@@ -99,7 +99,9 @@ func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
 	t := xwtrs.Get().(*xwtr)
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
-	*t = xwtr{Block: t.Block, at: t.at[:0], cpu: cpu, page: page, off: off, em: t.em}
+	t.lane, t.fk, t.fn, t.fdirty = nil, 0, 0, false
+	t.cpu, t.page, t.off, t.at, t.k, t.fill = cpu, page, off, t.at[:0], 0, 0
+	t.follow, t.end = 0, 0
 	if t.em == nil {
 		t.em = &wasmfp.Emitter{C: &t.C, Temp: t.Tmp, Bail: t.bail, Inexact: t.precision, Denormal: true}
 	}
@@ -781,10 +783,10 @@ func (t *xwtr) dispatch() (ok, end bool) {
 	hs := xHandlers(t.inst.Op)
 	for k, h := range hs {
 		if k+1 == len(hs) {
-			return h(t)
+			return h.translate(t)
 		}
 		s := t.save()
-		if ok, end = h(t); ok {
+		if ok, end = h.translate(t); ok {
 			return ok, end
 		}
 		t.restore(s)

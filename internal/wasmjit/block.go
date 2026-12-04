@@ -25,9 +25,11 @@ type Block struct {
 
 	// Reg has 1 + the local of each guest register, 0 if it has none.
 	// Dirty are the registers that the block changes, and Used, in a loop,
-	// those that it reads, which the loop loads before it starts.
+	// those that it reads, which the loop loads before it starts. regs has
+	// the registers in the order that they got their locals, for Restore.
 	Reg         [32]uint32
 	Dirty, Used uint32
+	regs        []uint8
 
 	// A block that branches back to its start is a loop of WebAssembly,
 	// which keeps the registers and the flags in locals from one time
@@ -102,11 +104,14 @@ type Flags interface {
 func (b *Block) Reset() {
 	b.C.Truncate(0, 0)
 	b.C.Grow(4096)
-	*b = Block{
-		C: b.C, Locals: b.Locals[:0], Arch: b.Arch, Flags: b.Flags,
-		nAt: b.nAt[:0], refunds: b.refunds[:0],
-		il: b.il[:0], jl: b.jl[:0], fl: [2][]uint32{b.fl[0][:0], b.fl[1][:0]}, vs: b.vs[:0],
-	}
+	b.Locals = b.Locals[:0]
+	b.Reg, b.Dirty, b.Used, b.regs = [32]uint32{}, 0, 0, b.regs[:0]
+	b.Loop, b.SelfLoop, b.nAt = false, false, b.nAt[:0]
+	b.Targets = nil // the caller of Finish keeps them
+	b.fkinds, b.packed, b.refunds = 0, false, b.refunds[:0]
+	b.vl, b.vs, b.il, b.jl = [8]uint32{}, b.vs[:0], b.il[:0], b.jl[:0]
+	b.fl[0], b.fl[1] = b.fl[0][:0], b.fl[1][:0]
+	b.ResetTmp()
 }
 
 // Local is a new local of type ty.
@@ -188,15 +193,14 @@ func (b *Block) Get(n int) {
 	if b.Loop {
 		// The block's start loads it.
 		if b.Reg[n] == 0 {
-			b.Reg[n] = b.Local(w.I64) + 1
+			b.regLocal(n)
 		}
 		b.Used |= 1 << n
 		c.LocalGet(b.Reg[n] - 1)
 		return
 	}
 	if b.Reg[n] == 0 {
-		l := b.Local(w.I64)
-		b.Reg[n] = l + 1
+		l := b.regLocal(n)
 		c.LocalGet(LRegs)
 		c.Mem(w.I64Load, 0, 3, b.Arch.RegOff[n])
 		c.LocalTee(l)
@@ -205,10 +209,18 @@ func (b *Block) Get(n int) {
 	c.LocalGet(b.Reg[n] - 1)
 }
 
+// regLocal gives guest register n its local.
+func (b *Block) regLocal(n int) uint32 {
+	l := b.Local(w.I64)
+	b.Reg[n] = l + 1
+	b.regs = append(b.regs, uint8(n))
+	return l
+}
+
 // Set pops a value into guest register n.
 func (b *Block) Set(n int) {
 	if b.Reg[n] == 0 {
-		b.Reg[n] = b.Local(w.I64) + 1
+		b.regLocal(n)
 	}
 	b.C.LocalSet(b.Reg[n] - 1)
 	b.Dirty |= 1 << n
@@ -217,17 +229,21 @@ func (b *Block) Set(n int) {
 // A Snap is what a Block knew before an instruction, to forget what it
 // began of one that the translator then could not translate.
 type Snap struct {
-	reg                              [32]uint32
-	dirty, used, fkinds              uint32
-	code, depth, targets, refundsLen int
+	dirty, used, fkinds                    uint32
+	regs, code, depth, targets, refundsLen int
 }
 
 func (b *Block) Save() Snap {
-	return Snap{b.Reg, b.Dirty, b.Used, b.fkinds, b.C.Len(), b.C.Depth(), len(b.Targets), len(b.refunds)}
+	return Snap{b.Dirty, b.Used, b.fkinds, len(b.regs), b.C.Len(), b.C.Depth(), len(b.Targets), len(b.refunds)}
 }
 
 func (b *Block) Restore(s Snap) {
-	b.Reg, b.Dirty, b.Used, b.fkinds = s.reg, s.dirty, s.used, s.fkinds
+	// The registers that got a local since have none again.
+	for _, n := range b.regs[s.regs:] {
+		b.Reg[n] = 0
+	}
+	b.regs = b.regs[:s.regs]
+	b.Dirty, b.Used, b.fkinds = s.dirty, s.used, s.fkinds
 	b.C.Truncate(s.code, s.depth)
 	b.Targets, b.refunds = b.Targets[:s.targets], b.refunds[:s.refundsLen]
 }
@@ -267,8 +283,8 @@ func (b *Block) Begin(off int64, tmp uint32) {
 	c.Mem(w.I64Store, 1, 3, BudgetAt)
 }
 
-// Again branches to the start of a loop: from inside depth blocks of the
-// instruction's own.
+// Again branches to the start of the loop that the block is, for another
+// time round.
 func (b *Block) Again() { b.C.Br(uint32(b.C.Depth() - 3)) }
 
 // leave sets what the exit leaves and branches to the block's last code.

@@ -92,7 +92,9 @@ func newWtr(page []byte, off uint64, isa uint64, fill uint32) *wtr {
 	t := wtrs.Get().(*wtr)
 	t.Arch, t.Flags = wArch, t
 	t.Reset()
-	*t = wtr{Block: t.Block, addr: append(t.addr[:0], int64(off)), page: page, off: off, isa: isa, fill: fill, follow: -1}
+	t.fk, t.fw, t.fdirty, t.half = 0, 0, false, false
+	t.page, t.off, t.i, t.fill, t.isa = page, off, 0, fill, isa
+	t.addr, t.follow, t.end = append(t.addr[:0], int64(off)), -1, 0
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
 		*l = t.Local(w.I64)
 	}

@@ -121,8 +121,11 @@ type Stats struct {
 	Flushes, FullFlushes, Spaces                                                    uint64
 	// With Timed, milliseconds in Miss; in it in making modules and
 	// having the host compile them, in the interpreter, and in looking at
-	// pages.
+	// pages. Of making modules: in the architecture's translator
+	// (BlocksMS), in the module's bytes (ModuleMS) and in telling the
+	// runtime of the blocks (PutMS).
 	MissMS, TranslateMS, LoadMS, InterpMS, PageMS float64
+	BlocksMS, ModuleMS, PutMS                     float64
 	// Untranslated counts the interpreter's runs by the first four bytes
 	// of the instruction it started at, where that is one the translator
 	// does not take.
@@ -512,7 +515,9 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 		if pg.blocks[uint16(off)] != nil {
 			continue
 		}
+		began := j.now()
 		f, n, targets := j.isa.Translate(pg.was, off)
+		j.since(began, &j.Stats.BlocksMS)
 		b := &wblock{n: n, span: f.Span}
 		pg.blocks[uint16(off)] = b
 		if n == 0 {
@@ -545,10 +550,14 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 	}
 	base := j.next
 	j.next += len(funcs)
+	began := j.now()
 	mod := Module(funcs, j.isa.Align())
+	j.since(began, &j.Stats.ModuleMS)
 	loading := j.now()
 	j.host.Load(mod, base, len(funcs))
 	j.since(loading, &j.Stats.LoadMS)
+	began = j.now()
+	defer func() { j.since(began, &j.Stats.PutMS) }()
 	j.Stats.Modules++
 	j.Stats.Blocks += uint64(len(funcs))
 	for k, b := range made {

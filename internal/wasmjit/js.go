@@ -42,6 +42,10 @@ type jsHost struct {
 	loader, load js.Value
 	stage        js.Value // the loader's array of a module's bytes
 	staged       int      // its length
+	// fns are the runtime's functions that Call has called, by name: a
+	// name is a string of JavaScript made anew each time it is looked up.
+	fns  map[string]js.Value
+	args []any
 }
 
 // loaderJS makes the loader: stage(n) is an array of at least n bytes,
@@ -100,11 +104,20 @@ func (h *jsHost) Load(module []byte, base, n int) {
 }
 
 func (h *jsHost) Call(name string, args ...uint32) {
-	a := make([]any, len(args))
-	for i, v := range args {
-		a[i] = int32(v)
+	f, ok := h.fns[name]
+	if !ok {
+		if h.fns == nil {
+			h.fns = map[string]js.Value{}
+		}
+		f = h.rt.Get(name)
+		h.fns[name] = f
 	}
-	h.rt.Call(name, a...)
+	a := h.args[:0]
+	for _, v := range args {
+		a = append(a, int32(v))
+	}
+	h.args = a
+	f.Invoke(a...)
 }
 
 func (h *jsHost) Monitor() uint64 {
