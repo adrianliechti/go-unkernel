@@ -380,7 +380,10 @@ func Run(parent context.Context, c Config) error {
 		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}}, nil
 	}
 	if cpus > 1 {
-		others = newSiblings(mem, ctx.Done())
+		if others, err = newSiblings(mem, ctx.Done()); err != nil {
+			return err
+		}
+		defer others.close()
 		serialX64 = runtime.GOARCH == "arm64"
 	}
 	// guest runs the user code of a CPU's task: when it is the CPU's turn,

@@ -1,67 +1,22 @@
 // Check a bundle, that its memory has addresses of as many bits as it should,
 // and that it is for one CPU or for several: node verify.mjs roomette.wasm 64 several
 import { readFileSync } from "node:fs";
+import { forEngine, memory } from "./memory.mjs";
 
 const bytes = readFileSync(process.argv[2]);
-const wasm = new WebAssembly.Module(bytes);
-
-// memoryFlags reads the limits of the memory that the module imports: 2 if
-// instances share it, 4 if its addresses have 64 bits.
-function memoryFlags(b) {
-    let p = 8;
-    const uleb = () => {
-        let v = 0, shift = 1, byte;
-        do {
-            byte = b[p++];
-            v += (byte & 127) * shift;
-            shift *= 128;
-        } while (byte & 128);
-        return v;
-    };
-    const name = () => {
-        const length = uleb();
-        p += length;
-    };
-    const limits = () => {
-        const flags = b[p++];
-        uleb();
-        if (flags & 1) uleb();
-        return flags;
-    };
-    while (p < b.length) {
-        const id = b[p++], end = uleb() + p;
-        if (id !== 2) {
-            p = end;
-            continue;
-        }
-        for (let n = uleb(); n > 0; n--) {
-            name();
-            name();
-            const kind = b[p++];
-            if (kind === 0 || kind === 4) {
-                if (kind === 4) p++;
-                uleb();
-            } else if (kind === 1) {
-                p++;
-                limits();
-            } else if (kind === 2) {
-                return limits();
-            } else if (kind === 3) {
-                p += 2;
-            } else {
-                throw new Error(`unknown kind of import ${kind}`);
-            }
-        }
-        break;
-    }
-    throw new Error("the kernel imports no memory");
-}
-const flags = memoryFlags(bytes), bits = flags & 4 ? 64 : 32, several = process.argv[4] === "several";
+const wasm = new WebAssembly.Module(forEngine(bytes));
+const { flags, most } = memory(bytes), bits = flags & 4 ? 64 : 32, several = process.argv[4] === "several";
 if (!["one", "several"].includes(process.argv[4])) {
     throw new Error("for how many CPUs: one or several");
 }
 if (bits !== Number(process.argv[3])) {
     throw new Error(`a memory with addresses of ${bits} bits, not of ${process.argv[3]}`);
+}
+// The most memory that the kernel declares is the most that a guest gets:
+// 128 GiB with 64-bit addresses (Roomette's MaxMemory), which is what the
+// kernel is linked for, and 4 GiB with addresses of 32 bits.
+if (most !== (bits === 64 ? 128 : 4) << 14) {
+    throw new Error(`a memory of at most ${most / (1 << 14)} GiB`);
 }
 // A kernel for several CPUs has a memory that its instances share, one per CPU.
 if (!!(flags & 2) !== several) {

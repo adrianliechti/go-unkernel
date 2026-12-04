@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/roomette/internal/a64"
+	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -127,7 +128,12 @@ type siblings struct {
 	// that stores into the page tells the others only if it changed
 	// some of those. A bit that is set stays.
 	code []atomic.Uint64
-	done <-chan struct{} // closed when the guest ends
+	// words is what pages and code are in: memory of the host's that
+	// costs nothing until it is written, which most of it never is, and
+	// that is none of the Go heap's, whose collector would take it for
+	// memory in use.
+	words []byte
+	done  <-chan struct{} // closed when the guest ends
 	// lone is held by the CPU that runs alone (alone), and by one that
 	// joins; alone says that one waits to.
 	lone  sync.Mutex
@@ -174,11 +180,26 @@ const (
 	patientStores = 1024
 )
 
-func newSiblings(ram []byte, done <-chan struct{}) *siblings {
-	s := &siblings{base: uintptr(unsafe.Pointer(&ram[0])), ram: ram, pages: make([]atomic.Uint64, len(ram)>>12), code: make([]atomic.Uint64, len(ram)>>12), done: done}
+func newSiblings(ram []byte, done <-chan struct{}) (*siblings, error) {
+	pages := len(ram) >> 12
+	words, err := host.Reserve(uint64(16*pages+1<<16-1) &^ (1<<16 - 1))
+	if err == nil {
+		if err = host.Commit(words); err != nil {
+			host.Release(words)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("guest CPUs: %w", err)
+	}
+	word := func(i int) *atomic.Uint64 { return (*atomic.Uint64)(unsafe.Pointer(&words[8*i])) }
+	s := &siblings{base: uintptr(unsafe.Pointer(&ram[0])), ram: ram, words: words, done: done,
+		pages: unsafe.Slice(word(0), pages), code: unsafe.Slice(word(pages), pages)}
 	s.cpus.Store(&[]*native{})
-	return s
+	return s, nil
 }
+
+// close gives back what newSiblings took, once no CPU runs any more.
+func (s *siblings) close() { host.Release(s.words) }
 
 func (s *siblings) index(page []byte) uint32 {
 	return uint32((uintptr(unsafe.Pointer(&page[0])) - s.base) >> 12)

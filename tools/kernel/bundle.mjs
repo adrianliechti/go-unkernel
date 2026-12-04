@@ -1,6 +1,7 @@
 // Append the boot files to the freshly linked kernel as Wasm custom sections:
 // node bundle.mjs vmlinux.wasm roomette.wasm
 import { readFileSync, writeFileSync } from "node:fs";
+import { forEngine } from "./memory.mjs";
 
 function uleb(value) {
     const bytes = [];
@@ -13,7 +14,7 @@ function uleb(value) {
 }
 
 const kernel = readFileSync(process.argv[2]);
-const module = new WebAssembly.Module(kernel);
+const module = new WebAssembly.Module(forEngine(kernel));
 const parts = [kernel];
 const files = [
     ["roomette.guest_arches", Buffer.from("arm64 amd64")],

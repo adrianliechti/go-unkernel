@@ -63,7 +63,7 @@ hello from Linux 7.3.7+ aarch64
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
-| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 16 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 128 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. The kernel touches about 1.5 % of them when it boots, for its record of every page: 2 GiB and a second for a guest of 128 GiB. |
 | `CPUs` | How many CPUs the guest has, from 1 to 16. 0 means 1. Each one is a thread of the host, and guest programs run on all of them at once. See [the limitations](#limitations) for what takes turns instead. |
 
 There are three places to hook into the boot:
@@ -223,6 +223,7 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 ## Limitations
 
 - macOS on ARM64 and Linux on x86-64 are tested. Linux on ARM64 passes its tests inside a guest, where it boots a guest of its own. The Windows builds and macOS on x86-64 compile but have never run.
+- On Windows all of a guest's memory counts against what the system can commit from the moment the guest starts, touched or not, so a guest cannot have more memory than the host has in RAM and page file together.
 - With one CPU, the default, all guest threads share it. With several (`Config.CPUs`), guest code runs on all of them at once, with three exceptions that take turns instead: x86-64 code on ARM64 hosts, whose processors order the memory accesses of several cores less strictly than x86-64 code may assume; a guest that runs on the interpreters alone (`ROOMETTE_NATIVE=0`); and a build with Go's race detector. Atomic operations on 16 bytes, or on operands that are misaligned or span two pages, stop the other CPUs for one instruction. On ARM64 hosts a guest with several CPUs runs every LOCK-prefixed x86-64 instruction in the interpreter. A thread that writes code into a page while threads on other CPUs run code from the same page, as a JIT compiler's may, stores through the interpreter, far slower than translated code does, and leaves the others alone unless it changes code of theirs. If it keeps storing, it stores freely after a while and their code from that page runs slower instead: each block is compared with the page before each run, and no block leads straight to another.
 - A Java virtual machine, which compiles while it runs, is the slowest workload: its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
 - x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.

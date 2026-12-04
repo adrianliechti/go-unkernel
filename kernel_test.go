@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -110,10 +111,17 @@ func TestGuestMemory(t *testing.T) {
 		t.Skip("guest boot")
 	}
 	const script = "#!/bin/busybox sh\n/bin/busybox mount -t proc proc /proc\n/bin/busybox grep MemTotal /proc/meminfo\nexec /bin/busybox poweroff -f\n"
+	// The most memory takes 2 GiB of the host's, for the kernel's record
+	// of its pages. Windows counts all of a guest's memory as taken from
+	// the start, and has less to give than the most.
+	most := int64(MaxMemory)
+	if runtime.GOOS == "windows" {
+		most = 16 << 30
+	}
 	for _, c := range []struct {
 		kernel []byte
 		size   int64
-	}{{Bundle, MinMemory}, {Bundle, Max32Memory}, {Bundle, Max32Memory + 64<<10}, {Bundle, MaxMemory}, {Bundle32, MinMemory}, {Bundle32, Max32Memory}} {
+	}{{Bundle, MinMemory}, {Bundle, Max32Memory}, {Bundle, Max32Memory + 64<<10}, {Bundle, most}, {Bundle32, MinMemory}, {Bundle32, Max32Memory}} {
 		size := c.size
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		var console bytes.Buffer

@@ -58,7 +58,7 @@ const MaxCPUs = 16
 // (Bundle32) it reaches Max32Memory.
 const (
 	MinMemory     = 64 << 20
-	MaxMemory     = 16 << 30
+	MaxMemory     = 128 << 30
 	Max32Memory   = 4 << 30
 	DefaultMemory = 3 << 30
 )
