@@ -89,6 +89,9 @@ type CPU struct {
 	// What Watch names.
 	foreign func(page []byte) bool
 	noted   func(page []byte)
+	closed  func()
+	settled func()
+	wrote   bool // the instruction that runs stored: settled is to hear
 	// shared says that the guest has other CPUs, which run on its memory
 	// at the same time (Share), and lock is what an atomic instruction
 	// that runs then reads and writes of memory.
@@ -261,12 +264,17 @@ func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(pag
 // of them keeps code from takes no store of another's translated code that
 // the one does not hear of.
 
-// Watch names the function that reports whether another CPU's translator
-// has code from a page, so that a store to it is the interpreter's to
-// make, and the function that hears of each page which this translator
-// starts to keep code from.
-func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte)) {
-	c.foreign, c.noted = foreign, noted
+// Watch names the function that hears of each page which translated code
+// is about to get an entry to store through, and reports whether the store
+// is the interpreter's to make instead; the function that hears of each
+// page which this translator is about to keep code from as it is, or to
+// run the code again that it kept while others stored into the page; the
+// one that hears when the translator has no entry left to store through;
+// and the one that hears after each instruction of the interpreter that
+// stored. While one of them but the third runs, Stored and Shut may be
+// called.
+func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte), closed, settled func()) {
+	c.foreign, c.noted, c.closed, c.settled = foreign, noted, closed, settled
 }
 
 // Shut makes translated code store into a page through the translator
@@ -358,6 +366,11 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 				c.detail |= uint64(b) << (8 * i)
 			}
 		}
+		if c.wrote {
+			if c.wrote = false; c.settled != nil {
+				c.settled()
+			}
+		}
 		switch c.event {
 		case running, syscall, breakpoint:
 			taken := c.next != c.r.rip+uint64(d.inst.Len)
@@ -386,8 +399,11 @@ func (c *CPU) page(va uint64, access uint32) []byte {
 	p := c.mem.UserPage(va, access)
 	if p == nil {
 		c.event, c.addr, c.access = fault, va, access
-	} else if access == 1 && c.eng != nil {
-		c.eng.stored(p)
+	} else if access == 1 {
+		if c.eng != nil {
+			c.eng.stored(p)
+		}
+		c.wrote = true
 	}
 	return p
 }

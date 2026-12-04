@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,41 @@ exec $B poweroff -f
 			if err != nil || !strings.Contains(out, want) {
 				t.Fatalf("%d CPUs: no %q: %v\n%s", cpus, want, err, out)
 			}
+		}
+	}
+}
+
+// Programs of several threads (testdata/threads.c) on a guest's CPUs: what
+// they do with atomic instructions, with locks and with code that one
+// thread writes while the others run it comes out as on one CPU.
+func TestGuestThreads(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+for i in 1 2 3; do
+	for p in arm64 arm64-lse amd64; do /threads-$p || echo "FAILED $p: $?"; done
+done
+/threads-arm64 9 || echo "FAILED 9 threads: $?"
+/threads-amd64 9 || echo "FAILED 9 threads: $?"
+echo THREADS-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "arm64-lse", "amd64"} {
+		elf, err := os.ReadFile("testdata/threads-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["threads-"+name] = elf
+	}
+	for _, cpus := range []int{1, 2, 4, MaxCPUs} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		cancel()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		if err != nil || strings.Count(out, "threads ok\n") != 11 || strings.Contains(out, "FAIL") || !strings.Contains(out, "THREADS-DONE") {
+			t.Fatalf("%d CPUs: %v\n%s", cpus, err, out)
 		}
 	}
 }

@@ -315,8 +315,10 @@ type Engine struct {
 	// a store to it is the interpreter's to make.
 	foreign func(page []byte) bool
 	// noted hears of each page that the engine starts to keep code from,
-	// and said of each that the guest says has new code (Watch).
+	// said of each that the guest says has new code, and closed that no
+	// entry to store through is left (Watch).
 	noted, said func(page []byte)
+	closed      func()
 	// shared says that other CPUs of the guest run on its memory at the
 	// same time (Share).
 	shared bool
@@ -402,6 +404,9 @@ func (e *Engine) forget() {
 		e.st.tlb[i] = tlbEntry{rtag: noPage, wtag: noPage}
 	}
 	e.tlbUsed = e.tlbUsed[:0]
+	if e.closed != nil {
+		e.closed()
+	}
 }
 
 // SetPGD switches to another address space.
@@ -498,13 +503,15 @@ func (e *Engine) xput(vpn, ppn uint64) {
 // notePage starts to track a physical page as code. Guest stores must not
 // reach it unseen, so no write entry may stay.
 func (e *Engine) notePage(ppn uint64) *page {
-	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
-	e.pages[ppn] = pg
-	at := uint64(e.ramBase) + e.PhysBase + ppn<<12 // where the host has it
-	e.shut(at)
+	// The others first, and then what the page has: they may store
+	// into it until they have heard.
 	if e.noted != nil {
 		e.noted(e.PageBytes(ppn))
 	}
+	at := uint64(e.ramBase) + e.PhysBase + ppn<<12 // where the host has it
+	e.shut(at)
+	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
+	e.pages[ppn] = pg
 	return pg
 }
 
@@ -529,10 +536,21 @@ func (e *Engine) shut(at uint64) {
 // host's. It is for an engine without blocks yet.
 func (e *Engine) Share() { e.shared = true }
 
-// Watch names the function that hears of each page which the engine starts
-// to keep code from, and the one that hears of each page which the guest
-// says has new code (IC IVAU): that is for all of the guest's CPUs.
-func (e *Engine) Watch(noted, said func(page []byte)) { e.noted, e.said = noted, said }
+// Watch names the function that hears of each page which the engine is
+// about to keep code from as it is, or to run the code again that it kept
+// while others stored into the page; the one that hears of each page which
+// the guest says has new code (IC IVAU), which is for all of the guest's
+// CPUs; and the one that hears when the engine has no entry left to store
+// through. While one of the first two runs, Stored and Shut may be called.
+func (e *Engine) Watch(noted, said func(page []byte), closed func()) {
+	e.noted, e.said, e.closed = noted, said, closed
+}
+
+// SetForeign names the function that hears of each page which translated
+// code is about to get an entry to store through, and reports whether the
+// store is the interpreter's to make instead. While it runs, Stored and
+// Shut may be called.
+func (e *Engine) SetForeign(f func(page []byte) bool) { e.foreign = f }
 
 // Stored tells the engine of a store into a page that did not go through
 // it, and reports whether it has code from that page.
@@ -677,6 +695,11 @@ func (e *Engine) find(pc uint64) *block {
 	pg := e.pages[ppn]
 	if pg != nil && fresh {
 		e.Stats.Sums++
+		if pg.loose && e.noted != nil {
+			// Whoever else stores into it is to say so again, before
+			// the page is looked at.
+			e.noted(e.PageBytes(ppn))
+		}
 		// The kernel may have given the page other contents since, or
 		// the guest, if the page is loose.
 		if now := e.PageBytes(ppn); !bytes.Equal(now, pg.was) {

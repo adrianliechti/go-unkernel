@@ -337,12 +337,14 @@ func Run(parent context.Context, c Config) error {
 	// Every Linux task has a stack of compiled code of its own, and all
 	// those of a CPU run on one goroutine: the CPU's.
 	//
-	// With several CPUs the user code of the guest still runs on one of
-	// them at a time: the guest CPUs do not yet keep the guest's atomic
-	// instructions atomic among themselves, and what they tell each other
-	// of code that the guest changes (siblings) counts on it. The
-	// kernel's own code runs on all of them at once. A CPU that waits for
-	// its turn hears of an interrupt for it, and takes that first.
+	// With several CPUs the kernel's own code runs on all of them at
+	// once, and so does the guest's user code where the guest CPUs keep
+	// what one of them does apart from what the others do: where they
+	// translate (siblings). Otherwise it runs on one of them at a time,
+	// and so does the code of an x86-64 guest on an AArch64 host, which
+	// orders the accesses to memory of several processors less strictly
+	// than that code may count on. A CPU that waits for its turn hears of
+	// an interrupt for it, and takes that first.
 	var (
 		turn    = make(chan struct{}, 1)
 		running sync.WaitGroup // the CPUs after the first
@@ -352,6 +354,9 @@ func Run(parent context.Context, c Config) error {
 		others  *siblings
 		fork    int
 		mt      *mirrorTier
+		// Whether the guest's code takes turns: all of it, or that of an
+		// x86-64 guest.
+		serial, serialX64 bool
 	)
 	defer func() {
 		for _, v := range vcpus {
@@ -363,49 +368,61 @@ func Run(parent context.Context, c Config) error {
 		if err != nil {
 			return nil, fmt.Errorf("guest CPU: %w", err)
 		}
-		if others != nil {
+		if cpus > 1 {
+			// The kernel and the other CPUs are at the memory that this
+			// CPU's atomic instructions are at.
+			tier.ref.Share()
+			tier.x86.Share()
 			others.join(tier)
 		}
 		return &vcpu{id: id, tier: tier, parked: map[uint64]*kernel.Task{}}, nil
 	}
 	if cpus > 1 {
-		others = newSiblings(mem)
+		others = newSiblings(mem, ctx.Done())
+		serialX64 = runtime.GOARCH == "arm64"
 	}
-	// guest runs the user code of a CPU's task, when it is the CPU's turn.
-	guest := func(v *vcpu, cpu uint64, run func() uint64) uint64 {
+	// guest runs the user code of a CPU's task: when it is the CPU's turn,
+	// if the CPUs take turns.
+	guest := func(v *vcpu, cpu uint64, x86 bool, run func() uint64) uint64 {
 		if ctx.Err() != nil {
 			runtime.Goexit()
 		}
 		if cpus == 1 {
 			return run()
 		}
-		select {
-		case turn <- struct{}{}:
-		default:
-			word := v.tier.irqWord(cpu)
-			wake := v.inst.Listen(word)
-			if v.tier.pending(word) {
-				v.inst.Unlisten(word)
-				return v.tier.interrupted(cpu)
-			}
+		if serial || x86 && serialX64 {
 			select {
 			case turn <- struct{}{}:
-				v.inst.Unlisten(word)
-			case <-wake:
-				v.inst.Unlisten(word)
-				return v.tier.interrupted(cpu)
-			case <-ctx.Done():
-				runtime.Goexit()
+			default:
+				word := v.tier.irqWord(cpu)
+				wake := v.inst.Listen(word)
+				if v.tier.pending(word) {
+					v.inst.Unlisten(word)
+					return v.tier.interrupted(cpu)
+				}
+				select {
+				case turn <- struct{}{}:
+					v.inst.Unlisten(word)
+				case <-wake:
+					v.inst.Unlisten(word)
+					return v.tier.interrupted(cpu)
+				case <-ctx.Done():
+					runtime.Goexit()
+				}
 			}
+			defer func() { <-turn }()
 		}
-		defer func() { <-turn }()
-		return run()
+		v.tier.enter(cpu)
+		event := run()
+		v.tier.leave()
+		return event
 	}
 	first, err := newCPU(0)
 	if err != nil {
 		return err
 	}
 	vcpus = append(vcpus, first)
+	serial = cpus > 1 && (first.tier.fast == nil || raceEnabled)
 	if os.Getenv("ROOMETTE_MIRROR") == "1" {
 		if cpus > 1 {
 			return errors.New("roomette: ROOMETTE_MIRROR is for a guest with one CPU")
@@ -496,20 +513,25 @@ func Run(parent context.Context, c Config) error {
 			switch name {
 			case "cpu_run":
 				return adapt(ft, func(s []uint64) {
-					s[0] = guest(v, s[0], func() uint64 { return tier.run(s[0], s[1]) })
+					s[0] = guest(v, s[0], false, func() uint64 { return tier.run(s[0], s[1]) })
 				})
 			case "cpu_x64_run":
 				return adapt(ft, func(s []uint64) {
-					s[0] = guest(v, s[0], func() uint64 { return tier.runX64(s[0], s[1]) })
+					s[0] = guest(v, s[0], true, func() uint64 { return tier.runX64(s[0], s[1]) })
 				})
 			case "cpu_x64_isa_supported":
 				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
 			case "cpu_x64_set_isa":
-				return adapt(ft, func(s []uint64) { defer tier.own()(); s[0] = tier.x86.SetISA(s[1]) })
+				return adapt(ft, func(s []uint64) {
+					tier.enter(0)
+					s[0] = tier.x86.SetISA(s[1])
+					tier.leave()
+				})
 			case "cpu_x64_load_segment":
 				return adapt(ft, func(s []uint64) {
-					defer tier.own()()
+					tier.enter(0)
 					s[0] = tier.x86.LoadSegment(s[0], uint32(s[1]), uint32(s[2]))
+					tier.leave()
 				})
 			case "cpu_flush":
 				return adapt(ft, func(s []uint64) { tier.flush(s[1], s[2]) })

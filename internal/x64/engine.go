@@ -89,6 +89,9 @@ type block struct {
 	// is good only where the guest has these bytes there.
 	tail []byte
 	page *page
+	// suspect says that the page may have changed while the block was
+	// made: the next look at the page drops the block (find).
+	suspect bool
 }
 
 // A page is a physical page that blocks were made from, with the contents it
@@ -110,6 +113,8 @@ type page struct {
 
 	tails int     // its blocks that end in the page after
 	heads []*page // the pages with a block that ends in this one
+
+	suspect bool // one of its blocks is (block.suspect)
 }
 
 func (pg *page) note(vpn uint64) {
@@ -385,6 +390,9 @@ func (e *engine) forget() {
 		e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
 	}
 	e.tlbUsed.at = e.tlbUsed.at[:0]
+	if e.c.closed != nil {
+		e.c.closed()
+	}
 }
 
 func (e *engine) dropTLB(i uint64) {
@@ -482,19 +490,23 @@ func (e *engine) xput(vpn uint64, mem []byte) {
 // notePage starts to track a physical page as code. Guest stores must not
 // reach it unseen, so no write entry may stay.
 func (e *engine) notePage(mem []byte) *page {
-	pg := &page{mem: mem, was: bytes.Clone(mem)}
-	host := key(mem)
-	e.pages[host] = pg
-	e.shut(mem)
+	// The others first, and then what the page has: they may store
+	// into it until they have heard.
 	if e.c.noted != nil {
 		e.c.noted(mem)
 	}
+	e.shut(mem)
+	pg := &page{mem: mem, was: bytes.Clone(mem)}
+	e.pages[key(mem)] = pg
 	return pg
 }
 
 // shut takes away what lets translated code store into a page without the
 // engine's hearing of it.
 func (e *engine) shut(mem []byte) {
+	if e.st == nil {
+		return // no x86-64 program ran yet (ready)
+	}
 	host := key(mem)
 	e.unstack()
 	for _, i := range e.tlbUsed.at {
@@ -580,7 +592,10 @@ func (e *engine) settle(pg *page) {
 	if !pg.loose {
 		return
 	}
-	if !bytes.Equal(pg.mem, pg.was) {
+	if e.c.noted != nil {
+		e.c.noted(pg.mem)
+	}
+	if pg.suspect || !bytes.Equal(pg.mem, pg.was) {
 		e.revalidate(pg)
 	}
 	e.tighten(pg)
@@ -640,7 +655,7 @@ func (e *engine) revalidate(pg *page) {
 	for _, b := range pg.blocks {
 		from := int(b.off)
 		to := min(from+int(b.span), 1<<12)
-		if bytes.Equal(pg.mem[from:to], pg.was[from:to]) {
+		if !b.suspect && bytes.Equal(pg.mem[from:to], pg.was[from:to]) {
 			kept = append(kept, b)
 		} else {
 			e.stats.Drops++
@@ -654,6 +669,7 @@ func (e *engine) revalidate(pg *page) {
 			pg.tails++
 		}
 	}
+	pg.suspect = false
 	copy(pg.was, pg.mem)
 	e.behead(pg)
 }
@@ -732,9 +748,14 @@ func (e *engine) find(pc uint64) *block {
 	pg := e.pages[key(mem)]
 	if pg != nil && fresh {
 		e.stats.Compares++
+		if pg.loose && e.c.noted != nil {
+			// Whoever else stores into it is to say so again, before
+			// the page is looked at.
+			e.c.noted(mem)
+		}
 		// The kernel may have given the page other contents since, or
 		// the guest, if the page is loose.
-		if !bytes.Equal(pg.mem, pg.was) {
+		if pg.suspect || !bytes.Equal(pg.mem, pg.was) {
 			e.revalidate(pg)
 			e.xput(pc>>12, mem)
 		}
@@ -757,7 +778,8 @@ func (e *engine) find(pc uint64) *block {
 	if pg != nil {
 		b = pg.block(uint16(pc & 0xfff))
 	}
-	if b == nil {
+	made := b == nil
+	if made {
 		var began time.Time
 		if e.timed {
 			began = time.Now()
@@ -766,6 +788,18 @@ func (e *engine) find(pc uint64) *block {
 		if e.timed {
 			e.stats.Translating += time.Since(began)
 		}
+	}
+	if b.page.loose && e.c.noted != nil {
+		// Another CPU began to store into the page while this one
+		// waited for a third, about the page after (follow): nothing
+		// leads to the page's blocks until it is looked at again, and a
+		// block that was made meanwhile is of no known contents.
+		if made {
+			b.suspect, b.page.suspect = true, true
+		}
+		b.page.note(pc >> 12)
+		e.unseen(b.page)
+		return nil
 	}
 	b.page.note(pc >> 12)
 	if b.page.tails > 0 {
@@ -1011,6 +1045,10 @@ func (e *engine) run(left *uint64, irq *uint32) (steps uint64) {
 	r := c.r
 	st.slot[slotBudget] = *left
 	st.slot[slotRegs] = uint64(uintptr(unsafe.Pointer(r)))
+	st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.slot[slotNone])))
+	if irq != nil {
+		st.slot[slotIRQ] = uint64(uintptr(unsafe.Pointer(irq)))
+	}
 	st.slot[slotFS], st.slot[slotGS] = r.fsBase, r.gsBase
 	e.load(r)
 	pc := r.rip

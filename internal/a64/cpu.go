@@ -51,6 +51,10 @@ type Interpreter struct {
 	// at the same time (Share).
 	shared  bool
 	foreign func(page []byte) bool
+	// settled, if set, hears after each instruction that stored
+	// (Settled), which wrote says the one that runs did.
+	settled func()
+	wrote   bool
 	// stop, if set, is asked at each branch taken whether Run should stop
 	// at its target.
 	stop func(pc uint64) bool
@@ -128,7 +132,14 @@ func (s *Interpreter) stored(ppn uint64, page []byte) {
 	if s.foreign != nil {
 		s.foreign(page)
 	}
+	s.wrote = true
 }
+
+// Settled names the function that hears after each instruction which
+// stored into the pages that SetForeign's function heard of before: it is
+// for a guest with several CPUs, whose other CPUs' translators have to hear
+// too. While it runs, the translator's Stored and Shut may be called.
+func (s *Interpreter) Settled(f func()) { s.settled = f }
 
 // SetForeign names the function that hears of stores into pages which
 // another translator, of another instruction set, may have code from. Such a
@@ -257,6 +268,11 @@ func (s *Interpreter) Run(cpu, frame, limit uint64) int {
 		s.next = s.pc + 4
 		if !s.execute(s.word) {
 			s.event, s.addr = evIllegal, s.pc
+		}
+		if s.wrote {
+			if s.wrote = false; s.settled != nil {
+				s.settled()
+			}
 		}
 		if s.event != retired && s.event != EvSyscall {
 			break

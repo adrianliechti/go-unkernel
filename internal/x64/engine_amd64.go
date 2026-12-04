@@ -36,11 +36,15 @@ const (
 	// all the guest's: translator.fs.
 	slotKeep
 	slotRCX // the guest's RCX during a look at the table that keeps hC
+	// The host's address of the word of pending interrupts, which the
+	// blocks of a CPU among several look at (CPU.Share).
+	slotIRQ
 	// The host's addresses of the bytes of the groups (groups.go) that
 	// are open.
 	slotGroup
 	slotHome = slotGroup + groupSlots // the guest registers that have no host register, in order
 	nSlots   = 32
+	slotNone = nSlots - 1 // always zero
 
 	tlbOff = nSlots * 8
 	jcOff  = tlbOff + tlbSize*32

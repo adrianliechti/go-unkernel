@@ -685,7 +685,7 @@ func TestStoreIntoAnothersCode(t *testing.T) {
 	for _, c := range [][2]*Engine{{m.e, other}, {other, m.e}} {
 		a, b := c[0], c[1]
 		a.foreign = b.Stored
-		a.Watch(b.Shut, func(page []byte) { b.Stored(page) })
+		a.Watch(b.Shut, func(page []byte) { b.Stored(page) }, nil)
 	}
 	// write is the writer's program: f becomes mov x0, #value; ret.
 	write := func(value uint32) {

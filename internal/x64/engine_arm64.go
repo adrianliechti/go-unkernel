@@ -58,7 +58,11 @@ const (
 	slotDivFlags = slotGroup + groupSlots // the flags while divide128 runs
 	// From slotStrConst (translate_pcmpstr_arm64.go) on: constants of the packed
 	// string comparisons.
-	nSlots = 32
+	// The host's address of the word of pending interrupts, which the
+	// blocks of a CPU among several look at (CPU.Share).
+	slotIRQ  = 32
+	slotNone = 33 // always zero
+	nSlots   = 34
 
 	tlbOff = nSlots * 8
 )

@@ -1322,6 +1322,13 @@ func (e *engine) emit(b *block, insts []tinst, mem []byte, joined bool) (*transl
 	t.aluImm(aluSub, true, slot(slotBudget), 1)
 	charge := len(t.b) - 1
 	t.addLate(late{kind: lateBudget, at: t.jcc(ccS), off: int(b.off), wrapped: wrap})
+	if e.c.shared {
+		// Another CPU's interrupt for this one does not wait for Go to
+		// look (engine.run).
+		t.mov(true, hB, slot(slotIRQ))
+		t.aluImm(aluCmp, false, xm(hB, 0), 0)
+		t.addLate(late{kind: lateBudget, at: t.jcc(ccNE), off: int(b.off), wrapped: wrap})
+	}
 	if wrap {
 		t.unwrap()
 	}

@@ -42,8 +42,10 @@ type Config struct {
 	Memory int64
 	// CPUs is how many CPUs the guest has, from 1 to MaxCPUs. 0 means 1.
 	// More than one take a kernel that is built for several, as Bundle
-	// is. Each CPU is a thread of the host. The kernel's work runs on all
-	// of them at once; the guest's user code runs on one at a time.
+	// is. Each CPU is a thread of the host, and the kernel and the guest's
+	// programs run on all of them at once. The programs take turns
+	// instead where the host has no translator for them, and those for
+	// x86-64 do on an ARM64 host.
 	CPUs int
 }
 
