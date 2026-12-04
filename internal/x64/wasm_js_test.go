@@ -248,7 +248,16 @@ var x86Regs = [16]string{"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
 type xasm struct {
 	b     []byte
 	r     *rand.Rand
-	avoid int // a register that dst does not give either, if not zero
+	avoid int   // a register that dst does not give either, if not zero
+	only  []int // the cases of alu to take, if not all
+}
+
+// pick is a case of n, or one of only.
+func (a *xasm) pick(n int) int {
+	if a.only != nil {
+		return a.only[a.r.Intn(len(a.only))]
+	}
+	return a.r.Intn(n)
 }
 
 // dst is a register that a program may change: not RSP, RBX (the data
@@ -321,7 +330,87 @@ func (a *xasm) alu() {
 	if w == 1 {
 		op8 = 1
 	}
-	switch r.Intn(33) {
+	switch a.pick(37) {
+	case 33, 34: // floating point of SSE, SSE3 and SSE4.1, between XMM0 to XMM7
+		x1, x2 := r.Intn(8), r.Intn(8)
+		modrm := 0xc0 | byte(x1)<<3 | byte(x2)
+		pre := []byte{0, 0x66, 0xf3, 0xf2}[r.Intn(4)]
+		emit := func(p byte, op ...byte) {
+			if p != 0 {
+				a.b = append(a.b, p)
+			}
+			a.b = append(a.b, op...)
+		}
+		switch r.Intn(8) {
+		case 0, 1: // ADD, MUL, SUB, DIV, SQRT, MIN, MAX
+			emit(pre, 0x0f, []byte{0x58, 0x59, 0x5c, 0x5e, 0x51, 0x5d, 0x5f}[r.Intn(7)], modrm)
+		case 2: // CMP
+			emit(pre, 0x0f, 0xc2, modrm, byte(r.Intn(8)))
+		case 3: // conversions between numbers, and of integers
+			ops := [][]byte{{0xf3, 0x5a}, {0xf2, 0x5a}, {0, 0x5a}, {0x66, 0x5a}, {0, 0x5b}, {0x66, 0x5b}, {0xf3, 0x5b},
+				{0xf3, 0xe6}, {0xf2, 0xe6}, {0x66, 0xe6}}
+			o := ops[r.Intn(len(ops))]
+			emit(o[0], 0x0f, o[1], modrm)
+		case 4: // CVTSI2SS, CVTSI2SD; CVT(T)SS2SI, CVT(T)SD2SI
+			g := a.dst()
+			wide := byte(0x40 | byte(r.Intn(2))<<3)
+			if r.Intn(2) == 0 {
+				a.b = append(a.b, []byte{0xf3, 0xf2}[r.Intn(2)], wide|byte(g>>3), 0x0f, 0x2a, 0xc0|byte(x1)<<3|byte(g&7))
+			} else {
+				a.b = append(a.b, []byte{0xf3, 0xf2}[r.Intn(2)], wide|byte(g>>3)<<2, 0x0f, 0x2c+byte(r.Intn(2)), 0xc0|byte(g&7)<<3|byte(x2))
+			}
+		case 5: // SSE3: HADD, HSUB, ADDSUB; MOVSLDUP, MOVSHDUP, MOVDDUP
+			ops := [][]byte{{0xf2, 0x7c}, {0x66, 0x7c}, {0xf2, 0x7d}, {0x66, 0x7d}, {0xf2, 0xd0}, {0x66, 0xd0}, {0xf3, 0x12}, {0xf3, 0x16}, {0xf2, 0x12}}
+			o := ops[r.Intn(len(ops))]
+			emit(o[0], 0x0f, o[1], modrm)
+		case 6: // unpacks and shuffles, MOVHLPS, MOVLHPS
+			ops := [][]byte{{0, 0x14}, {0, 0x15}, {0x66, 0x14}, {0x66, 0x15}, {0, 0x12}, {0, 0x16}}
+			if r.Intn(3) == 0 {
+				emit([]byte{0, 0x66}[r.Intn(2)], 0x0f, 0xc6, modrm, byte(r.Intn(256)))
+				break
+			}
+			o := ops[r.Intn(len(ops))]
+			emit(o[0], 0x0f, o[1], modrm)
+		default: // SSE4.1: ROUND, BLEND, BLENDV
+			if r.Intn(2) == 0 {
+				emit(0x66, 0x0f, 0x3a, 0x08+byte(r.Intn(6)), modrm, byte(r.Intn(16)))
+			} else {
+				emit(0x66, 0x0f, 0x38, 0x14+byte(r.Intn(2)), modrm)
+			}
+		}
+	case 35, 36: // the integers of SSE2, SSSE3 and SSE4.1
+		x1, x2 := r.Intn(16), r.Intn(16)
+		rex := func() {
+			if x1 >= 8 || x2 >= 8 {
+				a.b = append(a.b, 0x40|byte(x1>>3)<<2|byte(x2>>3))
+			}
+		}
+		modrm := 0xc0 | byte(x1&7)<<3 | byte(x2&7)
+		a.b = append(a.b, 0x66)
+		switch r.Intn(5) {
+		case 0: // shifts by a register, PMULHW, PMULHUW, PSADBW
+			rex()
+			a.b = append(a.b, 0x0f, []byte{0xd1, 0xd2, 0xd3, 0xe1, 0xe2, 0xf1, 0xf2, 0xf3, 0xe5, 0xe4, 0xf6}[r.Intn(11)], modrm)
+		case 1, 2: // SSSE3 and SSE4.1 of two registers
+			rex()
+			a.b = append(a.b, 0x0f, 0x38, []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x1c, 0x1d, 0x1e,
+				0x10, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x28, 0x29, 0x2b, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x37,
+				0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40}[r.Intn(42)], modrm)
+		case 3: // PALIGNR, PBLENDW, INSERTPS
+			rex()
+			a.b = append(a.b, 0x0f, 0x3a, []byte{0x0f, 0x0e, 0x21}[r.Intn(3)], modrm, byte(r.Intn(256)))
+		default: // PINSRW, PEXTRW; PEXTRB, PEXTRD, PEXTRQ, EXTRACTPS; PINSRB, PINSRD, PINSRQ
+			g := a.dst()
+			wide := byte(r.Intn(2)) << 3
+			switch r.Intn(3) {
+			case 0:
+				a.b = append(a.b, 0x40|byte(x1>>3)<<2|byte(g>>3), 0x0f, 0xc4, 0xc0|byte(x1&7)<<3|byte(g&7), byte(r.Intn(256)))
+			case 1:
+				a.b = append(a.b, 0x40|wide|byte(x1>>3)<<2|byte(g>>3), 0x0f, 0x3a, 0x14+byte(r.Intn(4)), 0xc0|byte(x1&7)<<3|byte(g&7), byte(r.Intn(256)))
+			default:
+				a.b = append(a.b, 0x40|wide|byte(x1>>3)<<2|byte(g>>3), 0x0f, 0x3a, []byte{0x20, 0x22}[r.Intn(2)], 0xc0|byte(x1&7)<<3|byte(g&7), byte(r.Intn(256)))
+			}
+		}
 	case 26: // ROL, ROR, RCL, RCR by 1, CL or a constant
 		ext := r.Intn(4)
 		switch r.Intn(3) {
@@ -765,19 +854,51 @@ func xRandomImage(r *rand.Rand, code []byte) []byte {
 	le.PutUint64(m.ram[xtRegs+xrXCR0:], 7)
 	le.PutUint32(m.ram[xtRegs+284:], 0x1f80) // MXCSR
 	r.Read(m.ram[xtRegs+xrYMM:][:512])
-	// XMM0 to XMM3 have numbers, single or double, in their low lanes.
-	for k := range 4 {
-		at := xtRegs + xrYMM + 32*k
-		f := xtFloats[r.Intn(len(xtFloats))]
-		if r.Intn(2) == 0 {
-			le.PutUint64(m.ram[at:], math.Float64bits(f))
-		} else {
-			le.PutUint32(m.ram[at:], math.Float32bits(float32(f)))
+	// XMM0 to XMM7 have numbers, single or double, in their lanes; MXCSR
+	// is now and then not the default, or has flags.
+	for k := range 8 {
+		single := r.Intn(2) == 0
+		for e := range 4 {
+			at := xtRegs + xrYMM + 32*k + 4*e
+			f := xtFloats[r.Intn(len(xtFloats))]
+			if r.Intn(3) == 0 {
+				f = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)
+			}
+			switch {
+			case single:
+				le.PutUint32(m.ram[at:], math.Float32bits(float32(f)))
+			case e%2 == 0:
+				le.PutUint64(m.ram[at:], math.Float64bits(f))
+			}
 		}
+	}
+	switch r.Intn(10) {
+	case 0:
+		le.PutUint32(m.ram[xtRegs+284:], []uint32{0x9f80, 0x3f80, 0x1f00, 0x1f40, 0x5f80}[r.Intn(5)])
+	case 1:
+		le.PutUint32(m.ram[xtRegs+284:], 0x1f80|uint32(r.Intn(64)))
 	}
 	r.Read(m.ram[m.phys(xtData):][:4096])
 	r.Read(m.ram[m.phys(xtData+0x1000):][:4096])
 	return m.ram
+}
+
+// TestWasmRandomSSE runs programs of SSE alone: its floating point, with
+// numbers at the edges in every lane of XMM0 to XMM7, and its integers.
+func TestWasmRandomSSE(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	total, interpreted := xtTotal, xtInterpreted
+	for n := range 3000 {
+		a := &xasm{r: r, only: []int{16, 17, 18, 23, 24, 25, 33, 34, 35, 36}}
+		for range 30 {
+			a.alu()
+		}
+		xcompare(t, fmt.Sprintf("program %d % x", n, a.b), xRandomImage(r, a.b), 1<<20)
+		if t.Failed() {
+			return
+		}
+	}
+	t.Logf("%d instructions, %d of them translated", xtTotal-total, xtTotal-total-(xtInterpreted-interpreted))
 }
 
 func TestWasmRandomX86(t *testing.T) {

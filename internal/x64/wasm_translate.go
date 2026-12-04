@@ -44,6 +44,11 @@ const (
 const xMaxBlock = 64
 
 type xwtr struct {
+	// lane, when not nil, has the v128 locals that are XMM0, XMM1 and
+	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
+	// operands (wasm_avx.go).
+	lane *[3]uint32
+
 	c      w.Code
 	locals []byte
 	g      [16]uint32 // 1 + the local of a general register, 0 if none

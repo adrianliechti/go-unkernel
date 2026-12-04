@@ -58,7 +58,7 @@ func (t *xwtr) vmem(m x.Mem, size int, access int, aligned bool) (uint32, bool) 
 func (t *xwtr) v128(a x.Arg, aligned bool) (func(), bool) {
 	c := &t.c
 	if n, ok := xmmOf(a); ok {
-		return func() { c.LocalGet(xlRegs); c.V128Load(0, ymmOff(n)) }, true
+		return func() { t.xget(n) }, true
 	}
 	m, ok := a.(x.Mem)
 	if !ok {
@@ -73,6 +73,11 @@ func (t *xwtr) v128(a x.Arg, aligned bool) (func(), bool) {
 
 // putXMM stores the 16 bytes that v pushes to the low half of YMM n.
 func (t *xwtr) putXMM(n int, v func()) {
+	if t.lane != nil {
+		v()
+		t.c.LocalSet(t.lane[n])
+		return
+	}
 	t.c.LocalGet(xlRegs)
 	v()
 	t.c.V128Store(0, ymmOff(n))
@@ -182,7 +187,7 @@ func (t *xwtr) sse() (ok bool) {
 			return false
 		}
 		t.putXMM(d, func() {
-			dst := func() { c.LocalGet(xlRegs); c.V128Load(0, ymmOff(d)) }
+			dst := func() { t.xget(d) }
 			switch op {
 			case x.PANDN, x.ANDNPD, x.ANDNPS: // ^d & s
 				s()
@@ -235,13 +240,12 @@ func (t *xwtr) sse() (ok bool) {
 			return false
 		}
 		return t.writeReg(r, func() {
-			c.LocalGet(xlRegs)
-			c.V128Load(0, ymmOff(s))
+			t.xget(s)
 			c.SIMD(w.I8x16Bitmask)
 			c.Op(w.I64ExtendI32U)
 		})
 	}
-	return t.packed()
+	return t.try(t.packed) || t.try(t.sseFloat)
 }
 
 // avx translates the AVX moves and VZEROUPPER, which the guest may run

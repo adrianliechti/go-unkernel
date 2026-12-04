@@ -48,7 +48,7 @@ func (t *xwtr) packed() bool {
 	if !isX {
 		return false
 	}
-	dst := func() { c.LocalGet(xlRegs); c.V128Load(0, ymmOff(d)) }
+	dst := func() { t.xget(d) }
 	if sh, ok := shifts[op]; ok {
 		// Of a constant: by the lane's size or more leaves zeros, or the
 		// sign.
@@ -202,8 +202,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 		ty, load, cmp, abs = w.F32, w.F32Load, 0, w.F32Abs
 	}
 	l, r := t.local(ty), t.local(ty)
-	c.LocalGet(xlRegs)
-	c.Mem(load, 0, 0, ymmOff(da))
+	t.xfloat(fpKind(n), da, 0)
 	c.LocalSet(l)
 	switch v := b.(type) {
 	case x.Mem:
@@ -218,8 +217,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 		if !isX {
 			return false
 		}
-		c.LocalGet(xlRegs)
-		c.Mem(load, 0, 0, ymmOff(s))
+		t.xfloat(fpKind(n), s, 0)
 	default:
 		return false
 	}
