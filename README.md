@@ -73,7 +73,7 @@ There are three places to hook into the boot:
 
 ## Examples
 
-Run one with `go run ./examples/hello`.
+Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory in MiB: `go run ./examples/hello -memory 512`.
 
 | Example | Shows |
 | --- | --- |

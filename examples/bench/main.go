@@ -7,12 +7,16 @@
 //	go run ./examples/bench loop sha256          # or those of these names
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
+//	go run ./examples/bench -memory 512 cpu      # with 512 MiB of guest memory
 //
 // The workloads run on the initramfs's busybox, an ARM64 program. With
 // -busybox they run on a static busybox from the host instead, shell
 // included: one for x86-64 times the bundle's other guest CPU.
 //
-// The disk workloads use two temporary files below os.TempDir.
+// The disk workloads use two temporary files below os.TempDir. The memory
+// workloads need more than 2 GiB of guest memory (-memory, 3 GiB if not
+// given): the copy in tmpfs, which gets half of it, holds two files of
+// 512 MiB.
 package main
 
 import (
@@ -87,17 +91,18 @@ func main() {
 	modes := map[string]roomette.SyncMode{"full": roomette.SyncFull, "ordered": roomette.SyncOrdered, "none": roomette.SyncNone}
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
 	busybox := flag.String("busybox", "", "a static Linux busybox to run the workloads on, instead of the initramfs's")
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d (0: %d)", roomette.MinMemory>>20, roomette.MaxMemory>>20, roomette.DefaultMemory>>20))
 	flag.Parse()
 	mode, ok := modes[*name]
 	if !ok {
 		log.Fatalf("unknown sync mode %q", *name)
 	}
-	if err := run(flag.Args(), mode, *busybox); err != nil {
+	if err := run(flag.Args(), mode, *busybox, *memory<<20); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(groups []string, mode roomette.SyncMode, busybox string) error {
+func run(groups []string, mode roomette.SyncMode, busybox string, memory int64) error {
 	files := map[string][]byte{}
 	shell := "/bin/busybox"
 	if busybox != "" {
@@ -146,6 +151,7 @@ func run(groups []string, mode roomette.SyncMode, busybox string) error {
 		Console:   t,
 		Disks:     []roomette.Disk{raw, data},
 		InitFiles: files,
+		Memory:    memory,
 	})
 	fmt.Printf("%-22s %8.3f s\n", "total", time.Since(t.start).Seconds())
 	return err
