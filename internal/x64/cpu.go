@@ -91,7 +91,8 @@ type CPU struct {
 	noted   func(page []byte) bool
 	closed  func()
 	settled func()
-	wrote   bool // the instruction that runs stored: settled is to hear
+	covers  func(page []byte, from, to int) // Covers
+	wrote   bool                            // the instruction that runs stored: settled is to hear
 	// shared says that the guest has other CPUs, which run on its memory
 	// at the same time (Share), and lock is what an atomic instruction
 	// that runs then reads and writes of memory.
@@ -284,6 +285,11 @@ func (c *CPU) Changed(page []byte) bool { return c.eng != nil && c.eng.changed(p
 func (c *CPU) Watch(foreign func(page []byte) bool, noted func(page []byte) bool, closed, settled func()) {
 	c.foreign, c.noted, c.closed, c.settled = foreign, noted, closed, settled
 }
+
+// Covers names the function that hears of the bytes of a page which the
+// translator made a block from, before the block runs: whoever stores into
+// the page says so only if it changed such bytes.
+func (c *CPU) Covers(f func(page []byte, from, to int)) { c.covers = f }
 
 // Shut makes translated code store into a page through the translator
 // again: another one starts to keep code from it.

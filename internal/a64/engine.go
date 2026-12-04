@@ -320,8 +320,11 @@ type Engine struct {
 	// it is, said of each that the guest says has new code, and closed
 	// that no entry to store through is left (Watch).
 	noted  func(page []byte) bool
-	said   func(page []byte)
+	said   func(page []byte, off uint64)
 	closed func()
+	// covers hears of the bytes of a page that a block was made from
+	// (Covers).
+	covers func(page []byte, from, to int)
 	// shared says that other CPUs of the guest run on its memory at the
 	// same time (Share).
 	shared bool
@@ -536,12 +539,18 @@ func (e *Engine) Share() { e.shared = true }
 // keep code from as it is, and reports whether it may: if not, something
 // stores into the page that the engine does not hear of, and the engine
 // compares each block with the page before each time that it runs the
-// block; the function that hears of each page which the guest says has new
-// code (IC IVAU), which is for all of the guest's CPUs; and the one that
-// hears when the engine has no entry left to store through.
-func (e *Engine) Watch(noted func(page []byte) bool, said func(page []byte), closed func()) {
+// block; the function that hears of each place in a page where the guest
+// says there is new code (IC IVAU), which is for all of the guest's CPUs;
+// and the one that hears when the engine has no entry left to store
+// through.
+func (e *Engine) Watch(noted func(page []byte) bool, said func(page []byte, off uint64), closed func()) {
 	e.noted, e.said, e.closed = noted, said, closed
 }
+
+// Covers names the function that hears of the bytes of a page which the
+// engine made a block from, before the block runs: whoever stores into the
+// page says so only if it changed such bytes.
+func (e *Engine) Covers(f func(page []byte, from, to int)) { e.covers = f }
 
 // SetForeign names the function that hears of each page which translated
 // code is about to get an entry to store through, and reports whether the
@@ -578,16 +587,21 @@ func (e *Engine) Changed(page []byte) bool {
 	if pg == nil || pg.loose {
 		return false
 	}
-	now := e.PageBytes(pg.ppn)
-	if bytes.Equal(now, pg.was) {
-		return true
+	if now := e.PageBytes(pg.ppn); !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
+		e.loosen(pg)
+		return false
 	}
+	return true
+}
+
+// refresh takes what a page has now for what its blocks were made from, if
+// none of them is of bytes that changed, and reports whether it did.
+func (e *Engine) refresh(pg *page, now []byte) bool {
 	now = e.snapshot(now)
 	for _, b := range pg.blocks {
 		from := uint64(b.key) & 0xfff
 		to := min(from+uint64(b.span), 1<<12)
 		if !bytes.Equal(now[from:to], pg.was[from:to]) {
-			e.loosen(pg)
 			return false
 		}
 	}
@@ -694,7 +708,7 @@ func (e *Engine) icache(va uint64) {
 			e.loosen(pg)
 		}
 		if e.said != nil {
-			e.said(e.PageBytes(ppn))
+			e.said(e.PageBytes(ppn), va&0xfff)
 		}
 	}
 }
@@ -756,9 +770,10 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	// A block is made from what the page was last found to have, so the
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
+	// If only other bytes than those of its blocks changed, that is all.
 	now := e.PageBytes(ppn)
 	b = pg.block(pc & 0xfff)
-	if fresh || pg.loose || b == nil && !bytes.Equal(now, pg.was) {
+	if fresh || pg.loose || b == nil && !bytes.Equal(now, pg.was) && !e.refresh(pg, now) {
 		e.Stats.Sums++
 		if pg.loose && !e.keep(pg) {
 			return e.findLoose(pc, pg), true
@@ -771,7 +786,10 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 		if pg.loose {
 			e.tighten(pg)
 		}
+		// Whatever says from here on that the page's code is at vpn
+		// goes when the page's contents may change.
 		e.xput(vpn, ppn)
+		pg.note(vpn)
 		// Code gets to the page's other blocks next: they are good
 		// too, and it need not come here for each. They take no place
 		// that another block has.
@@ -785,6 +803,13 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	}
 	if b == nil {
 		b = e.make(pc, pg)
+		// Whoever stored into the page while the block was made did not
+		// have to say so.
+		from := pc & 0xfff
+		if to := min(from+uint64(b.span), 1<<12); e.covers != nil && !bytes.Equal(now[from:to], pg.was[from:to]) {
+			e.revalidate(pg, now)
+			return e.findLoose(pc, pg), true
+		}
 	}
 	pg.note(vpn)
 	return b, false
@@ -813,12 +838,18 @@ func (e *Engine) findLoose(pc uint64, pg *page) *block {
 
 // make translates the block that starts at pc, in page pg.
 func (e *Engine) make(pc uint64, pg *page) *block {
-	if !e.Timed {
-		return e.translate(pc, pg)
+	var began time.Time
+	if e.Timed {
+		began = time.Now()
 	}
-	began := time.Now()
 	b := e.translate(pc, pg)
-	e.Stats.Translating += time.Since(began)
+	if e.Timed {
+		e.Stats.Translating += time.Since(began)
+	}
+	if e.covers != nil {
+		from := int(pc & 0xfff)
+		e.covers(e.PageBytes(pg.ppn), from, min(from+int(b.span), 1<<12))
+	}
 	return b
 }
 

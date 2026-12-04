@@ -3,6 +3,7 @@
 package roomette
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -57,6 +58,10 @@ type native struct {
 	// into.
 	opened  [2]map[uint32]struct{}
 	touched []uint32
+	// What each page of touched had before the interpreter stored into
+	// it, if another CPU runs code from the page as it is, and pages to
+	// keep the next ones in.
+	before, spare4k [][]byte
 	// What the CPU asked of the others: to store through their
 	// translators again, to look at their code again, to look at what
 	// changed in a page, how often that had one leave the guest's code,
@@ -84,11 +89,12 @@ func nativeAvailable() bool { return a64.Available() }
 // other's:
 //
 //   - A CPU that is about to store into a page which others are tight on
-//     leaves the store to its interpreter, which tells them afterwards
-//     what page changed (post). Each looks, before it starts another
+//     leaves the store to its interpreter, which looks at what the store
+//     changed, and tells them afterwards if that is bytes which some CPU
+//     made a block from (post). Each looks, before it starts another
 //     block, whether a block of its own is of bytes that changed: if none
 //     is, it stays tight. So a thread that writes new code beside code
-//     that other CPUs run costs them a look, and itself a store that is
+//     that other CPUs run costs them nothing, and itself a store that is
 //     not translated code's, as in QEMU.
 //   - After many such stores into a page in a row the CPU takes an entry
 //     to store through after all: the others are told to look at their
@@ -117,7 +123,11 @@ type siblings struct {
 	ram   []byte
 	cpus  atomic.Pointer[[]*native] // all of them
 	pages []atomic.Uint64           // by page of the guest's memory
-	done  <-chan struct{}           // closed when the guest ends
+	// code says of which 64 bytes of a page some CPU made a block: one
+	// that stores into the page tells the others only if it changed
+	// some of those. A bit that is set stays.
+	code []atomic.Uint64
+	done <-chan struct{} // closed when the guest ends
 	// lone is held by the CPU that runs alone (alone), and by one that
 	// joins; alone says that one waits to.
 	lone  sync.Mutex
@@ -155,13 +165,17 @@ const (
 	askChanged        // the same as askLook, if a block is of bytes that changed
 )
 
-// patientStores is how many stores in a row a CPU leaves to its
-// interpreter for the CPUs that run a page's code, before it takes an entry
-// to store into the page through.
-const patientStores = 256
+// How many stores into a page in a row a CPU leaves to its interpreter for
+// the CPUs that run the page's code, before it takes an entry to store
+// into the page through: of stores that the others had to look at for, and
+// of all.
+const (
+	patientAsks   = 256
+	patientStores = 1024
+)
 
 func newSiblings(ram []byte, done <-chan struct{}) *siblings {
-	s := &siblings{base: uintptr(unsafe.Pointer(&ram[0])), ram: ram, pages: make([]atomic.Uint64, len(ram)>>12), done: done}
+	s := &siblings{base: uintptr(unsafe.Pointer(&ram[0])), ram: ram, pages: make([]atomic.Uint64, len(ram)>>12), code: make([]atomic.Uint64, len(ram)>>12), done: done}
 	s.cpus.Store(&[]*native{})
 	return s
 }
@@ -203,6 +217,8 @@ func (s *siblings) join(n *native) {
 	n.fast.SetForeign(func(page []byte) bool {
 		return n.x86.Stored(page) || n.storing(page, openFast, fastBits)
 	})
+	n.fast.Covers(n.covered)
+	n.x86.Covers(n.covered)
 	n.ref.Space().OnAlone(n.alone)
 	cpus = append(slices.Clone(cpus), n)
 	s.cpus.Store(&cpus)
@@ -378,14 +394,15 @@ func (n *native) storing(page []byte, list, kind int) (leave bool) {
 type patience struct {
 	page uint32
 	n    uint16        // how many in a row
+	asks uint16        // and how many of them the other CPUs had to look at for
 	last time.Duration // when the last one was, since the CPU began
 }
 
 // wait reports whether the CPU leaves another store into a page to its
-// interpreter, for the CPUs that run the page's code: not after
-// patientStores in a row. A program that keeps storing into such a page
-// does so through an entry then, and the others compare their code with
-// the page each time before they run it.
+// interpreter, for the CPUs that run the page's code: not after too many
+// in a row. A program that keeps storing into such a page does so through
+// an entry then, and the others compare their code with the page each time
+// before they run it.
 func (n *native) wait(page uint32) bool {
 	e := &n.patient[page%uint32(len(n.patient))]
 	now := time.Since(n.began)
@@ -393,8 +410,8 @@ func (n *native) wait(page uint32) bool {
 		*e = patience{page: page}
 	}
 	e.last = now
-	if e.n == patientStores {
-		e.n = 0
+	if e.n == patientStores || e.asks >= patientAsks {
+		*e = patience{page: page}
 		return false
 	}
 	e.n++
@@ -476,14 +493,32 @@ func (n *native) urge(page uint32) bool {
 	return true
 }
 
-// said is for a page that the guest says has new code, on this CPU: the
-// others look at what changed, and so does the translator of the other
-// guest.
-func (n *native) said(page []byte) {
+// covered is for the bytes of a page that one of the CPU's translators
+// made a block from.
+func (n *native) covered(page []byte, from, to int) {
+	s := n.others
+	if mask := pieces(from, to); s.code[s.index(page)].Load()&mask != mask {
+		s.code[s.index(page)].Or(mask)
+	}
+}
+
+// pieces is the bits of siblings.code for the bytes from from to to of a
+// page.
+func pieces(from, to int) uint64 {
+	if to <= from {
+		return 0
+	}
+	return ^uint64(0) << (from >> 6) & (^uint64(0) >> (63 - (to-1)>>6))
+}
+
+// said is for a place in a page where the guest says there is new code, on
+// this CPU: the others whose code may be there look at what changed, and
+// so does the translator of the other guest.
+func (n *native) said(page []byte, off uint64) {
 	s := n.others
 	n.x86.Stored(page)
 	i := s.index(page)
-	if tight := n.besides(s.pages[i].Load(), tightBits); tight != 0 {
+	if tight := n.besides(s.pages[i].Load(), tightBits); tight != 0 && s.code[i].Load()&(1<<(off>>6)) != 0 {
 		n.changes++
 		n.post(tight, i, askChanged)
 	}
@@ -506,29 +541,63 @@ func (n *native) touching(page []byte) {
 	s := n.others
 	i := s.index(page)
 	word, mine := &s.pages[i], uint64(1)<<(refBits+n.id)
-	if word.Load()&mine == 0 {
-		word.Or(mine)
-		n.touched = append(n.touched, i)
+	if word.Load()&mine != 0 {
+		return
 	}
+	// What the page has now, if another CPU runs code from it as it
+	// is: what the instruction changes says whether that CPU has to
+	// look.
+	var before []byte
+	if n.besides(word.Or(mine), tightBits) != 0 {
+		if last := len(n.spare4k) - 1; last >= 0 {
+			before, n.spare4k = n.spare4k[last], n.spare4k[:last]
+		} else {
+			before = make([]byte, 1<<12)
+		}
+		copy(before, page)
+	}
+	n.touched, n.before = append(n.touched, i), append(n.before, before)
 }
 
 // settle is for the end of an instruction that one of the CPU's
 // interpreters ran: what it stored is there, and the CPUs that run code
-// from a page which it stored into look at what changed.
+// from a page which it stored into look at what changed, if that is bytes
+// which a block was made from.
 func (n *native) settle() {
 	if len(n.touched) == 0 {
 		return
 	}
 	s := n.others
 	mine := uint64(1) << (refBits + n.id)
-	for len(n.touched) > 0 {
-		i := n.touched[len(n.touched)-1]
-		n.touched = n.touched[:len(n.touched)-1]
-		if tight := n.besides(s.pages[i].And(^mine), tightBits); tight != 0 {
+	for k, i := range n.touched {
+		before := n.before[k]
+		tight := n.besides(s.pages[i].And(^mine), tightBits)
+		if tight != 0 && (before == nil || s.code[i].Load()&changed(before, s.page(i)) != 0) {
 			n.changes++
+			if e := &n.patient[i%uint32(len(n.patient))]; e.page == i {
+				e.asks++
+			}
 			n.post(tight, i, askChanged)
 		}
+		if before != nil {
+			n.spare4k = append(n.spare4k, before)
+		}
 	}
+	n.touched, n.before = n.touched[:0], n.before[:0]
+}
+
+// changed is the bits of siblings.code for the bytes that two pages differ
+// in.
+func changed(a, b []byte) (mask uint64) {
+	if bytes.Equal(a, b) {
+		return 0
+	}
+	for i := range uint(64) {
+		if !bytes.Equal(a[i<<6:][:64], b[i<<6:][:64]) {
+			mask |= 1 << i
+		}
+	}
+	return mask
 }
 
 // alone runs f while no other CPU runs the guest's code: for an

@@ -557,6 +557,9 @@ func (e *engine) behead(pg *page) {
 func (e *engine) depend(b *block, tail []byte) {
 	// What the block was made from, not what the page has by now.
 	b.tail = bytes.Clone(e.tailWas)
+	if e.c.covers != nil {
+		e.c.covers(tail[:1<<12:1<<12], 0, len(tail))
+	}
 	b.page.tails++
 	e.unseen(b.page)
 	e.follow(b.page, tail[:1<<12:1<<12])
@@ -685,19 +688,27 @@ func (e *engine) changed(mem []byte) bool {
 	if pg == nil || pg.loose {
 		return false
 	}
-	if bytes.Equal(pg.mem, pg.was) {
-		return true
+	if !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) {
+		e.loosen(pg)
+		return false
 	}
+	return true
+}
+
+// refresh takes what a page has now for what its blocks were made from, if
+// none of them is of bytes that changed, and none of another page's that
+// ends in this one. It reports whether it did.
+func (e *engine) refresh(pg *page) bool {
 	now := e.snapshot(pg)
-	stale := len(pg.heads) != 0 && !bytes.Equal(now[:16], pg.was[:16])
+	if len(pg.heads) != 0 && !bytes.Equal(now[:16], pg.was[:16]) {
+		return false
+	}
 	for _, b := range pg.blocks {
 		from := int(b.off)
 		to := min(from+int(b.span), 1<<12)
-		stale = stale || !bytes.Equal(now[from:to], pg.was[from:to])
-	}
-	if stale {
-		e.loosen(pg)
-		return false
+		if !bytes.Equal(now[from:to], pg.was[from:to]) {
+			return false
+		}
 	}
 	pg.was, e.snap = now, pg.was
 	return true
@@ -798,8 +809,9 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	// A block is made from what the page was last found to have, so the
 	// page is looked at before a new one is made: the kernel may have put
 	// the code there, and says so only where it changed code.
+	// If only other bytes than those of its blocks changed, that is all.
 	b = pg.block(uint16(pc & 0xfff))
-	if fresh || pg.loose || b == nil && !bytes.Equal(pg.mem, pg.was) {
+	if fresh || pg.loose || b == nil && !bytes.Equal(pg.mem, pg.was) && !e.refresh(pg) {
 		e.stats.Compares++
 		if pg.loose && !e.keep(pg) {
 			return e.findLoose(pc, pg), true
@@ -815,7 +827,10 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 		if pg.tails > 0 && !e.checkTails(pg, pc&^0xfff+1<<12) {
 			return e.findLoose(pc, pg), true
 		}
+		// Whatever says from here on that the page's code is at vpn
+		// goes when the page's contents may change.
 		e.xput(vpn, mem)
+		pg.note(vpn)
 		// Code gets to the page's other blocks next: they are good too,
 		// and take no place that another block has.
 		for _, b := range pg.blocks {
@@ -828,6 +843,11 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 	}
 	if b == nil {
 		b = e.make(pc, pg)
+		// Whoever stored into the page while the block was made did not
+		// have to say so.
+		if e.c.covers != nil && (!e.current(b) || !e.tailCurrent(b, pc&^0xfff+1<<12)) {
+			return e.findLoose(pc, pg), true
+		}
 		if b.tail != nil && !e.tailKept(pc&^0xfff+1<<12) {
 			// It ends in a page that something stores into unheard:
 			// the next look at this one finds that too.
@@ -874,20 +894,13 @@ func (e *engine) findLoose(pc uint64, pg *page) *block {
 			}
 			b = e.make(pc, pg)
 		}
-		from, to := int(b.off), min(int(b.off)+int(b.span), 1<<12)
-		if !bytes.Equal(pg.mem[from:to], pg.was[from:to]) {
+		if !e.current(b) {
 			e.revalidate(pg)
 			continue
 		}
-		if b.tail == nil {
+		if e.tailCurrent(b, pc&^0xfff+1<<12) {
 			e.stats.Once++
 			return b
-		}
-		if next := pc&^0xfff + 1<<12; next>>47 == 0 {
-			if after := e.c.mem.UserPage(next, 2); after != nil && bytes.Equal(after[:len(b.tail)], b.tail) {
-				e.stats.Once++
-				return b
-			}
 		}
 		// The page after is another, or has other bytes: the block goes.
 		pg.blocks = slices.Delete(pg.blocks, pg.at(off), pg.at(off)+1)
@@ -901,13 +914,38 @@ func (e *engine) findLoose(pc uint64, pg *page) *block {
 
 // make translates the block that starts at pc, in page pg.
 func (e *engine) make(pc uint64, pg *page) *block {
-	if !e.timed {
-		return e.translate(pc, pg)
+	var began time.Time
+	if e.timed {
+		began = time.Now()
 	}
-	began := time.Now()
 	b := e.translate(pc, pg)
-	e.stats.Translating += time.Since(began)
+	if e.timed {
+		e.stats.Translating += time.Since(began)
+	}
+	if e.c.covers != nil {
+		e.c.covers(pg.mem, int(b.off), min(int(b.off)+int(b.span), 1<<12))
+	}
 	return b
+}
+
+// tailCurrent reports whether the page that the guest has at next starts
+// with what block b ends in, if the block ends in the page after its own.
+func (e *engine) tailCurrent(b *block, next uint64) bool {
+	if b.tail == nil {
+		return true
+	}
+	if next>>47 != 0 {
+		return false
+	}
+	after := e.c.mem.UserPage(next, 2)
+	return after != nil && bytes.Equal(after[:len(b.tail)], b.tail)
+}
+
+// current reports whether the page has, where block b is of, what the
+// block was made from.
+func (e *engine) current(b *block) bool {
+	from, to := int(b.off), min(int(b.off)+int(b.span), 1<<12)
+	return bytes.Equal(b.page.mem[from:to], b.page.was[from:to])
 }
 
 // decodeBlock reads the instructions of a block from where the page has
