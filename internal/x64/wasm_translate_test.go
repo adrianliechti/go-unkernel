@@ -20,7 +20,7 @@ func TestWasmTranslateAnyBytes(t *testing.T) {
 		for off := range uint64(4096) {
 			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
 				blocks++
-				_ = wasmjit.Module([]wasmjit.Func{f})
+				_ = wasmjit.Module([]wasmjit.Func{f}, 1)
 			}
 		}
 	}

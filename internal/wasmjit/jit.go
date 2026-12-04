@@ -545,7 +545,7 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 	}
 	base := j.next
 	j.next += len(funcs)
-	mod := Module(funcs)
+	mod := Module(funcs, j.isa.Align())
 	loading := j.now()
 	j.host.Load(mod, base, len(funcs))
 	j.since(loading, &j.Stats.LoadMS)
@@ -585,15 +585,19 @@ func (j *JIT) untranslated(page []byte, off uint64) int {
 
 // Module makes a module of blocks' functions, exported as b0, b1, ...: it
 // imports the kernel's memory as memory 0, the runtime's as memory 1, the
-// table of blocks, and the runtime's fill as function 0.
-func Module(funcs []Func) []byte {
+// table of blocks, and the runtime's fill as function 0. Function 1 is
+// the end of the blocks that Chain calls, for a guest whose instructions
+// are aligned to align bytes.
+func Module(funcs []Func, align uint64) []byte {
 	var m w.Module
 	tBlock := m.Type([]byte{w.I32, w.I64}, []byte{w.I32}) // blockType
 	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
+	tChain := m.Type([]byte{w.I32, w.I64, w.I32}, []byte{w.I32})
 	m.ImportMemory("env", "memory", 0)
 	m.ImportMemory("env", "jit", Pages)
 	m.ImportTable("env", "table", 0)
 	m.ImportFunc("rt", "fill", tFill)
+	m.Func(tChain, []byte{w.I32}, chain(align))
 	for k, f := range funcs {
 		m.Export("b"+strconv.Itoa(k), w.KindFunc, m.Func(tBlock, f.Locals, f.Code))
 	}

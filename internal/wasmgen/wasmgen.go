@@ -341,6 +341,9 @@ func (c *Code) CallIndirect(typ uint32) { c.b = append(c.b, 0x11); c.u32(typ); c
 
 // ReturnCallIndirect is CallIndirect as a tail call: the function returns
 // what the one it calls returns.
+// ReturnCall is a tail call of function f.
+func (c *Code) ReturnCall(f uint32) { c.b = append(c.b, 0x12); c.u32(f) }
+
 func (c *Code) ReturnCallIndirect(typ uint32) {
 	c.b = append(c.b, 0x13)
 	c.u32(typ)

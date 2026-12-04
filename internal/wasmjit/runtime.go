@@ -1279,15 +1279,30 @@ func rtProtect(on bool, fTLBClear uint32) *rfn {
 	return f
 }
 
-// Chain emits the end of a block's function: if the local code is
-// ResultContinue and the jump cache has a block at the pc in the local pc,
-// a tail call of that block; otherwise code. regs is the function's first
-// parameter, e an i32 local that it uses, and align the guest's (ISA).
+// Chain emits the end of a block's function: a tail call of the module's
+// chain (function 1), which tail-calls the block at the pc in the local pc
+// if the local code is ResultContinue and the jump cache has one, and
+// otherwise returns code. regs is the function's first parameter. e and
+// align are not used: chain has its own, from Module.
 func Chain(c *w.Code, regs, pc, code, e uint32, align uint64) {
 	if !Chaining {
 		c.LocalGet(code)
 		return
 	}
+	c.LocalGet(regs)
+	c.LocalGet(pc)
+	c.LocalGet(code)
+	c.ReturnCall(chainFunc)
+}
+
+// chainFunc is the index of chain in the modules of blocks.
+const chainFunc = 1
+
+// chain is the code of the function chain(regs, pc, code): the tail of
+// every block of a module, there once.
+func chain(align uint64) *w.Code {
+	const regs, pc, code, e = 0, 1, 2, 3
+	c := new(w.Code)
 	c.LocalGet(code)
 	c.Op(w.I32Eqz)
 	c.If(w.Void)
@@ -1324,6 +1339,8 @@ func Chain(c *w.Code, regs, pc, code, e uint32, align uint64) {
 	c.End()
 	c.End()
 	c.LocalGet(code)
+	c.End()
+	return c
 }
 
 // Chaining has blocks call the next one themselves (Chain): a switch, for

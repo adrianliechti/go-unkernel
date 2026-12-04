@@ -4,7 +4,6 @@ package wasmjit
 
 import (
 	"fmt"
-	"strconv"
 	"syscall/js"
 )
 
@@ -37,7 +36,29 @@ const (
 type jsHost struct {
 	rt, table, imports js.Value
 	mem                js.Value // a Uint8Array of the runtime's memory
+	// loader compiles the module in its stage and puts the module's
+	// functions in the table, in JavaScript: a value of syscall/js has a
+	// finalizer, and a module made with them takes a dozen.
+	loader, load js.Value
+	stage        js.Value // the loader's array of a module's bytes
+	staged       int      // its length
 }
+
+// loaderJS makes the loader: stage(n) is an array of at least n bytes,
+// load(len, base, n) instantiates the module of len bytes in it and puts
+// its functions b0 to b(n-1) in the table from base on.
+const loaderJS = `let stage = new Uint8Array(1 << 16);
+return {
+  stage(n) {
+    if (stage.length < n) stage = new Uint8Array(2 * n);
+    return stage;
+  },
+  load(len, base, n) {
+    const ex = new WebAssembly.Instance(new WebAssembly.Module(stage.subarray(0, len)), imports).exports;
+    if (table.length < base + n) table.grow(base + n - table.length + 4096);
+    for (let k = 0; k < n; k++) table.set(base + k, ex["b" + k]);
+  },
+};`
 
 func bytesToJS(b []byte) js.Value {
 	a := js.Global().Get("Uint8Array").New(len(b))
@@ -63,20 +84,19 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
 	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}
+	h.loader = js.Global().Get("Function").New("imports", "table", loaderJS).Invoke(imports, table)
+	h.load = h.loader.Get("load")
 	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear"), FlushRuntime: rt.Get("flush"),
 		Runtime: rt, Slots: js.Global().Get("Int32Array").New(mem.Get("buffer"))}, nil
 }
 
 func (h *jsHost) Load(module []byte, base, n int) {
-	wa := js.Global().Get("WebAssembly")
-	inst := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(module)), h.imports)
-	ex := inst.Get("exports")
-	if have := h.table.Get("length").Int(); have < base+n {
-		h.table.Call("grow", base+n-have+4096)
+	if len(module) > h.staged {
+		h.stage = h.loader.Call("stage", len(module))
+		h.staged = h.stage.Length()
 	}
-	for k := range n {
-		h.table.Call("set", base+k, ex.Get("b"+strconv.Itoa(k)))
-	}
+	js.CopyBytesToJS(h.stage, module)
+	h.load.Invoke(len(module), base, n)
 }
 
 func (h *jsHost) Call(name string, args ...uint32) {

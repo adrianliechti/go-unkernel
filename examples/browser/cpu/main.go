@@ -27,13 +27,16 @@ import (
 
 type host struct {
 	memory js.Value // the kernel's WebAssembly.Memory
-	view   js.Value // a Uint8Array of its buffer
-	ram    []byte
-	mirror *a64.Mirror
-	cpu    *guest.CPU
-	jit    *wasmjit.JS // AArch64
-	x86    *wasmjit.JS
-	isa    uint64 // the features the AArch64 blocks were made for, once set
+	// The pager copies pages between the kernel's memory and its stage,
+	// which this copies to and from ram: in JavaScript, because a value
+	// of syscall/js has a finalizer, and a page made one each time.
+	stage, get, put js.Value
+	ram             []byte
+	mirror          *a64.Mirror
+	cpu             *guest.CPU
+	jit             *wasmjit.JS // AArch64
+	x86             *wasmjit.JS
+	isa             uint64 // the features the AArch64 blocks were made for, once set
 }
 
 // flushed forgets what the interpreters and the translators know of the
@@ -60,15 +63,27 @@ func (h *host) jits() []*wasmjit.JS {
 	return j
 }
 
-func (h *host) bytes() js.Value {
-	if h.view.Get("byteLength").Int() == 0 {
-		h.view = js.Global().Get("Uint8Array").New(h.memory.Get("buffer"))
-	}
-	return h.view
+// pagerJS makes the pager of memory: get(p) copies page p to stage, and
+// put(p) stage to page p.
+const pagerJS = `let view = new Uint8Array(memory.buffer);
+const stage = new Uint8Array(4096);
+const mem = () => (view.byteLength ? view : (view = new Uint8Array(memory.buffer)));
+return {
+  stage,
+  get(p) { stage.set(mem().subarray(p * 4096, p * 4096 + 4096)); },
+  put(p) { mem().set(stage, p * 4096); },
+};`
+
+// fetch copies page p of the kernel's memory to ram.
+func (h *host) fetch(p uint64) {
+	h.get.Invoke(p)
+	js.CopyBytesToGo(h.ram[p<<12:][:1<<12], h.stage)
 }
 
-func (h *host) page(p uint64) js.Value {
-	return h.bytes().Call("subarray", p<<12, (p+1)<<12)
+// store copies page p of ram to the kernel's memory.
+func (h *host) store(p uint64) {
+	js.CopyBytesToJS(h.stage, h.ram[p<<12:][:1<<12])
+	h.put.Invoke(p)
 }
 
 // call runs f on a copy of the kernel's memory that is current, and writes
@@ -77,7 +92,7 @@ func (h *host) call(f func() any) any {
 	h.mirror.Begin()
 	v := f()
 	for _, p := range h.mirror.Written {
-		js.CopyBytesToJS(h.page(p), h.ram[p<<12:][:1<<12])
+		h.store(p)
 	}
 	return v
 }
@@ -106,12 +121,11 @@ func main() {
 		// their times for jitStats.
 		"attach": js.FuncOf(func(_ js.Value, args []js.Value) any {
 			h.memory = args[0]
-			h.view = js.Global().Get("Uint8Array").New(h.memory.Get("buffer"))
-			size := uint64(h.view.Get("byteLength").Int())
+			pager := js.Global().Get("Function").New("memory", pagerJS).Invoke(h.memory)
+			h.stage, h.get, h.put = pager.Get("stage"), pager.Get("get"), pager.Get("put")
+			size := uint64(h.memory.Get("buffer").Get("byteLength").Int())
 			h.ram = make([]byte, size)
-			h.mirror = a64.NewMirror(size>>12, func(p uint64) {
-				js.CopyBytesToGo(h.ram[p<<12:][:1<<12], h.page(p))
-			})
+			h.mirror = a64.NewMirror(size>>12, h.fetch)
 			h.cpu = guest.New(h.ram, h.mirror)
 			if len(args) < 2 || !args[1].Truthy() {
 				return nil

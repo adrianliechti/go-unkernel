@@ -4,6 +4,8 @@ import (
 	w "github.com/adrianliechti/roomette/internal/wasmgen"
 	"github.com/adrianliechti/roomette/internal/wasmjit"
 	x "golang.org/x/arch/x86/x86asm"
+	"slices"
+	"sync"
 )
 
 // The translator to WebAssembly makes a function of each block of x86-64
@@ -83,8 +85,14 @@ type xwtr struct {
 
 type xrefund struct{ at, done int }
 
+// xwtrs are translators to use again: their buffers are most of what
+// translating allocates, which the collector of Go in WebAssembly feels.
+var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
+
 func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
-	t := &xwtr{cpu: cpu, page: page, off: off}
+	t := xwtrs.Get().(*xwtr)
+	*t = xwtr{c: t.c, locals: t.locals[:0], at: t.at[:0], refunds: t.refunds[:0], nAt: t.nAt[:0], cpu: cpu, page: page, off: off}
+	t.c.Truncate(0, 0)
 	t.c.Grow(4096)
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fc, &t.fl, &t.fz, &t.va, &t.t0, &t.t1, &t.t2, &t.t3, &t.xpc, &t.xrefund} {
 		*l = t.local(w.I64)
@@ -93,6 +101,12 @@ func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
 		*l = t.local(w.I32)
 	}
 	return t
+}
+
+// free gives the translator back, for another block.
+func (t *xwtr) free() {
+	t.cpu, t.page = nil, nil
+	xwtrs.Put(t)
 }
 
 func (t *xwtr) local(ty byte) uint32 {
@@ -1433,11 +1447,13 @@ func (t *xwtr) imul(n int) bool {
 // translateWasm translates the block at offset off of page.
 func translateWasm(cpu *CPU, page []byte, off uint64) (f wasmjit.Func, n int, targets []uint64) {
 	t := newXwtr(cpu, page, off)
+	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
 		return f, 0, nil
 	}
 	if t.selfLoop && wasmLoops {
+		t.free()
 		t = newXwtr(cpu, page, off)
 		t.loop = true
 		if t.body() != n {
@@ -1481,7 +1497,7 @@ func translateWasm(cpu *CPU, page []byte, off uint64) (f wasmjit.Func, n int, ta
 		}
 	}
 	c.Append(&t.c)
-	return wasmjit.Func{Locals: t.locals, Code: c, Span: int(t.end - off)}, n, t.targets
+	return wasmjit.Func{Locals: slices.Clone(t.locals), Code: c, Span: int(t.end - off)}, n, t.targets
 }
 
 // wasmLoops has blocks that branch back to their start translated as

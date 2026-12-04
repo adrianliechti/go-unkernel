@@ -795,7 +795,7 @@ func TestWasmValidAnyBytes(t *testing.T) {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {
-				b := wasmjit.Module(funcs)
+				b := wasmjit.Module(funcs, 1)
 				a := js.Global().Get("Uint8Array").New(len(b))
 				js.CopyBytesToJS(a, b)
 				func() {

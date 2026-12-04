@@ -26,7 +26,7 @@ func TestWasmTranslateAnyWord(t *testing.T) {
 				t.Fatalf("%08x leaves %d blocks open", inst, tr.c.Depth())
 			}
 			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
-				_ = wasmjit.Module([]wasmjit.Func{f})
+				_ = wasmjit.Module([]wasmjit.Func{f}, 4)
 			}
 		}
 	}
@@ -52,7 +52,7 @@ func BenchmarkTranslateWasm(b *testing.B) {
 	for i := 0; b.Loop(); i++ {
 		f, n, _ := translateWasm(page, uint64(4*(i%1000)), SupportedISA, 0)
 		insts += n
-		_ = wasmjit.Module([]wasmjit.Func{f})
+		_ = wasmjit.Module([]wasmjit.Func{f}, 4)
 	}
 	b.ReportMetric(float64(insts)/float64(b.N), "insts/block")
 }
