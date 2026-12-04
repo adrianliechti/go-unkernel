@@ -71,7 +71,7 @@ func (t *wtr) simd(inst uint32) bool {
 	case inst>>31 == 0 && inst>>28&1 == 0:
 		return t.vint(inst)
 	}
-	return t.fmov(inst)
+	return t.fmov(inst) || inst>>28&1 == 1 && inst>>30&1 == 0 && t.fpScalar(inst)
 }
 
 // copyElement translates DUP, INS (general), SMOV and UMOV.

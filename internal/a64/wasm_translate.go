@@ -93,6 +93,8 @@ type wtr struct {
 	vl  [4]uint32
 	il  []uint32
 	iln int
+	fl  [2][]uint32 // f32 and f64 ones, as il
+	fln [2]int
 }
 
 type wrefund struct{ at, done int }

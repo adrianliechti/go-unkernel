@@ -4,7 +4,10 @@
 // is the body of a function, written an instruction at a time.
 package wasmgen
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // Value types.
 const (
@@ -310,6 +313,19 @@ func (c *Code) LocalSet(i uint32) { c.b = append(c.b, 0x21); c.u32(i) }
 func (c *Code) LocalTee(i uint32) { c.b = append(c.b, 0x22); c.u32(i) }
 func (c *Code) I32Const(v int32)  { c.b = append(c.b, 0x41); c.s64(int64(v)) }
 func (c *Code) I64Const(v int64)  { c.b = append(c.b, 0x42); c.s64(v) }
+
+// F32Const and F64Const push a floating-point constant.
+func (c *Code) F32Const(v float32) {
+	c.b = binary.LittleEndian.AppendUint32(append(c.b, 0x43), math.Float32bits(v))
+}
+
+func (c *Code) F64Const(v float64) {
+	c.b = binary.LittleEndian.AppendUint64(append(c.b, 0x44), math.Float64bits(v))
+}
+
+// TruncSat emits a saturating truncation of a float to an integer, op of
+// the TruncSat constants.
+func (c *Code) TruncSat(op uint32) { c.b = append(c.b, 0xfc); c.u32(op) }
 func (c *Code) BrTable(t []uint32, def uint32) {
 	c.b = append(c.b, 0x0e)
 	c.u32(uint32(len(t)))
@@ -365,6 +381,57 @@ const (
 	I64Store8  = 0x3c
 	I64Store16 = 0x3d
 	I64Store32 = 0x3e
+	F32Load    = 0x2a
+	F64Load    = 0x2b
+	F32Store   = 0x38
+	F64Store   = 0x39
+)
+
+// Floating point: the comparisons, which push an i32, and the arithmetic.
+// An operation of f64 is the one of f32 plus F64Delta, but for the
+// comparisons, plus F64CmpDelta.
+const (
+	F32Eq       = 0x5b
+	F32Ne       = 0x5c
+	F32Lt       = 0x5d
+	F32Gt       = 0x5e
+	F32Le       = 0x5f
+	F32Ge       = 0x60
+	F64CmpDelta = 6
+	F32Abs      = 0x8b
+	F32Neg      = 0x8c
+	F32Ceil     = 0x8d
+	F32Floor    = 0x8e
+	F32Trunc    = 0x8f
+	F32Nearest  = 0x90
+	F32Sqrt     = 0x91
+	F32Add      = 0x92
+	F32Sub      = 0x93
+	F32Mul      = 0x94
+	F32Div      = 0x95
+	F32Min      = 0x96
+	F32Max      = 0x97
+	F64Delta    = 0x0e
+
+	F32ConvertI32S    = 0xb2
+	F32ConvertI32U    = 0xb3
+	F32ConvertI64S    = 0xb4
+	F32ConvertI64U    = 0xb5
+	F32DemoteF64      = 0xb6
+	F64ConvertI32S    = 0xb7
+	F64ConvertI32U    = 0xb8
+	F64ConvertI64S    = 0xb9
+	F64ConvertI64U    = 0xba
+	F64PromoteF32     = 0xbb
+	I32ReinterpretF32 = 0xbc
+	I64ReinterpretF64 = 0xbd
+	F32ReinterpretI32 = 0xbe
+	F64ReinterpretI64 = 0xbf
+
+	// TruncSat: to i32 (+0) or i64 (+4), from f32 (+0) or f64 (+2),
+	// signed (+0) or not (+1).
+	I32TruncSatF32S = 0
+	I64TruncSatF32S = 4
 )
 
 // SIMD loads and stores of 128 bits.

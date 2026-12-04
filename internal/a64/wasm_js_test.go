@@ -5,6 +5,7 @@ package a64
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"runtime"
 	"syscall/js"
@@ -266,6 +267,18 @@ func firstDiff(a, b []byte) int {
 var wtValues = []uint64{0, 1, 2, 31, 32, 63, 64, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
 	0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0xfffffffffffffffe, 0x123456789abcdef0}
 
+// wtFloats are numbers for the floating-point instructions: exact and
+// inexact results, the edges of the conversions, NaNs, infinities, tiny
+// and huge numbers.
+var wtFloats = []float64{
+	0, math.Copysign(0, -1), 1, -1, 0.5, 3, -2.25, 10, 1.0 / 3, -2.0 / 3, 0.1, 1e10, -7.5, 2.5, 3.5,
+	1 << 31, -(1 << 31), 1<<32 - 1, 1 << 32, 1 << 52, 1 << 53, 1<<53 + 2, 1 << 63, -(1 << 63), 1 << 64,
+	2147483647.5, -2147483648.5, 4294967295.5, 9007199254740993,
+	math.Inf(1), math.Inf(-1), math.NaN(), math.Float64frombits(0x7ff0000000000001),
+	math.SmallestNonzeroFloat64, 0x1p-1022, 0x1p-970, 0x1p-126, 0x1p-149, 0x1.8p-127, math.MaxFloat64, 0x1p996, 0x1p1000,
+	math.MaxFloat32, 0x1p127, 0x1p-100, 1e-300, 1e300, 1.5e-45,
+}
+
 func wtValue(r *rand.Rand) uint64 {
 	if r.Intn(3) == 0 {
 		return r.Uint64()
@@ -310,7 +323,29 @@ func aluWord(r *rand.Rand) uint32 {
 
 func anyALUWord(r *rand.Rand) uint32 {
 	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
-	switch r.Intn(26) {
+	fr := func() uint32 { return uint32(r.Intn(8)) } // the registers of wtFloats
+	switch r.Intn(29) {
+	case 26: // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
+		return 0x1e200800 | uint32(r.Intn(2))<<22 | fr()<<16 | uint32(r.Intn(9))<<12 | fr()<<5 | r.Uint32()&31
+	case 27: // FABS, FNEG, FSQRT, FCVT, FRINT; FCMP, FCCMP, FCSEL, FMOV
+		ty := uint32(r.Intn(2)) << 22
+		switch r.Intn(5) {
+		case 0:
+			return 0x1e202000 | ty | fr()<<16 | fr()<<5 | pick(0, 8, 16, 24)
+		case 1:
+			return 0x1e200400 | ty | fr()<<16 | r.Uint32()&0xf01f | fr()<<5
+		case 2:
+			return 0x1e200c00 | ty | fr()<<16 | r.Uint32()&0xf01f | fr()<<5
+		case 3:
+			return 0x1e201000 | ty | r.Uint32()&0x1fe01f
+		}
+		return 0x1e204000 | ty | pick(1, 2, 3, 4, 5, 8, 9, 10, 11, 14, 15)<<15 | fr()<<5 | r.Uint32()&31
+	case 28: // FCVT[NPMZ][SU], SCVTF, UCVTF
+		w := 0x1e200000 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<22 | r.Uint32()&31
+		if r.Intn(2) == 0 {
+			return w | uint32(r.Intn(4))<<19 | uint32(r.Intn(2))<<16 | fr()<<5
+		}
+		return w | uint32(2+r.Intn(2))<<16 | r.Uint32()&31<<5
 	case 8: // AdvSIMD three same, of integers
 		return 0x0e200400 | r.Uint32()&0x60df03ff | pick(0x06, 0x07, 0x10, 0x11, 0x0c, 0x0d, 0x0e, 0x12, 0x13, 0x14, 0x15, 0x17)<<11
 	case 9: // AdvSIMD two-register miscellaneous
@@ -450,6 +485,26 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 	for i := range 512 {
 		m.ram[wtRegs+regV+i] = byte(r.Intn(256))
 	}
+	// V0 to V7 have numbers of single or double precision, and now and
+	// then FPCR is not the default and FPSR has flags.
+	for v := range 8 {
+		at := wtRegs + regV + 16*v
+		x := wtFloats[r.Intn(len(wtFloats))]
+		if r.Intn(4) == 0 {
+			x = math.Ldexp(float64(r.Intn(1<<20)-1<<19), r.Intn(40)-20)
+		}
+		if r.Intn(2) == 0 {
+			le.PutUint64(m.ram[at:], math.Float64bits(x))
+		} else {
+			le.PutUint32(m.ram[at:], math.Float32bits(float32(x)))
+		}
+	}
+	if r.Intn(8) == 0 {
+		le.PutUint32(m.ram[wtRegs+regFPCR:], []uint32{fpcrFZ, 1 << 22, 2 << 22, fpcrDN, fpcrAH, fpcrNEP}[r.Intn(6)])
+	}
+	if r.Intn(4) == 0 {
+		le.PutUint32(m.ram[wtRegs+regFPSR:], r.Uint32()&fpsrMask)
+	}
 	r.Read(m.ram[m.phys(wtData):][:4096])
 	r.Read(m.ram[m.phys(wtData+0x1000):][:4096])
 	return m.ram
@@ -502,6 +557,27 @@ func TestWasmRandomMemory(t *testing.T) {
 		}
 	}
 	t.Logf("%d instructions, %d of them translated", wtTotal, wtTotal-wtInterpreted)
+}
+
+// TestWasmRandomFloat runs programs of floating point, most of which the
+// translation runs, but for the numbers whose exceptions it leaves to the
+// interpreter.
+func TestWasmRandomFloat(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	total, interpreted := wtTotal, wtInterpreted
+	for n := range 3000 {
+		var words []uint32
+		for len(words) < 30 {
+			if w := anyALUWord(r); w>>24&0x5f == 0x1e && legal(w) {
+				words = append(words, w)
+			}
+		}
+		compare(t, fmt.Sprintf("program %d %08x", n, words), randomImage(r, words), wtBudget)
+		if t.Failed() {
+			return
+		}
+	}
+	t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
 }
 
 // TestWasmRandomLoops runs loops of random instructions, which the
