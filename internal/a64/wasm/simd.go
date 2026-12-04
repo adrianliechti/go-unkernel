@@ -1,8 +1,9 @@
-package a64
+package wasm
 
 import (
 	"math/bits"
 
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -12,7 +13,7 @@ import (
 // registers where kw_regs has them.
 
 // vOff is where V register n is in struct kw_regs.
-func vOff(n uint32) uint32 { return regV + 16*n }
+func vOff(n uint32) uint32 { return a64.RegV + 16*n }
 
 // vHalf pushes the low (0) or high (1) 64 bits of Vn.
 func (t *wtr) vHalf(n, half uint32) {
@@ -48,9 +49,9 @@ func (t *wtr) splat(size uint32) {
 	if size == 3 {
 		return
 	}
-	c.I64Const(int64(ones(8 << size)))
+	c.I64Const(int64(a64.Ones(8 << size)))
 	c.Op(w.I64And)
-	c.I64Const(int64(replicate(1, 8<<size, 64)))
+	c.I64Const(int64(a64.Replicate(1, 8<<size, 64)))
 	c.Op(w.I64Mul)
 }
 
@@ -88,14 +89,14 @@ func (t *wtr) copyElement(inst uint32) bool {
 		return false
 	}
 	bytes := uint32(1) << size
-	at := vOff(rn(inst)) + (imm5>>(size+1))*bytes
+	at := vOff(a64.Rn(inst)) + (imm5>>(size+1))*bytes
 	switch imm4 {
 	case 0, 1: // DUP (element), DUP (general)
 		if size == 3 && q == 0 {
 			return false
 		}
 		if imm4 == 1 {
-			t.gx(rn(inst))
+			t.gx(a64.Rn(inst))
 		} else {
 			c.LocalGet(lRegs)
 			c.Mem(loadOp(int(bytes), extZero), 0, 0, at)
@@ -103,14 +104,14 @@ func (t *wtr) copyElement(inst uint32) bool {
 		t.splat(size)
 		c.LocalSet(t.t0)
 		v := func() { c.LocalGet(t.t0) }
-		t.putV(rd(inst), q, v, v)
+		t.putV(a64.Rd(inst), q, v, v)
 	case 3: // INS (general)
 		if q == 0 {
 			return false
 		}
 		c.LocalGet(lRegs)
-		t.gx(rn(inst))
-		c.Mem(storeOp(int(bytes)), 0, 0, vOff(rd(inst))+(imm5>>(size+1))*bytes)
+		t.gx(a64.Rn(inst))
+		c.Mem(storeOp(int(bytes)), 0, 0, vOff(a64.Rd(inst))+(imm5>>(size+1))*bytes)
 	case 5: // SMOV
 		if size >= 2+q {
 			return false
@@ -118,14 +119,14 @@ func (t *wtr) copyElement(inst uint32) bool {
 		c.LocalGet(lRegs)
 		c.Mem(loadOp(int(bytes), extSign64), 0, 0, at)
 		t.trunc(q)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 7: // UMOV
 		if size != 3*q && !(q == 0 && size < 3) {
 			return false
 		}
 		c.LocalGet(lRegs)
 		c.Mem(loadOp(int(bytes), extZero), 0, 0, at)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
@@ -137,26 +138,26 @@ func (t *wtr) copyElement(inst uint32) bool {
 func (t *wtr) modifiedImmediate(inst uint32) bool {
 	q, op, cmode, o2 := inst>>30&1, inst>>29&1, inst>>12&15, inst>>11&1
 	imm8 := inst>>16&7<<5 | inst>>5&31
-	d := rd(inst)
+	d := a64.Rd(inst)
 	switch {
 	case o2 == 1:
-		if cmode != 15 || op != 0 || t.isa&isaFP16 == 0 {
+		if cmode != 15 || op != 0 || t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
-		t.putVConst(d, q, replicate(expandFP(imm8, fpHalf), 16, 64))
+		t.putVConst(d, q, a64.Replicate(a64.ExpandFP(imm8, a64.FpHalf), 16, 64))
 		return true
 	case cmode == 15:
 		if op == 0 {
-			t.putVConst(d, q, replicate(expandFP(imm8, fpSingle), 32, 64))
+			t.putVConst(d, q, a64.Replicate(a64.ExpandFP(imm8, a64.FpSingle), 32, 64))
 			return true
 		}
 		if q == 0 {
 			return false
 		}
-		t.putVConst(d, q, expandFP(imm8, fpDouble))
+		t.putVConst(d, q, a64.ExpandFP(imm8, a64.FpDouble))
 		return true
 	}
-	imm := expandImm(op, cmode, imm8)
+	imm := a64.ExpandImm(op, cmode, imm8)
 	switch {
 	case cmode&9 == 1 || cmode&13 == 9: // ORR, BIC
 		half := func(h uint32) func() {
@@ -184,7 +185,7 @@ func (t *wtr) modifiedImmediate(inst uint32) bool {
 func (t *wtr) vectorLogic(inst uint32) bool {
 	c := &t.C
 	q, u, opc := inst>>30&1, inst>>29&1, inst>>22&3
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	for h := range uint32(2) {
 		if h == 1 && q == 0 {
 			break
@@ -227,7 +228,7 @@ func (t *wtr) vectorLogic(inst uint32) bool {
 // between floating-point registers.
 func (t *wtr) fmov(inst uint32) bool {
 	c := &t.C
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	switch inst & 0xfffffc00 {
 	case 0x1e260000: // FMOV Wd, Sn
 		c.LocalGet(lRegs)
@@ -252,19 +253,19 @@ func (t *wtr) fmov(inst uint32) bool {
 	case 0x1e604000: // FMOV Dd, Dn
 		t.putV(d, 0, func() { t.vHalf(n, 0) }, nil)
 	case 0x1ee60000, 0x9ee60000: // FMOV Wd, Hn; FMOV Xd, Hn
-		if t.isa&isaFP16 == 0 {
+		if t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
 		c.LocalGet(lRegs)
 		c.Mem(w.I64Load16U, 0, 1, vOff(n))
 		t.sx(d)
 	case 0x1ee70000, 0x9ee70000: // FMOV Hd, Wn; FMOV Hd, Xn
-		if t.isa&isaFP16 == 0 {
+		if t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
 		t.putV(d, 0, func() { t.gx(n); c.I64Const(0xffff); c.Op(w.I64And) }, nil)
 	case 0x1ee04000: // FMOV Hd, Hn
-		if t.isa&isaFP16 == 0 {
+		if t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
 		t.putV(d, 0, func() { c.LocalGet(lRegs); c.Mem(w.I64Load16U, 0, 1, vOff(n)) }, nil)

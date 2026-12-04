@@ -1,9 +1,14 @@
-package a64
+// Package wasm translates AArch64 guest code to WebAssembly, a block at a
+// time, for the JIT of internal/wasm in a browser. What it knows of the
+// architecture is the interpreter's (internal/a64), which also runs what the
+// translator leaves.
+package wasm
 
 import (
 	"encoding/binary"
 	"sync"
 
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -71,12 +76,12 @@ type wtr struct {
 	follow int64 // where the next instruction is, if not after this one
 	end    int64 // the end of the bytes that the block was made from
 
-	half bool // the numbers of the instruction are of half precision (wasm_half.go)
+	half bool // the numbers of the instruction are of half precision (half.go)
 }
 
 // wArch is AArch64 for a w.Block.
 var wArch = func() *w.Arch {
-	a := &w.Arch{PC: regPC, Align: 4, KindBits: 3}
+	a := &w.Arch{PC: a64.RegPC, Align: 4, KindBits: 3}
 	for n := range a.RegOff {
 		a.RegOff[n] = regOff(n)
 	}
@@ -129,7 +134,7 @@ func (t *wtr) restore(s wsnap) {
 
 func regOff(n int) uint32 {
 	if n == 31 {
-		return regSP
+		return a64.RegSP
 	}
 	return uint32(8 * n)
 }
@@ -187,7 +192,7 @@ func (t *wtr) here() int64 { return t.addr[t.i] }
 // reports whether it does.
 func (t *wtr) goOn(d int64) bool {
 	to := t.here() + d
-	if !wasmFollow || d <= 0 || to >= 4096 || t.i+1 >= wjMaxBlock {
+	if !optFollow || d <= 0 || to >= 4096 || t.i+1 >= wjMaxBlock {
 		return false
 	}
 	t.follow = to
@@ -225,13 +230,13 @@ func (t *wtr) StoreFlags(k uint32) {
 		}
 	}
 	t.nzcv()
-	c.Mem(w.I32Store, 0, 2, regNZCV)
+	c.Mem(w.I32Store, 0, 2, a64.RegNZCV)
 }
 
 // EnterLoop has a loop start with the flags in nz.
 func (t *wtr) EnterLoop(c *w.Code) {
 	c.LocalGet(lRegs)
-	c.Mem(w.I32Load, 0, 2, regNZCV)
+	c.Mem(w.I32Load, 0, 2, a64.RegNZCV)
 	c.LocalSet(t.nz)
 }
 
@@ -288,7 +293,7 @@ func (t *wtr) nzcv() {
 	switch t.fk {
 	case fkMem:
 		c.LocalGet(lRegs)
-		c.Mem(w.I32Load, 0, 2, regNZCV)
+		c.Mem(w.I32Load, 0, 2, a64.RegNZCV)
 	case fkLocal:
 		c.LocalGet(t.nz)
 	case fkLogic:
@@ -703,7 +708,7 @@ func (t *wtr) addSub(inst, sf uint32, x, y func(), sp bool) {
 		c.LocalGet(t.fb)
 		c.Op(op)
 		t.trunc(sf)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 		t.fk, t.fw = fkAdd, 32<<sf
 		if sub {
 			t.fk = fkSub
@@ -715,9 +720,9 @@ func (t *wtr) addSub(inst, sf uint32, x, y func(), sp bool) {
 	c.Op(op)
 	t.trunc(sf)
 	if sp {
-		t.ssp(rd(inst))
+		t.ssp(a64.Rd(inst))
 	} else {
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	}
 }
 
@@ -731,12 +736,12 @@ func (t *wtr) logical(inst, sf uint32, x, y func(), sp bool) {
 	switch {
 	case opc == 3:
 		c.LocalTee(t.fr)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 		t.fk, t.fw = fkLogic, 32<<sf
 	case sp:
-		t.ssp(rd(inst))
+		t.ssp(a64.Rd(inst))
 	default:
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	}
 }
 
@@ -744,7 +749,7 @@ func (t *wtr) logical(inst, sf uint32, x, y func(), sp bool) {
 func (t *wtr) rotr(l uint32, n, sf uint32) {
 	c := &t.C
 	c.LocalGet(l)
-	if n%width(sf) == 0 {
+	if n%a64.Width(sf) == 0 {
 		return
 	}
 	if sf == 1 {
@@ -760,10 +765,10 @@ func (t *wtr) rotr(l uint32, n, sf uint32) {
 func (t *wtr) dpImm(inst uint32) bool {
 	c := &t.C
 	sf := inst >> 31
-	wd := width(sf)
+	wd := a64.Width(sf)
 	switch inst >> 23 & 7 {
 	case 0, 1: // ADR, ADRP
-		imm := int64(sextend(uint64(inst>>5&0x7ffff<<2|inst>>29&3), 21))
+		imm := int64(a64.Sextend(uint64(inst>>5&0x7ffff<<2|inst>>29&3), 21))
 		if sf == 0 {
 			t.pushPC(t.i, imm)
 		} else {
@@ -771,22 +776,22 @@ func (t *wtr) dpImm(inst uint32) bool {
 			c.I64Const(imm << 12)
 			c.Op(w.I64Add)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 2: // ADD, SUB (immediate)
 		imm := int64(inst >> 10 & 0xfff)
 		if inst>>22&1 != 0 {
 			imm <<= 12
 		}
-		t.addSub(inst, sf, func() { t.gsp(rn(inst)) }, func() { c.I64Const(imm) }, true)
+		t.addSub(inst, sf, func() { t.gsp(a64.Rn(inst)) }, func() { c.I64Const(imm) }, true)
 	case 4: // logical (immediate)
 		if sf == 0 && inst>>22&1 != 0 {
 			return false
 		}
-		imm, _, ok := decodeBitMasks(inst>>22&1, inst>>10&63, inst>>16&63, true, wd)
+		imm, _, ok := a64.DecodeBitMasks(inst>>22&1, inst>>10&63, inst>>16&63, true, wd)
 		if !ok {
 			return false
 		}
-		t.logical(inst, sf, func() { t.gx(rn(inst)) }, func() { c.I64Const(int64(imm)) }, true)
+		t.logical(inst, sf, func() { t.gx(a64.Rn(inst)) }, func() { c.I64Const(int64(imm)) }, true)
 	case 5: // MOVN, MOVZ, MOVK
 		opc, hw := inst>>29&3, inst>>21&3
 		if opc == 1 || sf == 0 && hw >= 2 {
@@ -796,28 +801,28 @@ func (t *wtr) dpImm(inst uint32) bool {
 		imm := uint64(inst>>5&0xffff) << shift
 		switch opc {
 		case 0:
-			c.I64Const(int64(^imm & ones(wd)))
+			c.I64Const(int64(^imm & a64.Ones(wd)))
 		case 2:
 			c.I64Const(int64(imm))
 		case 3:
-			t.gx(rd(inst))
+			t.gx(a64.Rd(inst))
 			c.I64Const(int64(^(uint64(0xffff) << shift)))
 			c.Op(w.I64And)
 			c.I64Const(int64(imm))
 			c.Op(w.I64Or)
 			t.trunc(sf)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 6: // SBFM, BFM, UBFM
 		opc, n, immr, imms := inst>>29&3, inst>>22&1, inst>>16&63, inst>>10&63
 		if opc == 3 || n != sf || sf == 0 && (immr|imms)&32 != 0 {
 			return false
 		}
-		wmask, tmask, ok := decodeBitMasks(n, imms, immr, false, wd)
+		wmask, tmask, ok := a64.DecodeBitMasks(n, imms, immr, false, wd)
 		if !ok {
 			return false
 		}
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		t.trunc(sf)
 		c.LocalSet(t.t0)
 		t.rotr(t.t0, immr, sf)
@@ -832,23 +837,23 @@ func (t *wtr) dpImm(inst uint32) bool {
 			c.Op(w.I64ShrU)
 			c.I64Const(1)
 			c.Op(w.I64And, w.I64Sub)
-			c.I64Const(int64(ones(wd) &^ tmask))
+			c.I64Const(int64(a64.Ones(wd) &^ tmask))
 			c.Op(w.I64And)
 			c.LocalGet(t.t1)
 			c.I64Const(int64(tmask))
 			c.Op(w.I64And, w.I64Or)
 		case 1: // BFM
-			t.gx(rd(inst))
+			t.gx(a64.Rd(inst))
 			t.trunc(sf)
 			c.LocalSet(t.t2)
 			c.LocalGet(t.t2)
-			c.I64Const(int64(ones(wd) &^ wmask))
+			c.I64Const(int64(a64.Ones(wd) &^ wmask))
 			c.Op(w.I64And)
 			c.LocalGet(t.t1)
 			c.Op(w.I64Or)
 			c.LocalSet(t.t1)
 			c.LocalGet(t.t2)
-			c.I64Const(int64(ones(wd) &^ tmask))
+			c.I64Const(int64(a64.Ones(wd) &^ tmask))
 			c.Op(w.I64And)
 			c.LocalGet(t.t1)
 			c.I64Const(int64(tmask))
@@ -858,7 +863,7 @@ func (t *wtr) dpImm(inst uint32) bool {
 			c.I64Const(int64(tmask))
 			c.Op(w.I64And)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 7: // EXTR
 		if inst>>29&3 != 0 || inst>>21&1 != 0 || inst>>22&1 != sf || sf == 0 && inst>>15&1 != 0 {
 			return false
@@ -866,24 +871,24 @@ func (t *wtr) dpImm(inst uint32) bool {
 		lsb := inst >> 10 & 63
 		switch {
 		case lsb == 0:
-			t.gx(rm(inst))
+			t.gx(a64.Rm(inst))
 			t.trunc(sf)
 		case sf == 1:
-			t.gx(rm(inst))
+			t.gx(a64.Rm(inst))
 			c.I64Const(int64(lsb))
 			c.Op(w.I64ShrU)
-			t.gx(rn(inst))
+			t.gx(a64.Rn(inst))
 			c.I64Const(int64(64 - lsb))
 			c.Op(w.I64Shl, w.I64Or)
 		default:
-			t.gw(rm(inst))
+			t.gw(a64.Rm(inst))
 			c.I32Const(int32(lsb))
 			c.Op(w.I32ShrU)
-			t.gw(rn(inst))
+			t.gw(a64.Rn(inst))
 			c.I32Const(int32(32 - lsb))
 			c.Op(w.I32Shl, w.I32Or, w.I64ExtendI32U)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
@@ -936,7 +941,7 @@ func (t *wtr) extended(r, option, shift uint32) {
 	case option&4 != 0:
 		c.Op([3]byte{w.I64Extend8S, w.I64Extend16S, w.I64Extend32S}[option&3])
 	default:
-		c.I64Const(int64(ones(uint32(size))))
+		c.I64Const(int64(a64.Ones(uint32(size))))
 		c.Op(w.I64And)
 	}
 	if shift != 0 {
@@ -948,7 +953,7 @@ func (t *wtr) extended(r, option, shift uint32) {
 func (t *wtr) dpReg(inst uint32) bool {
 	c := &t.C
 	sf := inst >> 31
-	wd := width(sf)
+	wd := a64.Width(sf)
 	if inst>>28&1 == 0 {
 		switch {
 		case inst>>24&1 == 0: // logical (shifted register)
@@ -957,25 +962,25 @@ func (t *wtr) dpReg(inst uint32) bool {
 				return false
 			}
 			y := func() {
-				t.shifted(rm(inst), inst>>22&3, amount, sf)
+				t.shifted(a64.Rm(inst), inst>>22&3, amount, sf)
 				if inst>>21&1 != 0 {
-					c.I64Const(int64(ones(wd)))
+					c.I64Const(int64(a64.Ones(wd)))
 					c.Op(w.I64Xor)
 				}
 			}
-			t.logical(inst, sf, func() { t.gx(rn(inst)) }, y, false)
+			t.logical(inst, sf, func() { t.gx(a64.Rn(inst)) }, y, false)
 		case inst>>21&1 == 0: // add, sub (shifted register)
 			shift, amount := inst>>22&3, inst>>10&63
 			if shift == 3 || sf == 0 && amount >= 32 {
 				return false
 			}
-			t.addSub(inst, sf, func() { t.gx(rn(inst)) }, func() { t.shifted(rm(inst), shift, amount, sf) }, false)
+			t.addSub(inst, sf, func() { t.gx(a64.Rn(inst)) }, func() { t.shifted(a64.Rm(inst), shift, amount, sf) }, false)
 		default: // add, sub (extended register)
 			amount := inst >> 10 & 7
 			if inst>>22&3 != 0 || amount > 4 {
 				return false
 			}
-			t.addSub(inst, sf, func() { t.gsp(rn(inst)) }, func() { t.extended(rm(inst), inst>>13&7, amount) }, true)
+			t.addSub(inst, sf, func() { t.gsp(a64.Rn(inst)) }, func() { t.extended(a64.Rm(inst), inst>>13&7, amount) }, true)
 		}
 		return true
 	}
@@ -984,12 +989,12 @@ func (t *wtr) dpReg(inst uint32) bool {
 		if inst>>10&63 != 0 {
 			return false
 		}
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		t.trunc(sf)
 		c.LocalSet(t.t0)
-		t.gx(rm(inst))
+		t.gx(a64.Rm(inst))
 		if inst>>30&1 != 0 {
-			c.I64Const(int64(ones(wd)))
+			c.I64Const(int64(a64.Ones(wd)))
 			c.Op(w.I64Xor)
 		}
 		t.trunc(sf)
@@ -1003,25 +1008,25 @@ func (t *wtr) dpReg(inst uint32) bool {
 			c.LocalGet(t.t2)
 			c.Op(w.I64Add)
 			t.trunc(sf)
-			t.sx(rd(inst))
+			t.sx(a64.Rd(inst))
 			return true
 		}
 		t.adcs(sf)
 		c.LocalGet(t.fs)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case op2 == 2: // CCMN, CCMP
 		if inst>>10&1 != 0 || inst>>4&1 != 0 || inst>>29&1 == 0 {
 			return false
 		}
 		t.cond(inst >> 12 & 15)
 		c.LocalSet(t.u0)
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		t.trunc(sf)
 		c.LocalSet(t.fa)
 		if inst>>11&1 != 0 {
 			c.I64Const(int64(inst >> 16 & 31))
 		} else {
-			t.gx(rm(inst))
+			t.gx(a64.Rm(inst))
 			t.trunc(sf)
 		}
 		c.LocalSet(t.fb)
@@ -1036,8 +1041,8 @@ func (t *wtr) dpReg(inst uint32) bool {
 		if inst>>29&1 != 0 || op > 1 {
 			return false
 		}
-		t.gx(rn(inst))
-		t.gx(rm(inst))
+		t.gx(a64.Rn(inst))
+		t.gx(a64.Rm(inst))
 		if inst>>30&1 != 0 {
 			c.I64Const(-1)
 			c.Op(w.I64Xor)
@@ -1049,7 +1054,7 @@ func (t *wtr) dpReg(inst uint32) bool {
 		t.cond(inst >> 12 & 15)
 		c.Select()
 		t.trunc(sf)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case op2 == 6 && inst>>30&1 == 0:
 		if inst>>29&1 != 0 {
 			return false
@@ -1057,10 +1062,10 @@ func (t *wtr) dpReg(inst uint32) bool {
 		return t.twoSource(inst, sf)
 	case op2 == 6 && inst>>16&31 == 1 && inst>>29&1 == 0: // PACIA to AUTDB, XPACI, XPACD
 		op := inst >> 10 & 63
-		if sf == 0 || t.isa&isaPAuth == 0 || op >= 18 || op >= 8 && rn(inst) != 31 {
+		if sf == 0 || t.isa&a64.IsaPAuth == 0 || op >= 18 || op >= 8 && a64.Rn(inst) != 31 {
 			return false
 		}
-		t.gx(rd(inst))
+		t.gx(a64.Rd(inst))
 		t.pacPlain()
 		return true
 	case op2 == 6:
@@ -1158,10 +1163,10 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 	c := &t.C
 	switch op := inst >> 10 & 63; op {
 	case 2, 3: // UDIV, SDIV
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		t.trunc(sf)
 		c.LocalSet(t.t0)
-		t.gx(rm(inst))
+		t.gx(a64.Rm(inst))
 		t.trunc(sf)
 		c.LocalSet(t.t1)
 		c.LocalGet(t.t1)
@@ -1200,23 +1205,23 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 		}
 		c.End()
 		t.trunc(sf)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 8, 9, 10, 11: // LSLV, LSRV, ASRV, RORV
 		if sf == 1 {
-			t.gx(rn(inst))
-			t.gx(rm(inst))
+			t.gx(a64.Rn(inst))
+			t.gx(a64.Rm(inst))
 			c.Op([4]byte{w.I64Shl, w.I64ShrU, w.I64ShrS, w.I64Rotr}[op&3])
 		} else {
-			t.gw(rn(inst))
-			t.gw(rm(inst))
+			t.gw(a64.Rn(inst))
+			t.gw(a64.Rm(inst))
 			c.Op([4]byte{w.I32Shl, w.I32ShrU, w.I32ShrS, w.I32Rotr}[op&3], w.I64ExtendI32U)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 16, 17, 18, 19, 20, 21, 22, 23: // CRC32, CRC32C
 		// A step for each bit of the low size bytes of Rm, 32 at a time:
 		// the reflected polynomial where the low bit is set.
 		size := 1 << (op & 3)
-		if t.isa&isaCRC32 == 0 || (size == 8) != (sf == 1) {
+		if t.isa&a64.IsaCRC32 == 0 || (size == 8) != (sf == 1) {
 			return false
 		}
 		poly := int64(w.CRC32IEEE)
@@ -1224,11 +1229,11 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 			poly = w.CRC32Castagnoli
 		}
 		crc, v, k := t.t0, t.t1, t.t2
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		c.I64Const(0xffffffff)
 		c.Op(w.I64And)
 		c.LocalSet(crc)
-		t.gx(rm(inst))
+		t.gx(a64.Rm(inst))
 		c.LocalSet(v)
 		for half := 0; half < size; half += 4 {
 			c.LocalGet(crc)
@@ -1246,13 +1251,13 @@ func (t *wtr) twoSource(inst, sf uint32) bool {
 			w.CRC32(c, crc, k, 8*min(4, size-half), poly)
 		}
 		c.LocalGet(crc)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 12: // PACGA: the code, zero, in the upper half
-		if sf == 0 || t.isa&isaPAuth == 0 {
+		if sf == 0 || t.isa&a64.IsaPAuth == 0 {
 			return false
 		}
 		c.I64Const(0)
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
@@ -1297,9 +1302,9 @@ func (t *wtr) oneSource(inst, sf uint32) bool {
 	// The value in t0 (64 bits) or ft (32 bits).
 	l := t.t0
 	if sf == 1 {
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 	} else {
-		t.gw(rn(inst))
+		t.gw(a64.Rn(inst))
 		l = t.ft
 	}
 	c.LocalSet(l)
@@ -1308,7 +1313,7 @@ func (t *wtr) oneSource(inst, sf uint32) bool {
 		if sf == 0 {
 			c.Op(w.I64ExtendI32U)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	}
 	bytes := func(sf uint32) { // reverses the bytes of l
 		if sf == 1 {
@@ -1385,39 +1390,39 @@ func (t *wtr) threeSource(inst, sf uint32) bool {
 	switch op31 {
 	case 0: // MADD, MSUB
 		if sf == 1 {
-			t.gx(ra(inst))
-			t.gx(rn(inst))
-			t.gx(rm(inst))
+			t.gx(a64.Ra(inst))
+			t.gx(a64.Rn(inst))
+			t.gx(a64.Rm(inst))
 			c.Op(w.I64Mul)
 			c.Op([2]byte{w.I64Add, w.I64Sub}[o0])
 		} else {
-			t.gw(ra(inst))
-			t.gw(rn(inst))
-			t.gw(rm(inst))
+			t.gw(a64.Ra(inst))
+			t.gw(a64.Rn(inst))
+			t.gw(a64.Rm(inst))
 			c.Op(w.I32Mul)
 			c.Op([2]byte{w.I32Add, w.I32Sub}[o0], w.I64ExtendI32U)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 1, 5: // SMADDL, SMSUBL, UMADDL, UMSUBL
 		ext := byte(w.I64ExtendI32S)
 		if op31 == 5 {
 			ext = w.I64ExtendI32U
 		}
-		t.gx(ra(inst))
-		t.gw(rn(inst))
+		t.gx(a64.Ra(inst))
+		t.gw(a64.Rn(inst))
 		c.Op(ext)
-		t.gw(rm(inst))
+		t.gw(a64.Rm(inst))
 		c.Op(ext, w.I64Mul)
 		c.Op([2]byte{w.I64Add, w.I64Sub}[o0])
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	case 2, 6: // SMULH, UMULH
 		if o0 != 0 {
 			return false
 		}
 		const m = 0xffffffff
-		t.gx(rn(inst))
+		t.gx(a64.Rn(inst))
 		c.LocalSet(t.t0)
-		t.gx(rm(inst))
+		t.gx(a64.Rm(inst))
 		c.LocalSet(t.t1)
 		half := func(l uint32, hi bool) {
 			c.LocalGet(l)
@@ -1466,7 +1471,7 @@ func (t *wtr) threeSource(inst, sf uint32) bool {
 			c.LocalGet(t.t0)
 			c.Op(w.I64And, w.I64Sub)
 		}
-		t.sx(rd(inst))
+		t.sx(a64.Rd(inst))
 	default:
 		return false
 	}
@@ -1477,7 +1482,7 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 	c := &t.C
 	switch {
 	case inst&0x7c000000 == 0x14000000: // B, BL
-		d := int64(sextend(uint64(inst&0x3ffffff)<<2, 28))
+		d := int64(a64.Sextend(uint64(inst&0x3ffffff)<<2, 28))
 		if inst>>31 != 0 {
 			t.pushPC(t.i, 4)
 			t.sx(30)
@@ -1492,8 +1497,8 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		t.target(d)
 		return true, true
 	case inst&0x7e000000 == 0x34000000: // CBZ, CBNZ
-		d := int64(sextend(uint64(inst>>5&0x7ffff)<<2, 21))
-		t.gx(rd(inst))
+		d := int64(a64.Sextend(uint64(inst>>5&0x7ffff)<<2, 21))
+		t.gx(a64.Rd(inst))
 		t.trunc(inst >> 31)
 		c.Op(w.I64Eqz)
 		if inst>>24&1 != 0 {
@@ -1501,9 +1506,9 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		}
 		return t.side(d)
 	case inst&0x7e000000 == 0x36000000: // TBZ, TBNZ
-		d := int64(sextend(uint64(inst>>5&0x3fff)<<2, 16))
+		d := int64(a64.Sextend(uint64(inst>>5&0x3fff)<<2, 16))
 		b := inst>>31<<5 | inst>>19&31
-		t.gx(rd(inst))
+		t.gx(a64.Rd(inst))
 		c.I64Const(int64(b))
 		c.Op(w.I64ShrU)
 		c.I64Const(1)
@@ -1513,7 +1518,7 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		}
 		return t.side(d)
 	case inst&0xff000010 == 0x54000000: // B.cond
-		d := int64(sextend(uint64(inst>>5&0x7ffff)<<2, 21))
+		d := int64(a64.Sextend(uint64(inst>>5&0x7ffff)<<2, 21))
 		if inst&15 >= 14 {
 			if t.again(d) {
 				return true, true
@@ -1534,13 +1539,13 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 	case inst&0xffc00000 == 0xd5000000:
 		return t.system(inst), false
 	case inst&0xfe000000 == 0xd6000000: // BR, BLR, RET; their forms that authenticate
-		opc, op2, op3, op4, n := inst>>21&15, inst>>16&31, inst>>10&63, inst&31, rn(inst)
+		opc, op2, op3, op4, n := inst>>21&15, inst>>16&31, inst>>10&63, inst&31, a64.Rn(inst)
 		auth := false
 		switch {
 		case op2 != 31:
 			return false, false
 		case op3 == 0 && op4 == 0 && opc <= 2:
-		case op3>>1 == 1 && t.isa&isaPAuth != 0:
+		case op3>>1 == 1 && t.isa&a64.IsaPAuth != 0:
 			switch opc {
 			case 0, 1: // BRAAZ, BRABZ, BLRAAZ, BLRABZ
 				if op4 != 31 {
@@ -1578,11 +1583,11 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 
 func (t *wtr) system(inst uint32) bool {
 	c := &t.C
-	l, op0, op1, crn, op2, r := inst>>21&1, inst>>19&3, inst>>16&7, inst>>12&15, inst>>5&7, rd(inst)
+	l, op0, op1, crn, op2, r := inst>>21&1, inst>>19&3, inst>>16&7, inst>>12&15, inst>>5&7, a64.Rd(inst)
 	switch {
 	case op0 == 0 && l == 0 && crn == 2 && op1 == 3 && r == 31: // hints
-		if t.isa&isaPAuth != 0 && pacHint(inst) {
-			t.gx(hintReg(inst))
+		if t.isa&a64.IsaPAuth != 0 && a64.PacHint(inst) {
+			t.gx(a64.HintReg(inst))
 			t.pacPlain()
 		}
 		return true
@@ -1604,31 +1609,31 @@ func (t *wtr) system(inst uint32) bool {
 		return true
 	case op0 >= 2:
 		switch inst & 0x1fffe0 {
-		case regTPIDR0:
+		case a64.RegTPIDR0:
 			if l != 0 {
 				c.LocalGet(lRegs)
-				c.Mem(w.I64Load, 0, 3, regTPIDR)
+				c.Mem(w.I64Load, 0, 3, a64.RegTPIDR)
 				t.sx(r)
 			} else {
 				c.LocalGet(lRegs)
 				t.gx(r)
-				c.Mem(w.I64Store, 0, 3, regTPIDR)
+				c.Mem(w.I64Store, 0, 3, a64.RegTPIDR)
 			}
 			return true
-		case regFPCRSys, regFPSRSys:
-			at := uint32(regFPCR)
-			mask := uint32(fpsrMask)
-			if inst&0x1fffe0 == regFPCRSys {
+		case a64.RegFPCRSys, a64.RegFPSRSys:
+			at := uint32(a64.RegFPCR)
+			mask := uint32(a64.FpsrMask)
+			if inst&0x1fffe0 == a64.RegFPCRSys {
 				// fpcrWritable: what MSR keeps.
-				mask = fpcrAHP | fpcrDN | fpcrFZ | fpcrRMode
-				if t.isa&isaFP16 != 0 {
-					mask |= fpcrFZ16
+				mask = a64.FpcrAHP | a64.FpcrDN | a64.FpcrFZ | a64.FpcrRMode
+				if t.isa&a64.IsaFP16 != 0 {
+					mask |= a64.FpcrFZ16
 				}
-				if t.isa&isaAFP != 0 {
-					mask |= fpcrFIZ | fpcrAH | fpcrNEP
+				if t.isa&a64.IsaAFP != 0 {
+					mask |= a64.FpcrFIZ | a64.FpcrAH | a64.FpcrNEP
 				}
 			} else {
-				at = regFPSR
+				at = a64.RegFPSR
 			}
 			if l != 0 {
 				c.LocalGet(lRegs)
@@ -1643,7 +1648,7 @@ func (t *wtr) system(inst uint32) bool {
 				c.Mem(w.I32Store, 0, 2, at)
 			}
 			return true
-		case regNZCVSys:
+		case a64.RegNZCVSys:
 			if l != 0 {
 				t.nzcv()
 				c.Op(w.I64ExtendI32U)
@@ -1665,13 +1670,13 @@ func (t *wtr) system(inst uint32) bool {
 // (readSysreg), or -1.
 func constSysreg(reg uint32) int64 {
 	switch reg {
-	case regCTR:
+	case a64.RegCTR:
 		return 0x8444c004
-	case regDCZID:
+	case a64.RegDCZID:
 		return 4
-	case regCNTFRQ:
+	case a64.RegCNTFRQ:
 		return 1_000_000_000
-	case regTPIDRRO, regREVIDR:
+	case a64.RegTPIDRRO, a64.RegREVIDR:
 		return 0
 	}
 	return -1
@@ -1699,11 +1704,11 @@ func (t *wtr) mem(inst uint32) bool {
 	c := &t.C
 	switch {
 	case inst&0xff200400 == 0xf8200400: // LDRAA, LDRAB: an LDR of the base as it is
-		word, ok := ldraWord(inst)
-		if !ok || t.isa&isaPAuth == 0 || inst>>11&1 != 0 && rn(inst) == rd(inst) && rn(inst) != 31 {
+		word, ok := a64.LdraWord(inst)
+		if !ok || t.isa&a64.IsaPAuth == 0 || inst>>11&1 != 0 && a64.Rn(inst) == a64.Rd(inst) && a64.Rn(inst) != 31 {
 			return false
 		}
-		t.gsp(rn(inst))
+		t.gsp(a64.Rn(inst))
 		t.pacPlain()
 		return t.mem(word)
 	case inst&0x3f000000 == 0x08000000:
@@ -1719,79 +1724,79 @@ func (t *wtr) mem(inst uint32) bool {
 		return t.mem(inst &^ (3 << 10))
 	case inst&0x3f200c00 == 0x19000000:
 		// LDAPUR and STLUR: LDUR and STUR, aligned.
-		word, ok := rcpcWord(inst)
-		if !ok || t.isa&isaLRCPC2 == 0 {
+		word, ok := a64.RcpcWord(inst)
+		if !ok || t.isa&a64.IsaLRCPC2 == 0 {
 			return false
 		}
-		t.gsp(rn(inst))
-		c.I64Const(sext(inst>>12&0x1ff, 9))
+		t.gsp(a64.Rn(inst))
+		c.I64Const(a64.Sext(inst>>12&0x1ff, 9))
 		c.Op(w.I64Add)
 		c.LocalSet(t.va)
 		t.aligned(1 << (inst >> 30))
 		return t.mem(word)
 	}
-	m, ok := decodeMem(inst)
+	m, ok := a64.DecodeMem(inst)
 	if !ok {
 		return false
 	}
-	if m.prefetch {
+	if m.Prefetch {
 		return true
 	}
 	ext := extZero
-	if !m.vec && !m.store {
-		switch m.kind {
-		case mSingle:
+	if !m.Vec && !m.Store {
+		switch m.Kind {
+		case a64.MSingle:
 			switch inst >> 22 & 3 {
 			case 2:
 				ext = extSign64
 			case 3:
 				ext = extSign32
 			}
-		case mPair:
+		case a64.MPair:
 			if inst>>30 == 1 {
 				ext = extSign64
 			}
-		case mLiteral:
+		case a64.MLiteral:
 			if inst>>30 == 2 {
 				ext = extSign64
 			}
 		}
 	}
-	el := int(m.elem)
-	if el != 1 && el != 2 && el != 4 && el != 8 && el != 16 || !m.vec && el == 16 {
+	el := int(m.Elem)
+	if el != 1 && el != 2 && el != 4 && el != 8 && el != 16 || !m.Vec && el == 16 {
 		return false
 	}
 	// The address.
-	if m.kind == mLiteral {
-		t.pushPC(t.i, m.lit)
+	if m.Kind == a64.MLiteral {
+		t.pushPC(t.i, m.Lit)
 	} else {
-		t.gsp(uint32(m.base))
+		t.gsp(uint32(m.Base))
 		c.LocalTee(t.base)
 		switch {
-		case m.regoff:
-			t.extended(uint32(m.rm), uint32(m.option), uint32(m.shift))
+		case m.Regoff:
+			t.extended(uint32(m.Rm), uint32(m.Option), uint32(m.Shift))
 			c.Op(w.I64Add)
-		case m.disp != 0:
-			c.I64Const(m.disp)
+		case m.Disp != 0:
+			c.I64Const(m.Disp)
 			c.Op(w.I64Add)
 		}
 	}
 	c.LocalSet(t.va)
 	// A pair is two accesses, which may be on two pages: both are looked
 	// up before either is made.
-	regs := []uint32{uint32(m.rt)}
-	if m.kind == mPair {
-		regs = append(regs, uint32(m.rt2))
-		t.host(el, m.store)
+	regs := []uint32{uint32(m.Rt)}
+	if m.Kind == a64.MPair {
+		regs = append(regs, uint32(m.Rt2))
+		t.host(el, m.Store)
 		c.LocalSet(t.h)
 		c.LocalGet(t.va)
 		c.I64Const(int64(el))
 		c.Op(w.I64Add)
 		c.LocalSet(t.va)
-		t.host(el, m.store)
+		t.host(el, m.Store)
 		c.LocalSet(t.h2)
 	} else {
-		t.host(int(m.total), m.store)
+		t.host(int(m.Total), m.Store)
 		c.LocalSet(t.h)
 	}
 	for k, r := range regs {
@@ -1801,32 +1806,32 @@ func (t *wtr) mem(inst uint32) bool {
 			c.LocalGet(t.h2)
 			c.LocalSet(t.h)
 		}
-		vreg := uint32(regV) + 16*r
+		vreg := uint32(a64.RegV) + 16*r
 		switch {
-		case m.store && m.vec && el == 16:
+		case m.Store && m.Vec && el == 16:
 			for half := uint32(0); half < 16; half += 8 {
 				c.LocalGet(t.h)
 				c.LocalGet(lRegs)
 				c.Mem(w.I64Load, 0, 3, vreg+half)
 				c.Mem(w.I64Store, 0, 0, at+half)
 			}
-		case m.store && m.vec:
+		case m.Store && m.Vec:
 			c.LocalGet(t.h)
 			c.LocalGet(lRegs)
 			c.Mem(w.I64Load, 0, 3, vreg)
 			c.Mem(storeOp(el), 0, 0, at)
-		case m.store:
+		case m.Store:
 			c.LocalGet(t.h)
 			t.gx(r)
 			c.Mem(storeOp(el), 0, 0, at)
-		case m.vec && el == 16:
+		case m.Vec && el == 16:
 			for half := uint32(0); half < 16; half += 8 {
 				c.LocalGet(lRegs)
 				c.LocalGet(t.h)
 				c.Mem(w.I64Load, 0, 0, at+half)
 				c.Mem(w.I64Store, 0, 3, vreg+half)
 			}
-		case m.vec:
+		case m.Vec:
 			c.LocalGet(lRegs)
 			c.LocalGet(t.h)
 			c.Mem(loadOp(el, extZero), 0, 0, at)
@@ -1843,17 +1848,17 @@ func (t *wtr) mem(inst uint32) bool {
 			c.LocalSet([2]uint32{t.t0, t.t1}[k])
 		}
 	}
-	if !m.store && !m.vec {
+	if !m.Store && !m.Vec {
 		for k, r := range regs {
 			c.LocalGet([2]uint32{t.t0, t.t1}[k])
 			t.sx(r)
 		}
 	}
-	if m.wback {
+	if m.Wback {
 		c.LocalGet(t.base)
-		c.I64Const(m.wdisp)
+		c.I64Const(m.Wdisp)
 		c.Op(w.I64Add)
-		t.ssp(uint32(m.base))
+		t.ssp(uint32(m.Base))
 	}
 	return true
 }
@@ -1865,9 +1870,9 @@ func (t *wtr) exclusive(inst uint32) bool {
 	c := &t.C
 	size, o2, load, o1, o0 := inst>>30, inst>>23&1, inst>>22&1 != 0, inst>>21&1, inst>>15&1
 	bytes := 1 << size
-	n, r, st, r2 := rn(inst), rd(inst), rm(inst), ra(inst)
+	n, r, st, r2 := a64.Rn(inst), a64.Rd(inst), a64.Rm(inst), a64.Ra(inst)
 	excl := o2 == 0 && o1 == 0
-	cas := o2 == 1 && o1 == 1 && r2 == 31 && t.isa&isaLSE != 0
+	cas := o2 == 1 && o1 == 1 && r2 == 31 && t.isa&a64.IsaLSE != 0
 	switch {
 	case o2 == 0 && o1 == 1 && size >= 2: // LDXP, STXP and their acquire and release forms
 		t.gsp(n)
@@ -1875,7 +1880,7 @@ func (t *wtr) exclusive(inst uint32) bool {
 		t.exclusivePair(1<<size, load, r, r2, st)
 		return true
 	case o2 == 0 && o1 == 1: // CASP
-		if r2 != 31 || t.isa&isaLSE == 0 || st&1 != 0 || r&1 != 0 {
+		if r2 != 31 || t.isa&a64.IsaLSE == 0 || st&1 != 0 || r&1 != 0 {
 			return false
 		}
 		t.gsp(n)
@@ -1894,7 +1899,7 @@ func (t *wtr) exclusive(inst uint32) bool {
 	}
 	// Not aligned: the interpreter judges.
 	t.aligned(bytes)
-	key := int64(exclKey(0, uint8(bytes)))
+	key := int64(a64.ExclKey(0, uint8(bytes)))
 	setMonitor := func(v func()) {
 		c.I32Const(0)
 		v()
@@ -1972,17 +1977,17 @@ func loadOp(el int, ext int) byte {
 	return w.I64Load
 }
 
-// translateWasm translates the block at offset off of page, and returns its
+// translate translates the block at offset off of page, and returns its
 // function, how many instructions it has (zero if not even the first could
 // be translated) and the offsets in the page that it branches to.
-func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, n int, targets []uint64) {
+func translate(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, n int, targets []uint64) {
 	t := newWtr(page, off, isa, fill)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
 		return f, 0, nil
 	}
-	if t.SelfLoop && wasmLoops {
+	if t.SelfLoop && optLoops {
 		// Again, as a loop.
 		t.free()
 		t = newWtr(page, off, isa, fill)
@@ -1994,18 +1999,18 @@ func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f w.Func, 
 	return t.Finish(n, int(t.end)-int(off)), n, t.Targets
 }
 
-// wasmLoops has blocks that branch back to their start translated as
-// loops, and wasmFollow blocks go on at the target of a branch ahead in
-// their page: switches, for the tests and for measuring (SetWasmOptions).
-var wasmLoops, wasmFollow = true, true
+// optLoops has blocks that branch back to their start translated as
+// loops, and optFollow blocks go on at the target of a branch ahead in
+// their page: switches, for the tests and for measuring (SetOptions).
+var optLoops, optFollow = true, true
 
-// SetWasmOptions turns the translator's loops and its following branches
+// SetOptions turns the translator's loops and its following branches
 // on or off.
-func SetWasmOptions(loops, follow bool) { wasmLoops, wasmFollow = loops, follow }
+func SetOptions(loops, follow bool) { optLoops, optFollow = loops, follow }
 
-// wasmTranslates says whether the translator takes the instruction at
+// translates says whether the translator takes the instruction at
 // offset off of page.
-func wasmTranslates(page []byte, off uint64, isa uint64) bool {
+func translates(page []byte, off uint64, isa uint64) bool {
 	t := newWtr(page, off, isa, 0)
 	t.C.Block(w.Void)
 	ok, _ := t.one(binary.LittleEndian.Uint32(page[off:]))

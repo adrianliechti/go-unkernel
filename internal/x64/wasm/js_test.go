@@ -1,9 +1,10 @@
 //go:build js
 
-package x64
+package wasm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -14,7 +15,10 @@ import (
 	"github.com/adrianliechti/roomette/internal/mmu"
 	"github.com/adrianliechti/roomette/internal/wasm"
 	"github.com/adrianliechti/roomette/internal/wasm/wasmtest"
+	"github.com/adrianliechti/roomette/internal/x64"
 )
+
+var le = binary.LittleEndian
 
 // These tests run in Node (GOOS=js): the blocks of x86-64 code run in its
 // WebAssembly, against the interpreter on a copy of the same memory.
@@ -41,13 +45,13 @@ func (m *xmachine) code(b []byte) {
 type xstep = wasmtest.Step
 
 func xRunRef(ram []byte, slice uint64) []xstep {
-	cpu := New(ram, mmu.NewSpace(ram))
+	cpu := x64.New(ram, mmu.NewSpace(ram))
 	var steps []xstep
 	for len(steps) < 100000 {
 		le.PutUint64(ram[xtCPU+24:], slice)
 		ev := cpu.Run(xtCPU, xtRegs)
 		steps = append(steps, xstep{Event: ev, PC: le.Uint64(ram[xtRegs+xrRIP:])})
-		if ev != budget {
+		if ev != x64.EvBudget {
 			break
 		}
 	}
@@ -63,7 +67,7 @@ func newXJSGuest(t testing.TB, image []byte) *xjsGuest {
 	mem := mmu.NewSpace(g.RAM)
 	mem.Mirror = g.Mirror
 	mem.OnStore(func(_ uint64, page []byte) { g.JIT.Written(page) })
-	g.Start(t, NewWasmISA(New(g.RAM, mem), g.Mirror.Touch), xtHot)
+	g.Start(t, NewISA(x64.New(g.RAM, mem), g.Mirror.Touch), xtHot)
 	return g
 }
 
@@ -82,7 +86,7 @@ func xcompare(t *testing.T, name string, image []byte, slice uint64) *xjsGuest {
 	ref := bytes.Clone(image)
 	want := xRunRef(ref, slice)
 	g := newXJSGuest(t, image)
-	got := g.Run(slice, xrRIP, budget)
+	got := g.Run(slice, xrRIP, x64.EvBudget)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("%s: steps %v, want %v", name, got[:min(len(got), 6)], want[:min(len(want), 6)])
 		return g
@@ -933,7 +937,7 @@ func BenchmarkWasmLoopX86(b *testing.B) {
 	})
 	b.Run("wasm", func(b *testing.B) {
 		for range b.N {
-			newXJSGuest(b, m.RAM).Run(xtBudget, xrRIP, budget)
+			newXJSGuest(b, m.RAM).Run(xtBudget, xrRIP, x64.EvBudget)
 		}
 	})
 }
@@ -943,13 +947,13 @@ func BenchmarkWasmLoopX86(b *testing.B) {
 func TestWasmValidAnyBytes(t *testing.T) {
 	r := rand.New(rand.NewSource(6))
 	page := make([]byte, 4096)
-	cpu := New(nil, nil)
+	cpu := x64.New(nil, nil)
 	module := js.Global().Get("WebAssembly").Get("Module")
 	for range 2 {
 		r.Read(page)
 		var funcs []wasm.Func
 		for off := range uint64(4096) {
-			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
+			if f, n, _ := translate(cpu, page, off); n > 0 {
 				funcs = append(funcs, f)
 			}
 			if len(funcs) == 64 || off == 4095 && len(funcs) > 0 {

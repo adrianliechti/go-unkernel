@@ -142,7 +142,7 @@ func TestVectorInstructions(t *testing.T) {
 
 	mc := newMachine(t)
 	for i, v := range []v128{d, n, m, a, d, halves(math.Float64bits(2.5), 0), halves(math.Float64bits(-2.75), 0)} {
-		copy(mc.ram[testRegs+regV+16*i:], v[:])
+		copy(mc.ram[testRegs+RegV+16*i:], v[:])
 	}
 	mc.setReg(1, x1)
 	mc.setReg(2, x2)

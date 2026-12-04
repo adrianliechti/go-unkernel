@@ -12,7 +12,7 @@ import (
 var le = binary.LittleEndian
 
 const (
-	budget = iota
+	EvBudget = iota
 	syscall
 	fault
 	illegal
@@ -55,8 +55,8 @@ type decoded struct {
 
 type CPU struct {
 	eng                            *engine
-	memo                           *instMemo // instructions by their bytes: see decodeBytes
-	scratch                        x.Inst    // one that decodeBytes returns and does not keep
+	memo                           *instMemo // instructions by their bytes: see DecodeBytes
+	scratch                        x.Inst    // one that DecodeBytes returns and does not keep
 	NativeInstructions             uint64
 	ram                            []byte
 	mem                            Memory
@@ -79,6 +79,41 @@ type CPU struct {
 }
 
 func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
+
+// ISA is the mask of the guest's features, as SetISA left it.
+func (c *CPU) ISA() uint64 { return c.isa }
+
+// ExecPage is the page of the guest's memory that has pc, if code may run
+// from it, and nil if not.
+func (c *CPU) ExecPage(pc uint64) []byte { return c.mem.UserPage(pc, 2) }
+
+// frameBytes is the size of struct kw_x64_regs.
+const frameBytes = 992
+
+// Interpret is Run for a translator that leaves to the interpreter what it
+// does not take: with the budget in struct kw_cpu cut to limit, of which it
+// gives back what it did not use, and to before the instruction at a pc
+// that stop accepts. If the CPU's memory is a copy of the kernel's, touch
+// makes parts of it current (mmu.Mirror's Touch).
+func (c *CPU) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, touch func(off, n uint64, write bool)) int {
+	if touch != nil {
+		touch(uint64(cpu), 64, true)
+		touch(uint64(regs), frameBytes, true)
+		if irq := le.Uint64(c.ram[uint64(cpu)+16:]); irq != 0 {
+			touch(irq, 4, false)
+		}
+	}
+	b := c.ram[uint64(cpu):][:64]
+	budget := le.Uint64(b[24:])
+	cut := min(limit, budget)
+	le.PutUint64(b[24:], cut)
+	c.stop = stop
+	ev := c.Run(cpu, regs)
+	c.stop = nil
+	used := cut - le.Uint64(b[24:])
+	le.PutUint64(b[24:], budget-used)
+	return int(ev)
+}
 
 // EnableNative enables block translation on amd64 and arm64 hosts that
 // allow executable memory. The interpreter handles the remaining instructions.
@@ -163,7 +198,7 @@ func (c *CPU) Run(cpu, frame uint32) uint64 {
 			break
 		}
 		if left == 0 {
-			c.event = budget
+			c.event = EvBudget
 			break
 		}
 		if steps == 0 && left >= maxBlock && left < 1<<62 && c.eng != nil && c.eng.usable(c.r) {
@@ -192,7 +227,7 @@ func (c *CPU) Run(cpu, frame uint32) uint64 {
 			c.count++
 			left--
 			if c.stop != nil && taken && c.event == running && c.stop(c.next) {
-				c.event = budget // as at the end of the budget
+				c.event = EvBudget // as at the end of the budget
 			}
 		}
 	}
@@ -239,14 +274,14 @@ func (c *CPU) fetch() *decoded {
 			return d
 		}
 	}
-	found, err := c.decodeBytes(data)
+	found, err := c.DecodeBytes(data)
 	inst := *found
 	if (err != nil || inst.Op == 0) && len(data) < 15 {
 		// A zero-padded lookahead distinguishes an incomplete prefix or
 		// instruction from an invalid opcode at the end of this page.
 		var window [15]byte
 		n := copy(window[:], data)
-		look, _ := decode(window[:])
+		look, _ := Decode(window[:])
 		if look.Len > n || inst.Op == 0 && err == nil || err == x.ErrTruncated || vexStart(data) {
 			p := c.page(pc+uint64(n), 2)
 			if p == nil {
@@ -254,7 +289,7 @@ func (c *CPU) fetch() *decoded {
 			}
 			copy(window[n:], p)
 			data = window[:]
-			inst, err = decode(data)
+			inst, err = Decode(data)
 		}
 	}
 	if err != nil || inst.Op == 0 {
@@ -275,17 +310,17 @@ func (c *CPU) fetch() *decoded {
 	return d
 }
 
-// decodeBytes is decode for a translator, which decodes far more code than
+// DecodeBytes is decode for a translator, which decodes far more code than
 // runs often: x86asm takes longer over an instruction than the translator
 // does to translate it, and six of ten instructions in a program are ones
 // that it has, byte for byte, somewhere else too. What an instruction
 // decodes to depends on its bytes alone, so one that was decoded before is
 // found again by its bytes, or by the first five of them, and compared in
 // full. The instruction that it returns is the caller's until the next call.
-func (c *CPU) decodeBytes(b []byte) (*x.Inst, error) {
+func (c *CPU) DecodeBytes(b []byte) (*x.Inst, error) {
 	if len(b) < 15 {
 		// Near the end of a page, where what is missing may matter.
-		inst, err := decode(b)
+		inst, err := Decode(b)
 		c.scratch = inst
 		return &c.scratch, err
 	}
@@ -310,7 +345,7 @@ func (c *CPU) decodeBytes(b []byte) (*x.Inst, error) {
 			return &d.inst, nil
 		}
 	}
-	inst, err := decode(b)
+	inst, err := Decode(b)
 	if err != nil || inst.Op == 0 || inst.Len <= 0 || inst.Len > 15 {
 		c.scratch = inst
 		return &c.scratch, err
@@ -355,7 +390,7 @@ func vexStart(b []byte) bool {
 	return true
 }
 
-func decode(b []byte) (x.Inst, error) {
+func Decode(b []byte) (x.Inst, error) {
 	// x86asm lacks these CET encodings. With shadow stacks and indirect
 	// branch tracking disabled, ENDBR and register-form RDSSP are NOPs.
 	if len(b) >= 4 && b[0] == 0xf3 {
@@ -404,7 +439,7 @@ func decode(b []byte) (x.Inst, error) {
 	}
 	if !matched {
 		inst, err = decodeChecked(b)
-		if err == nil && inst.Op >= x.KADDB && inst.Op < opANDN {
+		if err == nil && inst.Op >= x.KADDB && inst.Op < OpANDN {
 			// What x86asm decodes of EVEX: AVX-512, which this processor
 			// does not have.
 			inst, err = x.Inst{}, x.ErrUnrecognized
@@ -465,10 +500,10 @@ func (c *CPU) transfer(va uint64, buf []byte, write bool) bool {
 	return true
 }
 
-func mask(n int) uint64            { return ^uint64(0) >> (64 - n*8) }
+func Mask(n int) uint64            { return ^uint64(0) >> (64 - n*8) }
 func signed(v uint64, n int) int64 { shift := uint(64 - n*8); return int64(v<<shift) >> shift }
 
-func regInfo(r x.Reg) (int, int, uint) {
+func RegInfo(r x.Reg) (int, int, uint) {
 	switch {
 	case r >= x.AL && r <= x.BL:
 		return int(r - x.AL), 1, 0
@@ -490,9 +525,9 @@ func (c *CPU) reg(r x.Reg) uint64 {
 	if r == x.RIP || r == x.EIP {
 		return c.next
 	}
-	i, n, shift := regInfo(r)
+	i, n, shift := RegInfo(r)
 	if i >= 0 {
-		return (c.r.gpr[i] >> shift) & mask(n)
+		return (c.r.gpr[i] >> shift) & Mask(n)
 	}
 	switch r {
 	case x.FS:
@@ -529,7 +564,7 @@ func (c *CPU) address(m x.Mem, segment bool) uint64 {
 
 func (c *CPU) width(a x.Arg) int {
 	if r, ok := a.(x.Reg); ok {
-		_, w, _ := regInfo(r)
+		_, w, _ := RegInfo(r)
 		if w != 0 {
 			return w
 		}
@@ -569,7 +604,7 @@ func (c *CPU) write(a x.Arg, n int, v uint64) bool {
 	}
 	switch t := a.(type) {
 	case x.Reg:
-		i, w, shift := regInfo(t)
+		i, w, shift := RegInfo(t)
 		if i < 0 {
 			if t < x.ES || t > x.GS || t == x.CS {
 				return false
@@ -580,11 +615,11 @@ func (c *CPU) write(a x.Arg, n int, v uint64) bool {
 			}
 			return true
 		}
-		v &= mask(w)
+		v &= Mask(w)
 		if w >= 4 {
 			c.r.gpr[i] = v
 		} else {
-			c.r.gpr[i] = c.r.gpr[i]&^(mask(w)<<shift) | v<<shift
+			c.r.gpr[i] = c.r.gpr[i]&^(Mask(w)<<shift) | v<<shift
 		}
 	case x.Mem:
 		var b [8]byte

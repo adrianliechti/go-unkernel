@@ -11,8 +11,8 @@ func hostV86() (h hostExt) {
 	}
 	h = hostExt{rdm: has("FEAT_RDM"), dotProd: has("FEAT_DotProd"), flagM: has("FEAT_FlagM"), flagM2: has("FEAT_FlagM2"), rpres: has("FEAT_RPRES")}
 	for name, bit := range map[string]uint64{
-		"FEAT_FP16": isaFP16, "FEAT_FHM": isaFHM, "FEAT_JSCVT": isaJSCVT, "FEAT_FCMA": isaFCMA,
-		"FEAT_FRINTTS": isaFRINTTS, "FEAT_BF16": isaBF16, "FEAT_AFP": isaAFP,
+		"FEAT_FP16": IsaFP16, "FEAT_FHM": IsaFHM, "FEAT_JSCVT": isaJSCVT, "FEAT_FCMA": IsaFCMA,
+		"FEAT_FRINTTS": IsaFRINTTS, "FEAT_BF16": IsaBF16, "FEAT_AFP": IsaAFP,
 	} {
 		if has(name) {
 			h.fp |= bit

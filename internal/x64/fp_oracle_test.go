@@ -47,8 +47,8 @@ type fpCase struct {
 // which processors make each their own way.
 func fpForms() (cases []vexCase) {
 	fp := map[x.Op]bool{}
-	for op, f := range vexSSE {
-		switch f.op {
+	for op, f := range VEXSSE {
+		switch f.Op {
 		case x.ADDPS, x.ADDPD, x.SUBPS, x.SUBPD, x.MULPS, x.MULPD, x.DIVPS, x.DIVPD, x.MINPS, x.MINPD, x.MAXPS, x.MAXPD,
 			x.SQRTPS, x.SQRTPD, x.HADDPS, x.HADDPD, x.HSUBPS, x.HSUBPD, x.ADDSUBPS, x.ADDSUBPD,
 			x.ROUNDPS, x.ROUNDPD, x.DPPS, x.DPPD, x.CVTDQ2PS, x.CVTPS2DQ, x.CVTTPS2DQ,
@@ -112,7 +112,7 @@ func fpNumbers(rng *rand.Rand, b []byte, n int) {
 			v |= uint64(rng.IntN(2)) << (8*n - 1)
 		case k < 6:
 			// Near the largest.
-			v = mask(n) >> 1 &^ uint64(rng.IntN(1<<20))
+			v = Mask(n) >> 1 &^ uint64(rng.IntN(1<<20))
 			if n == 4 {
 				v = 0x7f7fffff - uint64(rng.IntN(1<<12))
 			}
@@ -121,14 +121,14 @@ func fpNumbers(rng *rand.Rand, b []byte, n int) {
 			v = uint64(specialHalves[rng.IntN(len(specialHalves))]) | uint64(specialHalves[rng.IntN(len(specialHalves))])<<16
 		case k < 9:
 			// Of ordinary size: exponents near the middle.
-			v = rng.Uint64() & mask(n)
+			v = rng.Uint64() & Mask(n)
 			if n == 8 {
 				v = v&^(0x7ff<<52) | uint64(1023-30+rng.IntN(60))<<52
 			} else {
 				v = v&^(0xff<<23) | uint64(127-20+rng.IntN(40))<<23
 			}
 		default:
-			v = rng.Uint64() & mask(n)
+			v = rng.Uint64() & Mask(n)
 		}
 		setLane(b[at:], n, v)
 	}
@@ -279,7 +279,7 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 	case fpe:
 		sig = 8
 		at = uint32(le.Uint64(c.ram[56:])) << 16
-	case budget, illegal:
+	case EvBudget, illegal:
 		at = uint32(r.rip)
 	default:
 		sig = 0xff
@@ -287,7 +287,7 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 	le.PutUint32(out[0:], sig)
 	le.PutUint32(out[4:], at)
 	le.PutUint32(out[8:], r.mxcsr)
-	le.PutUint32(out[12:], uint32(r.flags&arithmeticFlags))
+	le.PutUint32(out[12:], uint32(r.flags&ArithmeticFlags))
 	le.PutUint64(out[16:], r.gpr[0])
 	for i := range 4 {
 		copy(out[24+32*i:], r.ymm[i][:])
@@ -300,7 +300,7 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 type fpProblems map[string][]string
 
 func (p fpProblems) add(fc *fpCase, want, got []byte, who string) {
-	i, _ := decode(fc.code)
+	i, _ := Decode(fc.code)
 	var what []string
 	if !bytes.Equal(want[:8], got[:8]) {
 		what = append(what, fmt.Sprintf("signal %d at %#x, %s %d at %#x", le.Uint32(want), le.Uint32(want[4:]), who, le.Uint32(got), le.Uint32(got[4:])))
@@ -374,7 +374,7 @@ func TestFPOracle(t *testing.T) {
 			break
 		}
 		w := want[k*fpResultSize : (k+1)*fpResultSize]
-		le.PutUint32(w[12:], le.Uint32(w[12:])&uint32(arithmeticFlags))
+		le.PutUint32(w[12:], le.Uint32(w[12:])&uint32(ArithmeticFlags))
 		got := fpRun(c, m, r, &cases[k])
 		if os.Getenv("ROOMETTE_FP_BASELINE") == "1" && le.Uint32(w) == le.Uint32(got) {
 			// Without the alternate handling the host flags its own

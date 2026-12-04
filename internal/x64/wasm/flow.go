@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -13,7 +14,7 @@ func (t *xwtr) push() (ok, end bool) {
 	c := &t.C
 	i := &t.inst
 	_, a, _, _ := t.args()
-	if stackWidth(i) != 8 {
+	if x64.StackWidth(i) != 8 {
 		return false, false
 	}
 	var src xopnd
@@ -45,10 +46,10 @@ func (t *xwtr) pop() (ok, end bool) {
 	i := &t.inst
 	_, a, _, _ := t.args()
 	r, isReg := a.(x.Reg)
-	if !isReg || stackWidth(i) != 8 {
+	if !isReg || x64.StackWidth(i) != 8 {
 		return false, false
 	}
-	if _, rn, _ := regInfo(r); rn != 8 {
+	if _, rn, _ := x64.RegInfo(r); rn != 8 {
 		return false, false
 	}
 	t.Get(4)
@@ -67,7 +68,7 @@ func (t *xwtr) pop() (ok, end bool) {
 func (t *xwtr) leaveFrame() (ok, end bool) {
 	c := &t.C
 	i := &t.inst
-	if stackWidth(i) != 8 {
+	if x64.StackWidth(i) != 8 {
 		return false, false
 	}
 	t.Get(5)
@@ -138,7 +139,7 @@ func (t *xwtr) jmp() (ok, end bool) {
 			return true, true
 		}
 		// Ahead in the page: the block goes on there.
-		if wasmFollow && to > int64(t.at[t.k]) && to < 4096 && t.k+1 < xMaxBlock {
+		if optFollow && to > int64(t.at[t.k]) && to < 4096 && t.k+1 < xMaxBlock {
 			t.follow = to
 			return true, false
 		}
@@ -202,12 +203,12 @@ func (t *xwtr) jcc() (ok, end bool) {
 		}
 		switch op {
 		case x.LOOPE, x.LOOPNE:
-			cc, _ := ccOf(map[x.Op]x.Op{x.LOOPE: x.JE, x.LOOPNE: x.JNE}[op])
+			cc, _ := x64.CCOf(map[x.Op]x.Op{x.LOOPE: x.JE, x.LOOPNE: x.JNE}[op])
 			t.cond(cc)
 			c.Op(w.I32And)
 		}
 	default:
-		cc, _ := ccOf(op)
+		cc, _ := x64.CCOf(op)
 		t.cond(cc)
 	}
 	c.If(w.Void)
@@ -240,7 +241,7 @@ func (t *xwtr) branchTarget(a x.Arg) bool {
 		}
 		return true
 	case x.Reg:
-		if _, n, _ := regInfo(v); n != 8 {
+		if _, n, _ := x64.RegInfo(v); n != 8 {
 			return false
 		}
 		return t.readReg(v)
@@ -261,7 +262,7 @@ func (t *xwtr) branchTarget(a x.Arg) bool {
 func (t *xwtr) pushPopFlags() bool {
 	op := t.inst.Op
 	c := &t.C
-	if stackWidth(&t.inst) != 8 {
+	if x64.StackWidth(&t.inst) != 8 {
 		return false
 	}
 	const tf, ac, id = 1 << 8, 1 << 18, 1 << 21
@@ -298,10 +299,10 @@ func (t *xwtr) pushPopFlags() bool {
 	c.LocalGet(xlRegs)
 	c.LocalGet(xlRegs)
 	c.Mem(w.I64Load, 0, 3, xrFlags)
-	c.I64Const(bitsOf(^uint64(df | tf | ac | id)))
+	c.I64Const(bitsOf(^uint64(x64.DF | tf | ac | id)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t0)
-	c.I64Const(int64(df | ac | id))
+	c.I64Const(int64(x64.DF | ac | id))
 	c.Op(w.I64And, w.I64Or)
 	c.I64Const(2)
 	c.Op(w.I64Or)

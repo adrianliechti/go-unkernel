@@ -10,7 +10,7 @@ func translatesFPExtension(w uint32) bool { return hostRegisterOp(w) }
 // the processor has RPRES.
 func fallbackExpected(w, fpcr uint32) bool {
 	v := w &^ (1<<30 | 1<<29 | 0x3ff)
-	return hostHas.rpres && fpcr&fpcrAH != 0 && (v == 0x0ea1d800 || v == 0x1ea1d800)
+	return hostHas.rpres && fpcr&FpcrAH != 0 && (v == 0x0ea1d800 || v == 0x1ea1d800)
 }
 
 // TestFPCRWithoutHostAFP runs a guest that sets AH and NEP, as on a
@@ -30,39 +30,39 @@ func TestFPCRWithoutHostAFP(t *testing.T) {
 		svc,
 	}
 	for _, afp := range []bool{true, false} {
-		hostHas.fp = saved.fp &^ isaAFP
+		hostHas.fp = saved.fp &^ IsaAFP
 		if afp {
-			hostHas.fp = saved.fp | isaAFP
+			hostHas.fp = saved.fp | IsaAFP
 		}
 		m := newMachine(t)
 		m.e.SetPGD(testPGD)
 		m.code(codeVA, code...)
-		m.setReg(0, fpcrAH|fpcrNEP|1<<24) // AH, NEP and FZ
+		m.setReg(0, FpcrAH|FpcrNEP|1<<24) // AH, NEP and FZ
 		m.setReg(5, 0)
 		regs := m.ram[testRegs:]
-		le.PutUint64(regs[regV+16:], 0x1111111100000001) // a denormal number
-		le.PutUint64(regs[regV+32:], 0x2222222200000000)
-		le.PutUint64(regs[regV+48:], 0x333333337fc00001) // a NaN
-		le.PutUint64(m.ram[testCPU+cpuBudget:], 100)
-		le.PutUint64(regs[regPC:], codeVA)
+		le.PutUint64(regs[RegV+16:], 0x1111111100000001) // a denormal number
+		le.PutUint64(regs[RegV+32:], 0x2222222200000000)
+		le.PutUint64(regs[RegV+48:], 0x333333337fc00001) // a NaN
+		le.PutUint64(m.ram[testCPU+CPUBudget:], 100)
+		le.PutUint64(regs[RegPC:], codeVA)
 		ref := NewInterpreter(m.ram, m.e)
 		for {
 			steps, event := m.e.Run(testCPU, testRegs, false)
-			if event == evSyscall {
+			if event == EvSyscall {
 				break
 			}
 			if event >= 0 {
 				t.Fatalf("event %d", event)
 			}
-			if ref.Run(testCPU, testRegs, steps) == evSyscall {
+			if ref.Run(testCPU, testRegs, steps) == EvSyscall {
 				break
 			}
 		}
-		got := []uint64{le.Uint64(regs[regV:]), le.Uint64(regs[regV+48:]), m.reg(4), le.Uint64(regs[regV+96:]), m.reg(7), uint64(le.Uint32(regs[regFPSR:]))}
+		got := []uint64{le.Uint64(regs[RegV:]), le.Uint64(regs[RegV+48:]), m.reg(4), le.Uint64(regs[RegV+96:]), m.reg(7), uint64(le.Uint32(regs[RegFPSR:]))}
 		// NEP keeps v1's upper half in v0, AH the sign of FABS of a NaN.
 		// With AH, FZ flushes the denormal sum after rounding (UFC, IXC)
 		// and the denormal operand is IDC; v6 has no NEP and no FZ.
-		want := []uint64{0x1111111100000000, 0x333333337fc00001, fpcrAH | fpcrNEP | 1<<24, 0x0000000000000001, 0, 0x98}
+		want := []uint64{0x1111111100000000, 0x333333337fc00001, FpcrAH | FpcrNEP | 1<<24, 0x0000000000000001, 0, 0x98}
 		for i := range want {
 			if got[i] != want[i] {
 				t.Errorf("host AFP %v: result %d is %#x, want %#x", afp, i, got[i], want[i])

@@ -91,28 +91,28 @@ func (r *nativeRunner) run(s *nativeState, body []uint32) {
 func interpret(t *testing.T, m *machine, ref *Interpreter, s nativeState, body []uint32) nativeState {
 	m.code(codeVA, append(body, svc)...)
 	regs := m.ram[testRegs:]
-	clear(regs[:regV+32*16])
+	clear(regs[:RegV+32*16])
 	for i, v := range s.x {
 		m.setReg(i, v)
 	}
-	le.PutUint32(regs[regNZCV:], uint32(s.nzcv))
-	le.PutUint32(regs[regFPSR:], uint32(s.fpsr))
+	le.PutUint32(regs[RegNZCV:], uint32(s.nzcv))
+	le.PutUint32(regs[RegFPSR:], uint32(s.fpsr))
 	for i, v := range s.v {
-		copy(regs[regV+16*i:], v[:])
+		copy(regs[RegV+16*i:], v[:])
 	}
-	le.PutUint64(regs[regPC:], codeVA)
-	le.PutUint64(m.ram[testCPU+cpuBudget:], 1<<10)
-	if ev := ref.Run(testCPU, testRegs, 1<<10); ev != evSyscall {
+	le.PutUint64(regs[RegPC:], codeVA)
+	le.PutUint64(m.ram[testCPU+CPUBudget:], 1<<10)
+	if ev := ref.Run(testCPU, testRegs, 1<<10); ev != EvSyscall {
 		t.Fatalf("%08x: event %d", body, ev)
 	}
 	var out nativeState
 	for i := range out.x {
 		out.x[i] = m.reg(i)
 	}
-	out.nzcv = uint64(le.Uint32(regs[regNZCV:]))
-	out.fpsr = uint64(le.Uint32(regs[regFPSR:]))
+	out.nzcv = uint64(le.Uint32(regs[RegNZCV:]))
+	out.fpsr = uint64(le.Uint32(regs[RegFPSR:]))
 	for i := range out.v {
-		copy(out.v[i][:], regs[regV+16*i:])
+		copy(out.v[i][:], regs[RegV+16*i:])
 	}
 	return out
 }
@@ -180,7 +180,7 @@ func TestV86Native(t *testing.T) {
 	for size := uint32(0); size < 4; size++ {
 		add(fmt.Sprintf("ldapr size %d", size), true, 0x38bfc000|size<<30|1<<5|2)
 		for opc := uint32(0); opc < 4; opc++ {
-			if _, ok := rcpcWord(0x19000000 | size<<30 | opc<<22); !ok {
+			if _, ok := RcpcWord(0x19000000 | size<<30 | opc<<22); !ok {
 				continue
 			}
 			for _, off := range []int32{0, 1, -1, 3, 8} {

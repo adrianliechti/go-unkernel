@@ -37,7 +37,7 @@ func TestX87Rounding(t *testing.T) {
 			r.gpr[6], r.gpr[7] = 0x2000, 0x2100
 			r.fpuCW = 0x37f | tc.rc<<10
 			steps := uint64(1 + len(tc.code)/2)
-			if got := run(c, steps); got != budget {
+			if got := run(c, steps); got != EvBudget {
 				t.Fatalf("event %d at %#x", got, r.rip)
 			}
 			got := signed(le.Uint64(m.page[2][0x100:]), tc.bytes)
@@ -62,7 +62,7 @@ func TestX87Extended(t *testing.T) {
 		m.page[2][0x100+i] = 0xee
 	}
 	r.gpr[6], r.gpr[7] = 0x2000, 0x2100
-	if got := run(c, 2); got != budget {
+	if got := run(c, 2); got != EvBudget {
 		t.Fatalf("event %d at %#x", got, r.rip)
 	}
 	// -6.25 is -1.5625 * 2^2: the sign and exponent are in the last two bytes.
@@ -73,7 +73,7 @@ func TestX87Extended(t *testing.T) {
 		t.Fatal("stored more than ten bytes")
 	}
 	m.page[2][0x109] &^= 0x80 // 6.25 now
-	if got := run(c, 5); got != budget {
+	if got := run(c, 5); got != EvBudget {
 		t.Fatalf("event %d at %#x", got, r.rip)
 	}
 	if got := math.Float64frombits(le.Uint64(m.page[2][0x120:])); got != 2.5 {

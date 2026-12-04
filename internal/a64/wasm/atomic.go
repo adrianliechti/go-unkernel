@@ -1,6 +1,7 @@
-package a64
+package wasm
 
 import (
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -27,14 +28,14 @@ func (t *wtr) atomic(inst uint32) bool {
 	c := &t.C
 	bytes := 1 << (inst >> 30)
 	o3, opc := inst>>15&1, inst>>12&7
-	n, rs, rt := rn(inst), rm(inst), rd(inst)
+	n, rs, rt := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	ldapr := o3 == 1 && opc == 4
 	switch {
 	case ldapr:
-		if inst>>22&3 != 2 || rs != 31 || t.isa&isaLRCPC == 0 {
+		if inst>>22&3 != 2 || rs != 31 || t.isa&a64.IsaLRCPC == 0 {
 			return false
 		}
-	case t.isa&isaLSE == 0, o3 == 1 && opc != 0:
+	case t.isa&a64.IsaLSE == 0, o3 == 1 && opc != 0:
 		return false
 	}
 	t.gsp(n)
@@ -151,7 +152,7 @@ func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
 	c := &t.C
 	total := 2 * el
 	t.aligned(total)
-	key := int64(exclKey(0, uint8(total)))
+	key := int64(a64.ExclKey(0, uint8(total)))
 	if total == 16 {
 		key = 4 << 60
 	}

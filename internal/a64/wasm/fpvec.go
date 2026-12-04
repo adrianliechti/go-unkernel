@@ -1,13 +1,15 @@
-package a64
+package wasm
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasm"
 	"math"
+
+	"github.com/adrianliechti/roomette/internal/a64"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // Fused multiply-add, and the floating point of AdvSIMD, for the
 // translator to WebAssembly: element by element, with the arithmetic of
-// wasm_fp.go and its Inexact. What would raise another exception goes to
+// fp.go and its Inexact. What would raise another exception goes to
 // the interpreter, before the instruction writes anything; FPSR may have
 // had Inexact added for elements before, which the instruction raises
 // too.
@@ -21,7 +23,7 @@ func (t *wtr) fp3(inst uint32) bool {
 	}
 	o1, o0 := inst>>21&1, inst>>15&1
 	t.fbegin()
-	x, y, a := t.fload(k, rn(inst)), t.fload(k, rm(inst)), t.fload(k, ra(inst))
+	x, y, a := t.fload(k, a64.Rn(inst)), t.fload(k, a64.Rm(inst)), t.fload(k, a64.Ra(inst))
 	neg := func(l uint32) {
 		c.LocalGet(l)
 		c.Op(k.Op(w.F32Neg))
@@ -35,7 +37,7 @@ func (t *wtr) fp3(inst uint32) bool {
 	}
 	r := t.ftmp(k)
 	t.ffma(k, a, x, y, r)
-	t.fput(k, rd(inst), r)
+	t.fput(k, a64.Rd(inst), r)
 	return true
 }
 
@@ -91,39 +93,39 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 		t.bail()
 	}
 	switch op {
-	case fAdd:
+	case a64.FAdd:
 		t.fadd(k, x, y, r)
-	case fSub, fAbd:
+	case a64.FSub, a64.FAbd:
 		t.fadd(k, x, t.fnegated(k, y), r)
-		if op == fAbd {
+		if op == a64.FAbd {
 			c.LocalGet(r)
 			c.Op(k.Op(w.F32Abs))
 			c.LocalSet(r)
 		}
-	case fMul, fMulX:
+	case a64.FMul, a64.FMulX:
 		t.fmul(k, x, y, r)
-	case fDiv:
+	case a64.FDiv:
 		t.fdiv(k, x, y, r)
-	case fMax, fMin, fMaxNM, fMinNM:
+	case a64.FMax, a64.FMin, a64.FMaxNM, a64.FMinNM:
 		nan()
 		c.LocalGet(x)
 		c.LocalGet(y)
-		if op == fMax || op == fMaxNM {
+		if op == a64.FMax || op == a64.FMaxNM {
 			c.Op(k.Op(w.F32Max))
 		} else {
 			c.Op(k.Op(w.F32Min))
 		}
 		c.LocalSet(r)
-	case fRecps, fRsqrts: // 2 - x*y, (3 - x*y)/2, rounded once
+	case a64.FRecps, a64.FRsqrts: // 2 - x*y, (3 - x*y)/2, rounded once
 		v := 2.0
-		if op == fRsqrts {
+		if op == a64.FRsqrts {
 			v = 3
 		}
 		cst := t.ftmp(k)
 		t.fconst(k, v)
 		c.LocalSet(cst)
 		t.ffma(k, cst, t.fnegated(k, x), y, r)
-		if op == fRsqrts {
+		if op == a64.FRsqrts {
 			// Halving is exact but for what is tiny.
 			t.absLess(k, r, 0x1p-120)
 			c.LocalGet(r)
@@ -135,20 +137,20 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 			c.Op(k.Op(w.F32Mul))
 			c.LocalSet(r)
 		}
-	case fCmEQ, fCmGE, fCmGT, fAcGE, fAcGT:
+	case a64.FCmEQ, a64.FCmGE, a64.FCmGT, a64.FAcGE, a64.FAcGT:
 		nan()
 		get := func(l uint32) {
 			c.LocalGet(l)
-			if op >= fAcGE {
+			if op >= a64.FAcGE {
 				c.Op(k.Op(w.F32Abs))
 			}
 		}
 		get(x)
 		get(y)
 		switch op {
-		case fCmEQ:
+		case a64.FCmEQ:
 			c.Op(k.Cmp(w.F32Eq))
-		case fCmGE, fAcGE:
+		case a64.FCmGE, a64.FAcGE:
 			c.Op(k.Cmp(w.F32Ge))
 		default:
 			c.Op(k.Cmp(w.F32Gt))
@@ -193,12 +195,12 @@ func (t *wtr) fpSame(inst uint32, scalar bool) bool {
 // fpSameHalf translates the floating-point three same instructions of half
 // precision, FP16's encodings, of vectors and scalars.
 func (t *wtr) fpSameHalf(inst uint32, scalar bool) bool {
-	return t.isa&isaFP16 != 0 && t.fpSameOf(inst, scalar, true)
+	return t.isa&a64.IsaFP16 != 0 && t.fpSameOf(inst, scalar, true)
 }
 
 func (t *wtr) fpSameOf(inst uint32, scalar, half bool) bool {
 	q, key := inst>>30&1, inst>>29&1<<4|inst>>23&1<<3|inst>>11&7
-	op := threeSameOps[key]
+	op := a64.ThreeSameOps[key]
 	pairwise := key == 0x10 || key == 0x12 || key == 0x16 || key == 0x18 || key == 0x1e
 	switch {
 	case op == -1:
@@ -219,7 +221,7 @@ func (t *wtr) fpSameOf(inst uint32, scalar, half bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	t.half = half
 	t.fbegin()
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
@@ -264,11 +266,11 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	}
 	var k wfp
 	var index int
-	m := rm(inst)
+	m := a64.Rm(inst)
 	eb := uint32(32)
 	switch size {
 	case 0:
-		if t.isa&isaFP16 == 0 {
+		if t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
 		k, index, eb, m = wDouble, int(h<<2|l<<1|m>>4), 16, m&15
@@ -290,8 +292,8 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, d := rn(inst), rd(inst)
-	ops := map[uint32]int{0x01: -2, 0x05: -3, 0x09: fMul, 0x19: fMulX}
+	n, d := a64.Rn(inst), a64.Rd(inst)
+	ops := map[uint32]int{0x01: -2, 0x05: -3, 0x09: a64.FMul, 0x19: a64.FMulX}
 	t.fbegin()
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		x, y := t.felem(k, n, e), t.felem(k, m, index)
@@ -313,17 +315,17 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 // scalar: of the two elements of Vn (pairwiseFP's rules).
 func (t *wtr) fpPairScalar(inst uint32) bool {
 	u, a, op := inst>>29&1, inst>>23&1, inst>>12&31
-	if u == 0 && (inst>>22&1 != 0 || t.isa&isaFP16 == 0) {
+	if u == 0 && (inst>>22&1 != 0 || t.isa&a64.IsaFP16 == 0) {
 		return false
 	}
 	var kind int
 	switch {
 	case op == 0x0c:
-		kind = fMaxNM + int(a)
+		kind = a64.FMaxNM + int(a)
 	case op == 0x0d && a == 0:
-		kind = fAdd
+		kind = a64.FAdd
 	case op == 0x0f:
-		kind = fMax + int(a)
+		kind = a64.FMax + int(a)
 	default:
 		return false
 	}
@@ -336,10 +338,10 @@ func (t *wtr) fpPairScalar(inst uint32) bool {
 		k, eb = wDouble, 16
 		t.half = true
 	}
-	n := rn(inst)
+	n := a64.Rn(inst)
 	t.fbegin()
 	t.lanes(eb, 0, 1, t.zeros, func(int) { t.fop(kind, k, t.felem(k, n, 0), t.felem(k, n, 1), 0) })
-	t.vput(rd(inst), 1)
+	t.vput(a64.Rd(inst), 1)
 	return true
 }
 
@@ -353,11 +355,11 @@ func (t *wtr) fpReduce(inst uint32) bool {
 	if u == 0 || inst>>22&1 != 0 || q == 0 || op != 0x0c && op != 0x0f {
 		return false
 	}
-	kind := fMaxNM + int(a)
+	kind := a64.FMaxNM + int(a)
 	if op == 0x0f {
-		kind = fMax + int(a)
+		kind = a64.FMax + int(a)
 	}
-	n := rn(inst)
+	n := a64.Rn(inst)
 	t.fbegin()
 	k := wSingle
 	t.lanes(32, 0, 1, t.zeros, func(int) {
@@ -375,7 +377,7 @@ func (t *wtr) fpReduce(inst uint32) bool {
 		}
 		t.fop(kind, k, pair(v[0], v[1]), pair(v[2], v[3]), 0)
 	})
-	t.vput(rd(inst), 1)
+	t.vput(a64.Rd(inst), 1)
 	return true
 }
 
@@ -398,7 +400,7 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 // fpMiscHalf translates the floating-point two-register instructions of
 // half precision, FP16's encodings.
 func (t *wtr) fpMiscHalf(inst uint32, scalar bool) bool {
-	return inst>>22&1 != 0 && t.isa&isaFP16 != 0 && t.fpMiscOf(inst, scalar, true)
+	return inst>>22&1 != 0 && t.isa&a64.IsaFP16 != 0 && t.fpMiscOf(inst, scalar, true)
 }
 
 func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
@@ -420,7 +422,7 @@ func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
 			return false
 		}
 	case 0x1e, 0x1f, 0x5e, 0x5f: // FRINT32Z, FRINT64Z, FRINT32X, FRINT64X
-		if scalar || half || t.isa&isaFRINTTS == 0 {
+		if scalar || half || t.isa&a64.IsaFRINTTS == 0 {
 			return false
 		}
 	default:
@@ -433,7 +435,7 @@ func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	t.half = half
 	t.fbegin()
 	zero := t.ftmp(k)
@@ -454,15 +456,15 @@ func (t *wtr) fpMiscOf(inst uint32, scalar, half bool) bool {
 		x := t.felem(k, n, e)
 		switch key {
 		case 0x2c:
-			t.fop(fCmGT, k, x, zero, 0)
+			t.fop(a64.FCmGT, k, x, zero, 0)
 		case 0x6c:
-			t.fop(fCmGE, k, x, zero, 0)
+			t.fop(a64.FCmGE, k, x, zero, 0)
 		case 0x2d:
-			t.fop(fCmEQ, k, x, zero, 0)
+			t.fop(a64.FCmEQ, k, x, zero, 0)
 		case 0x6d:
-			t.fop(fCmGE, k, zero, x, 0)
+			t.fop(a64.FCmGE, k, zero, x, 0)
 		case 0x2e:
-			t.fop(fCmGT, k, zero, x, 0)
+			t.fop(a64.FCmGT, k, zero, x, 0)
 		case 0x2f, 0x6f: // FABS, FNEG: of the bits
 			t.fbits(k, x)
 			sign := int64(math.MinInt64)
@@ -559,7 +561,7 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 	var k wfp
 	switch eb {
 	case 16:
-		if t.isa&isaFP16 == 0 {
+		if t.isa&a64.IsaFP16 == 0 {
 			return false
 		}
 		k = wDouble
@@ -578,7 +580,7 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 	if scalar {
 		elems = 1
 	}
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	t.fbegin()
 	t.lanes(eb, 0, elems, t.zeros, func(e int) {
 		if op == 0x1c { // SCVTF, UCVTF: the integer, then divided
@@ -636,7 +638,7 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 	c := &t.C
 	q, sz := inst>>30&1, inst>>22&1
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	if sz == 0 {
 		return t.fpConvertHalf(inst, scalar, key)
 	}
@@ -717,15 +719,15 @@ func (t *wtr) fpConvertVec(inst uint32, scalar bool, key uint32) bool {
 func (t *wtr) complexFP(inst uint32, byElem bool) bool {
 	c := &t.C
 	q, size := inst>>30&1, inst>>22&3
-	n, m, d := rn(inst), rm(inst), rd(inst)
-	if t.isa&isaFCMA == 0 {
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
+	if t.isa&a64.IsaFCMA == 0 {
 		return false
 	}
 	var k wfp
 	var eb uint32
 	index := -1
 	switch {
-	case size == 1 && t.isa&isaFP16 != 0:
+	case size == 1 && t.isa&a64.IsaFP16 != 0:
 		k, eb = wDouble, 16
 		t.half = true
 	case size == 2:

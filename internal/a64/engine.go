@@ -659,27 +659,27 @@ func (e *Engine) find(pc uint64) *block {
 
 // address computes the address that a load or store at pc reaches.
 func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
-	if m.kind == mLiteral {
-		return pc + uint64(m.lit)
+	if m.Kind == MLiteral {
+		return pc + uint64(m.Lit)
 	}
-	base := e.reg(regs, m.base)
+	base := e.reg(regs, m.Base)
 	if m.zva {
 		return base &^ 63
 	}
-	if !m.regoff {
-		return base + uint64(m.disp)
+	if !m.Regoff {
+		return base + uint64(m.Disp)
 	}
 	var index uint64
-	if m.rm != 31 {
-		index = e.reg(regs, m.rm)
+	if m.Rm != 31 {
+		index = e.reg(regs, m.Rm)
 	}
-	switch m.option {
+	switch m.Option {
 	case 2:
 		index = uint64(uint32(index))
 	case 6:
 		index = uint64(int64(int32(index)))
 	}
-	return base + index<<m.shift
+	return base + index<<m.Shift
 }
 
 // fill makes the table hold the page that the access of d missed and
@@ -688,7 +688,7 @@ func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
 func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
 	m, _ := access(d.inst)
 	va := e.address(regs, m, e.pcOf(d))
-	if va>>12 == (va+uint64(m.total)-1)>>12 {
+	if va>>12 == (va+uint64(m.Total)-1)>>12 {
 		if e.fillPage(m, va, d.inst) {
 			return d.resume
 		}
@@ -709,7 +709,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		e.tlbUsed = append(e.tlbUsed, uint32(vpn&(tlbSize-1)))
 	}
 	need := uint64(pteV | pteR | pteU | pteA)
-	if !m.store {
+	if !m.Store {
 		ppn, how := e.WalkHow(va, need)
 		switch {
 		case how == walkOK:
@@ -763,16 +763,16 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
 func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 	st := e.st
-	regs := e.RAM[regsAt:][:regV+32*16]
-	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[regFPCR:])) {
+	regs := e.RAM[regsAt:][:RegV+32*16]
+	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
 		e.Stats.Why[0]++
-		return e.U64(uint64(cpu) + cpuBudget), -1
+		return e.U64(uint64(cpu) + CPUBudget), -1
 	}
 	e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
 	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
 		e.SetPGD(pgd)
 	}
-	budget := e.U64(uint64(cpu) + cpuBudget)
+	budget := e.U64(uint64(cpu) + CPUBudget)
 	st.pre[slotBudget] = budget
 	irq := e.U64(uint64(cpu) + 16)
 	// Slot zero stays zero and supplies the value for a null IRQ pointer.
@@ -787,7 +787,7 @@ func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 		st.pre[slotExcl] = noPage
 	}
 	st.pre[slotRegs] = uint64(e.ramBase) + uint64(regsAt)
-	pc := binary.LittleEndian.Uint64(regs[regPC:])
+	pc := binary.LittleEndian.Uint64(regs[RegPC:])
 	rst := uintptr(unsafe.Pointer(&st.tlb[0]))
 	steps, event = 1, -1
 	var began time.Time
@@ -844,7 +844,7 @@ run:
 				case xBudget:
 					if st.pre[slotBudget] == 0 {
 						e.Stats.Slices++
-						event = evBudget
+						event = EvBudget
 						break run
 					}
 					e.Stats.Why[1]++
@@ -881,22 +881,22 @@ run:
 	}
 
 	e.syncOut(regs)
-	binary.LittleEndian.PutUint64(regs[regPC:], pc)
+	binary.LittleEndian.PutUint64(regs[RegPC:], pc)
 	left := st.pre[slotBudget]
 	spent := budget - left
-	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+cpuBudget:], left)
-	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+cpuICount:], e.U64(uint64(cpu)+cpuICount)+spent)
+	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+CPUBudget:], left)
+	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+CPUICount:], e.U64(uint64(cpu)+CPUICount)+spent)
 	if event >= 0 {
 		// As the reference fills struct kw_event: the kind, and for a
 		// page fault how the page was reached for and an address in it.
-		ev := e.RAM[uint64(cpu)+cpuEvent:][:24]
+		ev := e.RAM[uint64(cpu)+CPUEvent:][:24]
 		clear(ev)
 		binary.LittleEndian.PutUint32(ev, uint32(event))
 		switch event {
 		case evFault:
 			binary.LittleEndian.PutUint32(ev[4:], e.faultAccess)
 			binary.LittleEndian.PutUint64(ev[8:], e.faultAddr)
-		case evSyscall:
+		case EvSyscall:
 			e.Stats.Events++
 		}
 		return 0, event
@@ -992,15 +992,15 @@ func (e *Engine) countRegisters(inst uint32) {
 		}
 	case 4, 6, 12, 14:
 		if m, ok := access(inst); ok {
-			count(uint32(m.base))
-			if !m.vec && !m.structs {
-				count(uint32(m.rt))
-				if m.kind == mPair {
-					count(uint32(m.rt2))
+			count(uint32(m.Base))
+			if !m.Vec && !m.structs {
+				count(uint32(m.Rt))
+				if m.Kind == MPair {
+					count(uint32(m.Rt2))
 				}
 			}
-			if m.regoff {
-				count(uint32(m.rm))
+			if m.Regoff {
+				count(uint32(m.Rm))
 			}
 		}
 	default:

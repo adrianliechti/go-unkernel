@@ -2,107 +2,107 @@ package a64
 
 // memOp describes a load or store that the translator handles.
 type memOp struct {
-	kind     uint8 // mSingle, mPair, mLiteral
-	elem     uint8 // bytes of one register's data
-	total    uint8 // bytes accessed
-	store    bool
-	vec      bool  // rt and rt2 are V registers
-	prefetch bool  // no access at all
-	base     uint8 // guest register, 31 for the stack pointer
-	rt, rt2  uint8
-	wback    bool  // the base is updated by wdisp
-	disp     int64 // from the base to the first byte
-	wdisp    int64
-	regoff   bool // the address is base + extend(rm) << shift
-	rm       uint8
-	option   uint8
-	shift    uint8
-	lit      int64 // mLiteral: from the instruction to the data
+	Kind     uint8 // MSingle, MPair, MLiteral
+	Elem     uint8 // bytes of one register's data
+	Total    uint8 // bytes accessed
+	Store    bool
+	Vec      bool  // rt and Rt2 are V registers
+	Prefetch bool  // no access at all
+	Base     uint8 // guest register, 31 for the stack pointer
+	Rt, Rt2  uint8
+	Wback    bool  // the base is updated by wdisp
+	Disp     int64 // from the base to the first byte
+	Wdisp    int64
+	Regoff   bool // the address is base + extend(rm) << shift
+	Rm       uint8
+	Option   uint8
+	Shift    uint8
+	Lit      int64 // MLiteral: from the instruction to the data
 	zva      bool  // dc zva: the 64 bytes around the base
 	excl     bool  // a load or store exclusive
 	structs  bool  // an AdvSIMD load or store of structures
 }
 
 const (
-	mSingle = iota
-	mPair
-	mLiteral
+	MSingle = iota
+	MPair
+	MLiteral
 )
 
-func sext(v uint32, bits uint) int64 {
+func Sext(v uint32, bits uint) int64 {
 	return int64(int32(v<<(32-bits)) >> (32 - bits))
 }
 
-// decodeMem decodes the loads and stores of a single register, of a pair
+// DecodeMem decodes the loads and stores of a single register, of a pair
 // and of a literal, in every addressing mode. It reports false for the rest
 // of the group (exclusives, atomics, AdvSIMD structures, unprivileged and
 // tagged forms) and for encodings that are not allocated or not predictable.
-func decodeMem(inst uint32) (m memOp, ok bool) {
+func DecodeMem(inst uint32) (m memOp, ok bool) {
 	v := inst>>26&1 != 0
-	m.vec = v
-	m.rt = uint8(inst & 31)
-	m.base = uint8(inst >> 5 & 31)
+	m.Vec = v
+	m.Rt = uint8(inst & 31)
+	m.Base = uint8(inst >> 5 & 31)
 	switch {
 	case inst&0x3b000000 == 0x18000000: // literal
-		m.kind = mLiteral
+		m.Kind = MLiteral
 		opc := inst >> 30
 		switch {
 		case opc == 3 && v:
 			return m, false
 		case opc == 3:
-			m.prefetch = true
+			m.Prefetch = true
 		case opc == 2 && v:
-			m.elem = 16
+			m.Elem = 16
 		case opc == 1:
-			m.elem = 8
+			m.Elem = 8
 		default:
-			m.elem = 4
+			m.Elem = 4
 		}
-		m.total = m.elem
-		m.lit = sext(inst>>5&0x7ffff, 19) << 2
+		m.Total = m.Elem
+		m.Lit = Sext(inst>>5&0x7ffff, 19) << 2
 		return m, true
 
 	case inst&0x3a000000 == 0x28000000: // pair
-		m.kind = mPair
-		m.rt2 = uint8(inst >> 10 & 31)
+		m.Kind = MPair
+		m.Rt2 = uint8(inst >> 10 & 31)
 		opc, load, form := inst>>30, inst>>22&1 != 0, inst>>23&3
 		switch {
 		case opc == 3:
 			return m, false
 		case v:
-			m.elem = 4 << opc
+			m.Elem = 4 << opc
 		case opc == 1: // LDPSW; STGP is not handled
 			if !load || form == 0 {
 				return m, false
 			}
-			m.elem = 4
+			m.Elem = 4
 		default:
-			m.elem = 4 << (opc >> 1)
+			m.Elem = 4 << (opc >> 1)
 		}
-		m.total = 2 * m.elem
-		m.store = !load
-		imm := sext(inst>>15&0x7f, 7) * int64(m.elem)
+		m.Total = 2 * m.Elem
+		m.Store = !load
+		imm := Sext(inst>>15&0x7f, 7) * int64(m.Elem)
 		switch form {
 		case 1: // post-index
-			m.wback, m.wdisp = true, imm
+			m.Wback, m.Wdisp = true, imm
 		case 3: // pre-index
-			m.wback, m.wdisp, m.disp = true, imm, imm
+			m.Wback, m.Wdisp, m.Disp = true, imm, imm
 		default:
-			m.disp = imm
+			m.Disp = imm
 		}
-		if !v && load && m.rt == m.rt2 {
+		if !v && load && m.Rt == m.Rt2 {
 			return m, false // unpredictable
 		}
-		if !v && m.wback && m.base != 31 && (m.rt == m.base || m.rt2 == m.base) {
+		if !v && m.Wback && m.Base != 31 && (m.Rt == m.Base || m.Rt2 == m.Base) {
 			if !load {
 				return m, false // unpredictable
 			}
-			m.wback = false // the loaded value stays
+			m.Wback = false // the loaded value stays
 		}
 		return m, true
 
 	case inst&0x3a000000 == 0x38000000: // single register
-		m.kind = mSingle
+		m.Kind = MSingle
 		size, opc := inst>>30, inst>>22&3
 		shift := size
 		switch {
@@ -110,54 +110,54 @@ func decodeMem(inst uint32) (m memOp, ok bool) {
 			if size != 0 {
 				return m, false
 			}
-			m.elem, shift = 16, 4
+			m.Elem, shift = 16, 4
 		case v:
-			m.elem = 1 << size
+			m.Elem = 1 << size
 		case opc == 2 && size == 3:
-			m.prefetch = true
+			m.Prefetch = true
 		case opc == 3 && size >= 2:
 			return m, false
 		default:
-			m.elem = 1 << size
+			m.Elem = 1 << size
 		}
-		m.total = m.elem
-		m.store = opc&1 == 0 && !(opc == 2 && !v)
+		m.Total = m.Elem
+		m.Store = opc&1 == 0 && !(opc == 2 && !v)
 		switch {
 		case inst>>24&1 != 0: // unsigned offset
-			m.disp = int64(inst>>10&0xfff) << shift
+			m.Disp = int64(inst>>10&0xfff) << shift
 		case inst>>21&1 == 0:
-			imm := sext(inst>>12&0x1ff, 9)
+			imm := Sext(inst>>12&0x1ff, 9)
 			switch inst >> 10 & 3 {
 			case 0:
-				m.disp = imm
+				m.Disp = imm
 			case 1:
-				m.wback, m.wdisp = true, imm
+				m.Wback, m.Wdisp = true, imm
 			case 3:
-				m.wback, m.wdisp, m.disp = true, imm, imm
+				m.Wback, m.Wdisp, m.Disp = true, imm, imm
 			default:
 				return m, false // unprivileged
 			}
-			if m.prefetch && m.wback {
+			if m.Prefetch && m.Wback {
 				return m, false
 			}
 		case inst>>10&3 == 2: // register offset
-			m.regoff = true
-			m.rm = uint8(inst >> 16 & 31)
-			m.option = uint8(inst >> 13 & 7)
-			if m.option&2 == 0 {
+			m.Regoff = true
+			m.Rm = uint8(inst >> 16 & 31)
+			m.Option = uint8(inst >> 13 & 7)
+			if m.Option&2 == 0 {
 				return m, false
 			}
 			if inst>>12&1 != 0 {
-				m.shift = uint8(shift)
+				m.Shift = uint8(shift)
 			}
 		default:
 			return m, false // atomics, pointer authentication
 		}
-		if !v && m.wback && m.base != 31 && m.rt == m.base {
-			if m.store {
+		if !v && m.Wback && m.Base != 31 && m.Rt == m.Base {
+			if m.Store {
 				return m, false // unpredictable
 			}
-			m.wback = false
+			m.Wback = false
 		}
 		return m, true
 	}
@@ -343,38 +343,38 @@ func regOnly(inst uint32) (uses []use, ok bool) {
 }
 
 // access describes the memory that any instruction the translator handles
-// reaches: decodeMem's, the exclusive and ordered ones, compare and swap, the
+// reaches: DecodeMem's, the exclusive and ordered ones, compare and swap, the
 // atomic operations and DC ZVA.
 func access(inst uint32) (m memOp, ok bool) {
-	if m, ok = decodeMem(inst); ok {
+	if m, ok = DecodeMem(inst); ok {
 		return
 	}
-	m = memOp{kind: mSingle, base: uint8(inst >> 5 & 31)}
+	m = memOp{Kind: MSingle, Base: uint8(inst >> 5 & 31)}
 	bytes := uint8(1) << (inst >> 30)
 	switch {
 	case inst&0xffffffe0 == 0xd50b7420:
-		m.base, m.total, m.store, m.zva = uint8(inst&31), 64, true, true
+		m.Base, m.Total, m.Store, m.zva = uint8(inst&31), 64, true, true
 	case dcClean(inst):
-		m.base, m.total = uint8(inst&31), 1
+		m.Base, m.Total = uint8(inst&31), 1
 	case inst&0x3f000000 == 0x08000000:
 		cas := inst>>23&1 != 0 && inst>>21&1 != 0
 		if inst>>21&1 != 0 && !cas {
 			return m, false // pairs
 		}
-		m.total, m.store = bytes, cas || inst>>22&1 == 0
+		m.Total, m.Store = bytes, cas || inst>>22&1 == 0
 		m.excl = inst>>23&1 == 0 && !cas
 	case inst&0x3f200c00 == 0x38200000:
-		m.total, m.store = bytes, true
+		m.Total, m.Store = bytes, true
 	case inst&0xbf000000 == 0x0c000000 || inst&0xbf000000 == 0x0d000000:
 		n, ok := structBytes(inst)
 		if !ok {
 			return m, false
 		}
-		m.total, m.store, m.structs = n, inst>>22&1 == 0, true
+		m.Total, m.Store, m.structs = n, inst>>22&1 == 0, true
 	default:
 		return m, false
 	}
-	m.elem = m.total
+	m.Elem = m.Total
 	return m, true
 }
 

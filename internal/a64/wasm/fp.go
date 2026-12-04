@@ -1,8 +1,10 @@
-package a64
+package wasm
 
 import (
-	w "github.com/adrianliechti/roomette/internal/wasm"
 	"math"
+
+	"github.com/adrianliechti/roomette/internal/a64"
+	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
 // Scalar floating point of single and double precision, for the translator
@@ -18,7 +20,7 @@ import (
 
 // fpcrPlain are the bits of FPCR that must be clear for the translation:
 // the rounding mode, flushing to zero, the default NaN, FEAT_AFP's.
-const fpcrPlain = fpcrRMode | fpcrFZ | fpcrDN | fpcrFIZ | fpcrAH | fpcrNEP
+const fpcrPlain = a64.FpcrRMode | a64.FpcrFZ | a64.FpcrDN | a64.FpcrFIZ | a64.FpcrAH | a64.FpcrNEP
 
 const (
 	fpsrIOC = 1 << 0
@@ -34,9 +36,9 @@ var (
 )
 
 // fkindH is fkind, and half precision for a guest with FP16, in the half
-// mode, whose numbers are doubles (wasm_half.go).
+// mode, whose numbers are doubles (half.go).
 func (t *wtr) fkindH(inst uint32) (wfp, bool) {
-	if inst>>22&3 == 3 && t.isa&isaFP16 != 0 {
+	if inst>>22&3 == 3 && t.isa&a64.IsaFP16 != 0 {
 		t.half = true
 		return wDouble, true
 	}
@@ -70,10 +72,10 @@ func (t *wtr) fbeginWith(extra int32) {
 	t.ResetTmp()
 	mask := int32(fpcrPlain) | extra
 	if t.half {
-		mask |= fpcrFZ16
+		mask |= a64.FpcrFZ16
 	}
 	c.LocalGet(lRegs)
-	c.Mem(w.I32Load, 0, 2, regFPCR)
+	c.Mem(w.I32Load, 0, 2, a64.RegFPCR)
 	c.I32Const(mask)
 	c.Op(w.I32And)
 	t.bail()
@@ -94,10 +96,10 @@ func (t *wtr) raise() {
 	c.LocalSet(x)
 	c.LocalGet(lRegs)
 	c.LocalGet(lRegs)
-	c.Mem(w.I32Load, 0, 2, regFPSR)
+	c.Mem(w.I32Load, 0, 2, a64.RegFPSR)
 	c.LocalGet(x)
 	c.Op(w.I32Or)
-	c.Mem(w.I32Store, 0, 2, regFPSR)
+	c.Mem(w.I32Store, 0, 2, a64.RegFPSR)
 }
 
 // inexact pops an i32 that is 0 or 1 and raises Inexact if it is 1.
@@ -186,7 +188,7 @@ func (t *wtr) fp2(inst uint32) bool {
 		return false
 	}
 	t.fbegin()
-	a, b := t.fload(k, rn(inst)), t.fload(k, rm(inst))
+	a, b := t.fload(k, a64.Rn(inst)), t.fload(k, a64.Rm(inst))
 	r := t.ftmp(k)
 	switch op {
 	case 0, 8: // FMUL, FNMUL
@@ -215,7 +217,7 @@ func (t *wtr) fp2(inst uint32) bool {
 		c.Op(k.Op([2]byte{w.F32Max, w.F32Min}[op&1]))
 		c.LocalSet(r)
 	}
-	t.fput(k, rd(inst), r)
+	t.fput(k, a64.Rd(inst), r)
 	return true
 }
 
@@ -234,7 +236,7 @@ func (t *wtr) fp1(inst uint32) bool {
 	if !ok || inst>>31 != 0 {
 		return false
 	}
-	d, n := rd(inst), rn(inst)
+	d, n := a64.Rd(inst), a64.Rn(inst)
 	switch {
 	case op == 1, op == 2: // FABS, FNEG: of the bits
 		half := t.half
@@ -294,7 +296,7 @@ func (t *wtr) fp1(inst uint32) bool {
 		c.Op(w.F64PromoteF32)
 		c.LocalSet(r)
 		t.fput(wDouble, d, r)
-	case op >= 16 && op <= 19 && !t.half && t.isa&isaFRINTTS != 0: // FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
+	case op >= 16 && op <= 19 && !t.half && t.isa&a64.IsaFRINTTS != 0: // FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
 		t.fbegin()
 		mode := fmZ
 		if op&1 != 0 {
@@ -372,10 +374,10 @@ func (t *wtr) fcmp(inst uint32) bool {
 		return false
 	}
 	t.fbegin()
-	a := t.fload(k, rn(inst))
+	a := t.fload(k, a64.Rn(inst))
 	var b uint32
 	if inst&8 == 0 {
-		b = t.fload(k, rm(inst))
+		b = t.fload(k, a64.Rm(inst))
 	} else {
 		b = t.ftmp(k)
 		t.fconst(k, 0)
@@ -398,7 +400,7 @@ func (t *wtr) fccmp(inst uint32) bool {
 		return false
 	}
 	t.fbegin()
-	a, b := t.fload(k, rn(inst)), t.fload(k, rm(inst))
+	a, b := t.fload(k, a64.Rn(inst)), t.fload(k, a64.Rm(inst))
 	t.cond(inst >> 12 & 15)
 	c.If(w.I32)
 	t.isNaN(k, a)
@@ -432,9 +434,9 @@ func (t *wtr) fcsel(inst uint32) bool {
 			c.Mem(w.I64Load32U, 0, 2, vOff(n))
 		}
 	}
-	t.putV(rd(inst), 0, func() {
-		load(rn(inst))
-		load(rm(inst))
+	t.putV(a64.Rd(inst), 0, func() {
+		load(a64.Rn(inst))
+		load(a64.Rm(inst))
 		t.cond(inst >> 12 & 15)
 		c.Select()
 	}, nil)
@@ -447,14 +449,14 @@ func (t *wtr) fimm(inst uint32) bool {
 	if !ok || inst>>31 != 0 || inst>>5&31 != 0 {
 		return false
 	}
-	f := fpSingle
+	f := a64.FpSingle
 	switch {
 	case t.half:
-		f = fpHalf
+		f = a64.FpHalf
 	case k.Dbl:
-		f = fpDouble
+		f = a64.FpDouble
 	}
-	t.putVConst(rd(inst), 0, expandFP(inst>>13&0xff, f))
+	t.putVConst(a64.Rd(inst), 0, a64.ExpandFP(inst>>13&0xff, f))
 	return true
 }
 
@@ -467,7 +469,7 @@ func (t *wtr) fpInt(inst uint32) bool {
 	if !ok || op >= 6 || op >= 2 && rmode != 0 {
 		return false
 	}
-	d, n := rd(inst), rn(inst)
+	d, n := a64.Rd(inst), a64.Rn(inst)
 	unsigned := op&1 != 0
 	if op >= 4 { // FCVTAS, FCVTAU
 		t.fbegin()
@@ -585,7 +587,7 @@ func (t *wtr) fpFixed(inst uint32) bool {
 	}
 	fbits := int(64 - scale)
 	bits := 32 << sf
-	d, n := rd(inst), rn(inst)
+	d, n := a64.Rd(inst), a64.Rn(inst)
 	switch op {
 	case 2, 3: // SCVTF, UCVTF: the integer, then divided
 		t.fbegin()

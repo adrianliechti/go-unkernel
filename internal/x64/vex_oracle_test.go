@@ -92,7 +92,7 @@ func vexOracleCases() [][]byte {
 	// Prefixes in front of instructions that are valid without them.
 	var valid [][]byte
 	for _, b := range cases {
-		if i, err := decode(b); err == nil && i.Op != 0 && isVEX(&i) {
+		if i, err := Decode(b); err == nil && i.Op != 0 && IsVEX(&i) {
 			valid = append(valid, b)
 		}
 	}
@@ -121,7 +121,7 @@ func TestVEXOracleBlob(t *testing.T) {
 		copy(slot, b)
 		// The processor runs into a UD2 where the decoder says that the
 		// instruction ends.
-		if i, err := decode(b); err == nil && i.Len > 0 {
+		if i, err := Decode(b); err == nil && i.Len > 0 {
 			slot[i.Len], slot[i.Len+1] = 0x0f, 0x0b
 		}
 		blob = append(blob, slot...)
@@ -314,7 +314,7 @@ func normalizeMem(m string) string {
 
 // ourIntel is the decoder's Intel syntax, the way normalizeIntel has it.
 func ourIntel(i x.Inst) string {
-	if i.Op >= opANDN {
+	if i.Op >= OpANDN {
 		return "bmi"
 	}
 	return normalizeIntel(x.IntelSyntax(i, 0, nil))
@@ -397,7 +397,7 @@ func TestVEXOracle(t *testing.T) {
 	ours := make([]x.Inst, len(cases))
 	ok := make([]bool, len(cases))
 	for k, b := range cases {
-		i, err := decode(b)
+		i, err := Decode(b)
 		ours[k], ok[k] = i, err == nil && i.Op != 0
 	}
 	report := func(name string, problems map[string][]string) {
@@ -440,7 +440,7 @@ func TestVEXOracle(t *testing.T) {
 				problems[key] = append(problems[key], hexb+"  ours: "+x.IntelSyntax(ours[k], 0, nil))
 			default:
 				mine, their := vexAlias(ourIntel(ours[k])), vexAlias(normalizeIntel(o.text))
-				bmi := ours[k].Op >= opANDN
+				bmi := ours[k].Op >= OpANDN
 				if ours[k].Len != o.len {
 					key := "length: " + strings.Fields(mine)[0]
 					problems[key] = append(problems[key], fmt.Sprintf("%s  ours %d %s, theirs %d %s", hexb, ours[k].Len, mine, o.len, o.text))

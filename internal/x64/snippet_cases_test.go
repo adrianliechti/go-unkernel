@@ -41,8 +41,8 @@ func snippet(t *testing.T, at uint64, src string, rwx, undefined bool, event uin
 			}
 			maskExceptionFlags(ri, rn)
 			if undefined {
-				ri.flags &^= arithmeticFlags
-				rn.flags &^= arithmeticFlags
+				ri.flags &^= ArithmeticFlags
+				rn.flags &^= ArithmeticFlags
 			}
 			if *ri != *rn {
 				for g := range ri.gpr {
@@ -239,8 +239,8 @@ func TestBudgets(t *testing.T) {
 				if runtime.GOARCH != "arm64" {
 					// The flags that nothing reads any more are the
 					// interpreter's only on ARM64 hosts.
-					r0.flags &^= arithmeticFlags
-					r1.flags &^= arithmeticFlags
+					r0.flags &^= ArithmeticFlags
+					r1.flags &^= ArithmeticFlags
 				}
 				if e0 != e1 || *r0 != *r1 || m0.page != m1.page || string(c0.ram[24:64]) != string(c1.ram[24:64]) {
 					t.Fatalf("code %d budget %d round %d: event %d rip %#x flags %#x, interpreter %d %#x %#x; ram %x vs %x",

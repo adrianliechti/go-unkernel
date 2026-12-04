@@ -19,11 +19,11 @@ import (
 	"strconv"
 	"syscall/js"
 
-	"github.com/adrianliechti/roomette/internal/a64"
+	a64wasm "github.com/adrianliechti/roomette/internal/a64/wasm"
 	"github.com/adrianliechti/roomette/internal/guest"
 	"github.com/adrianliechti/roomette/internal/mmu"
 	"github.com/adrianliechti/roomette/internal/wasm"
-	"github.com/adrianliechti/roomette/internal/x64"
+	x64wasm "github.com/adrianliechti/roomette/internal/x64/wasm"
 )
 
 type host struct {
@@ -138,8 +138,8 @@ func main() {
 			}
 			ref := h.cpu.Interpreter()
 			var err error
-			if h.jit, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, a64.NewWasmISA(ref, written)); err == nil {
-				h.x86, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, x64.NewWasmISA(h.cpu.X86(), h.mirror.Touch))
+			if h.jit, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, a64wasm.NewISA(ref, written)); err == nil {
+				h.x86, err = wasm.NewJS(h.memory, h.ram, h.mirror.Touch, x64wasm.NewISA(h.cpu.X86(), h.mirror.Touch))
 			}
 			if err != nil {
 				js.Global().Get("console").Call("warn", err.Error())
@@ -149,8 +149,8 @@ func main() {
 			if len(args) > 4 && args[4].Type() == js.TypeObject {
 				o := args[4]
 				on := func(name string) bool { v := o.Get(name); return v.IsUndefined() || v.Truthy() }
-				a64.SetWasmOptions(on("loops"), on("follow"))
-				x64.SetWasmOptions(on("loops"), on("follow"))
+				a64wasm.SetOptions(on("loops"), on("follow"))
+				x64wasm.SetOptions(on("loops"), on("follow"))
 				wasm.Chaining = on("chain")
 			}
 			for _, j := range h.jits() {

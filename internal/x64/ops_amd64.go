@@ -86,8 +86,8 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kRep, size: 2}, x.STOSW, x.MOVSW)
 	set(opInfo{kind: kRep, size: 4}, x.STOSD, x.MOVSD)
 	set(opInfo{kind: kRep, size: 8}, x.STOSQ, x.MOVSQ)
-	set(opInfo{kind: kVex, kills: fAll}, opANDN, opBEXTR, opBZHI, opBLSI, opBLSMSK, opBLSR)
-	set(opInfo{kind: kVex}, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX)
+	set(opInfo{kind: kVex, kills: fAll}, OpANDN, OpBEXTR, OpBZHI, OpBLSI, OpBLSMSK, OpBLSR)
+	set(opInfo{kind: kVex}, OpMULX, OpPDEP, OpPEXT, OpRORX, OpSARX, OpSHLX, OpSHRX)
 	set(opInfo{kind: kTouch}, x.CLFLUSH)
 	set(opInfo{kind: kMXCSR}, x.LDMXCSR)
 	set(opInfo{kind: kFCW}, x.FNSTCW, x.FLDCW)
@@ -167,7 +167,7 @@ var ops = func() map[x.Op]opInfo {
 	set(opInfo{kind: kGX, size: 8}, x.CVTSD2SI, x.CVTTSD2SI)
 	set(opInfo{kind: kGX, size: 4}, x.CVTSS2SI, x.CVTTSS2SI)
 	set(opInfo{kind: kGX}, x.MOVMSKPS, x.MOVMSKPD, x.PMOVMSKB)
-	// MOVD, MOVQ and PEXTRW have several forms each: sseForm.
+	// MOVD, MOVQ and PEXTRW have several forms each: SSEForm.
 	set(opInfo{kind: kSSE, size: 4, store: true}, x.MOVD)
 	set(opInfo{kind: kSSE, size: 8, store: true}, x.MOVQ)
 	set(opInfo{kind: kGX, size: 2, store: true}, x.PEXTRW)

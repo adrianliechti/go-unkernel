@@ -398,7 +398,7 @@ func TestDenormalsAreZero(t *testing.T) {
 		{"cvtss2sd denormal", []byte{0xf3, 0x0f, 0x5a, 0xc1}, 0, 0x1p-140, daz, xmm0, 0},
 		{"cvtsd2si denormal up", []byte{0xf2, 0x48, 0x0f, 0x2d, 0xc1}, 0, 0x1p-1050, daz | 2<<13, rax, 0},
 		{"cvtsd2si denormal up without DAZ", []byte{0xf2, 0x48, 0x0f, 0x2d, 0xc1}, 0, 0x1p-1050, 0x1f80 | 2<<13, rax, 1},
-		{"comisd denormal,0", []byte{0x66, 0x0f, 0x2f, 0xc1}, 0x1p-1050, 0, daz, flags, zf},
+		{"comisd denormal,0", []byte{0x66, 0x0f, 0x2f, 0xc1}, 0x1p-1050, 0, daz, flags, ZF},
 		{"comisd denormal,0 without DAZ", []byte{0x66, 0x0f, 0x2f, 0xc1}, 0x1p-1050, 0, 0x1f80, flags, 0},
 		{"cmpeqsd denormal,-0", []byte{0xf2, 0x0f, 0xc2, 0xc1, 0x00}, 0x1p-1050, minus, daz, xmm0, ^uint64(0)},
 	} {
@@ -420,7 +420,7 @@ func TestDenormalsAreZero(t *testing.T) {
 
 func xmm0(r *registers) uint64  { return le.Uint64(r.ymm[0][:]) }
 func rax(r *registers) uint64   { return r.gpr[0] }
-func flags(r *registers) uint64 { return r.flags & (zf | pf | cf) }
+func flags(r *registers) uint64 { return r.flags & (ZF | PF | CF) }
 
 // With FTZ and underflow masked, a result that is a denormal is a zero of
 // its sign, and underflow and precision are exceptions that happened. A

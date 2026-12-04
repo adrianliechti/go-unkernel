@@ -1,4 +1,4 @@
-package x64
+package wasm
 
 import (
 	"fmt"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 )
 
 // TestWasmTranslateAnyBytes translates blocks at every offset of pages of
@@ -17,12 +18,12 @@ import (
 func TestWasmTranslateAnyBytes(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	page := make([]byte, 4096)
-	cpu := New(nil, nil)
+	cpu := x64.New(nil, nil)
 	blocks := 0
 	for range 4 {
 		r.Read(page)
 		for off := range uint64(4096) {
-			if f, n, _ := translateWasm(cpu, page, off); n > 0 {
+			if f, n, _ := translate(cpu, page, off); n > 0 {
 				blocks++
 				_ = wasm.BlockModule([]wasm.Func{f}, 1)
 			}
@@ -65,13 +66,13 @@ func BenchmarkWasmTranslate(b *testing.B) {
 		}},
 	} {
 		b.Run(c.name, func(b *testing.B) {
-			cpu := New(nil, nil)
+			cpu := x64.New(nil, nil)
 			page := make([]byte, 4096)
 			copy(page, c.code)
-			translateWasm(cpu, page, 0) // the decoder's memo
+			translate(cpu, page, 0) // the decoder's memo
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, n, _ := translateWasm(cpu, page, 0); n == 0 {
+				if _, n, _ := translate(cpu, page, 0); n == 0 {
 					b.Fatal("not translated")
 				}
 			}
@@ -88,7 +89,7 @@ func TestWasmCoverage(t *testing.T) {
 		t.Skip("WT_COVERAGE=1 lists what the translator leaves to the interpreter")
 	}
 	r := rand.New(rand.NewSource(7))
-	cpu := New(nil, nil)
+	cpu := x64.New(nil, nil)
 	type count struct {
 		all, took int
 		example   []byte
@@ -110,7 +111,7 @@ func TestWasmCoverage(t *testing.T) {
 			by[inst.Op.String()] = c
 		}
 		c.all++
-		if _, k, _ := translateWasm(cpu, page, 0); k > 0 {
+		if _, k, _ := translate(cpu, page, 0); k > 0 {
 			c.took++
 		} else {
 			c.example = append([]byte(nil), page[:inst.Len]...)

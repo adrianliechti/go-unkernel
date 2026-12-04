@@ -1,6 +1,7 @@
-package a64
+package wasm
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -8,9 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/adrianliechti/roomette/internal/a64"
 	"github.com/adrianliechti/roomette/internal/wasm"
 	"golang.org/x/arch/arm64/arm64asm"
 )
+
+var le = binary.LittleEndian
 
 // TestWasmTranslateAnyWord translates blocks of random words: whatever the
 // translator takes or leaves, it must leave its blocks closed. The blocks
@@ -23,14 +27,14 @@ func TestWasmTranslateAnyWord(t *testing.T) {
 			le.PutUint32(page[4*i:], r.Uint32())
 		}
 		for off := uint64(0); off < 4096; off += 4 {
-			tr := newWtr(page, off, SupportedISA, 0)
+			tr := newWtr(page, off, a64.SupportedISA, 0)
 			tr.C.Block(0x40)
 			inst := le.Uint32(page[off:])
 			tr.one(inst)
 			if tr.C.Depth() != 1 {
 				t.Fatalf("%08x leaves %d blocks open", inst, tr.C.Depth())
 			}
-			if f, n, _ := translateWasm(page, off, SupportedISA, 0); n > 0 {
+			if f, n, _ := translate(page, off, a64.SupportedISA, 0); n > 0 {
 				_ = wasm.BlockModule([]wasm.Func{f}, 4)
 			}
 		}
@@ -55,7 +59,7 @@ func BenchmarkTranslateWasm(b *testing.B) {
 	b.ReportAllocs()
 	insts := 0
 	for i := 0; b.Loop(); i++ {
-		f, n, _ := translateWasm(page, uint64(4*(i%1000)), SupportedISA, 0)
+		f, n, _ := translate(page, uint64(4*(i%1000)), a64.SupportedISA, 0)
 		insts += n
 		_ = wasm.BlockModule([]wasm.Func{f}, 4)
 	}
@@ -68,16 +72,7 @@ func BenchmarkTranslateWasm(b *testing.B) {
 func TestWasmTakesOnlyLegal(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	page := make([]byte, 4096)
-	takes := func(w uint32) (ok bool) {
-		defer func() {
-			if recover() != nil {
-				ok = true
-			}
-		}()
-		var regs registers
-		s := &Interpreter{isa: SupportedISA, monitor: noPage, r: &regs}
-		return s.execute(w)
-	}
+	takes := a64.Defined
 	bad := 0
 	for range 2000000 {
 		w := r.Uint32()
@@ -85,7 +80,7 @@ func TestWasmTakesOnlyLegal(t *testing.T) {
 			w = w&0x9fffffff | 0x0e000000 // AdvSIMD, more often
 		}
 		le.PutUint32(page, w)
-		if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n > 0 && !takes(w) {
+		if _, n, _ := translate(page, 0, a64.SupportedISA, 0); n > 0 && !takes(w) {
 			if bad++; bad < 20 {
 				t.Errorf("%08x: translated, but the interpreter does not take it", w)
 			}
@@ -131,7 +126,7 @@ func BenchmarkWasmTranslate(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n == 0 {
+				if _, n, _ := translate(page, 0, a64.SupportedISA, 0); n == 0 {
 					b.Fatal("not translated")
 				}
 			}
@@ -149,17 +144,7 @@ func TestWasmCoverage(t *testing.T) {
 	}
 	// An access of no memory panics, which means the interpreter got that
 	// far: it takes the word.
-	takes := func(w uint32) (ok bool) {
-		defer func() {
-			if recover() != nil {
-				ok = true
-			}
-		}()
-		var regs registers
-		s := NewInterpreter(nil, nil)
-		s.r = &regs
-		return s.execute(w)
-	}
+	takes := a64.Defined
 	r := rand.New(rand.NewSource(7))
 	type count struct {
 		all, took int
@@ -183,7 +168,7 @@ func TestWasmCoverage(t *testing.T) {
 		}
 		c.all++
 		le.PutUint32(page, w)
-		if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n > 0 {
+		if _, n, _ := translate(page, 0, a64.SupportedISA, 0); n > 0 {
 			c.took++
 		} else {
 			c.example = w

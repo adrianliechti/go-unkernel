@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -59,7 +60,7 @@ func (t *xwtr) stringOp() bool {
 	dfl := t.newI64()
 	c.LocalGet(xlRegs)
 	c.Mem(w.I64Load, 0, 3, xrFlags)
-	c.I64Const(int64(df))
+	c.I64Const(int64(x64.DF))
 	c.Op(w.I64And)
 	c.LocalSet(dfl)
 	if rep != 0 && (k == 0 || k == 1) {
@@ -120,7 +121,7 @@ func (t *xwtr) stringOp() bool {
 		c.LocalGet(s)
 		c.Mem(xload(n), 0, 0, 0)
 		c.LocalSet(t.t0)
-		t.writeReg(acc(n), func() { c.LocalGet(t.t0) })
+		t.writeReg(x64.Acc(n), func() { c.LocalGet(t.t0) })
 	default: // SCAS, CMPS: the flags of a - b
 		var ha, hb uint32
 		if cmps {
@@ -180,7 +181,7 @@ func (t *xwtr) stringOp() bool {
 		c.Op(w.I64Eqz, w.I32Eqz)
 		if k == 3 {
 			c.LocalGet(t.fl)
-			c.I64Const(int64(zf))
+			c.I64Const(int64(x64.ZF))
 			c.Op(w.I64And, w.I64Eqz)
 			if rep == 0xf3 {
 				c.Op(w.I32Eqz)

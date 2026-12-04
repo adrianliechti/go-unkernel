@@ -52,8 +52,8 @@ func TestDivide128(t *testing.T) {
 		if runtime.GOARCH != "arm64" {
 			// A division leaves the flags undefined, and the processor's
 			// are another's than the interpreter's.
-			ri.flags &^= arithmeticFlags
-			rn.flags &^= arithmeticFlags
+			ri.flags &^= ArithmeticFlags
+			rn.flags &^= ArithmeticFlags
 			ri.gpr[3], rn.gpr[3] = 0, 0
 		}
 		if *ri != *rn || string(cpus[0].ram[24:64]) != string(cpus[1].ram[24:64]) {

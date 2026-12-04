@@ -329,13 +329,13 @@ func (e *engine) load(r *registers) {
 	st := e.st
 	f := r.flags
 	// C is the guest's carry inverted.
-	st.slot[slotNZCV] = f&sf<<24 | f&zf<<24 | (^f&cf)<<29 | f&of<<17
+	st.slot[slotNZCV] = f&SF<<24 | f&ZF<<24 | (^f&CF)<<29 | f&OF<<17
 	parity := uint64(1)
-	if f&pf != 0 {
+	if f&PF != 0 {
 		parity = 0
 	}
 	st.slot[slotPF] = parity
-	st.slot[slotAF] = parity ^ f&af
+	st.slot[slotAF] = parity ^ f&AF
 	// Rounding: x86-64 has down as 1 and up as 2, AArch64 the other way.
 	rc := uint64(r.mxcsr >> 13 & 3)
 	st.slot[slotFP] = (rc>>1 | rc&1<<1) << 22
@@ -353,11 +353,11 @@ func (e *engine) save(r *registers, last *exitDesc) {
 		carry ^= 1
 	}
 	parity := st.slot[slotPF]
-	f := carry | nzcv>>24&(sf|zf) | nzcv>>17&of | (parity^st.slot[slotAF])&af
+	f := carry | nzcv>>24&(SF|ZF) | nzcv>>17&OF | (parity^st.slot[slotAF])&AF
 	if bits.OnesCount8(uint8(parity))&1 == 0 {
-		f |= pf
+		f |= PF
 	}
-	r.flags = r.flags&^arithmeticFlags | f
+	r.flags = r.flags&^ArithmeticFlags | f
 	// The exceptions that the host raised, as MXCSR has them: invalid,
 	// denormal, division by zero, overflow, underflow, inexact.
 	fpsr := uint32(st.slot[slotFPSR])

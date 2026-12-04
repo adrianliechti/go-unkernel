@@ -993,19 +993,19 @@ func (t *translator) structs(inst uint32, m memOp, resume int) bool {
 	rm, rn, rt := uint8(inst>>16&31), uint8(inst>>5&31), uint8(inst&31)
 	bytes := int32(8) << (inst >> 30 & 1)
 	t.load(true, rax, rn, true)
-	t.check(int(m.total), m.store, inst, resume)
+	t.check(int(m.Total), m.Store, inst, resume)
 	for i := range regs {
 		r := (rt + uint8(i)) & 31
 		for half := int32(0); half < 16; half += 8 {
 			at := xm(rax, i*bytes+half)
 			switch {
-			case half < bytes && m.store:
+			case half < bytes && m.Store:
 				t.mov(true, rcx, vreg(r, half))
 				t.movTo(true, at, rcx)
 			case half < bytes:
 				t.mov(true, rcx, at)
 				t.movTo(true, vreg(r, half), rcx)
-			case !m.store:
+			case !m.Store:
 				t.movImm(true, vreg(r, half), 0)
 			}
 		}
@@ -1016,7 +1016,7 @@ func (t *translator) structs(inst uint32, m memOp, resume int) bool {
 			base = gx(rn)
 		}
 		if rm == 31 {
-			t.aluImm(xAdd, true, base, int32(m.total))
+			t.aluImm(xAdd, true, base, int32(m.Total))
 		} else {
 			t.mov(true, rcx, gx(rm))
 			t.aluTo(xAdd, true, base, rcx)

@@ -222,15 +222,15 @@ func TestFeatureCases(t *testing.T) {
 		{name: "push [rsp]", code: `ff 34 24  58  58`},
 		{name: "pop [rsp]", code: `50  8f 04 24  58`},
 		{name: "pop [rsp+8]", code: `50 50  8f 44 24 08  58 58`},
-		{name: "narrow shifts by large constants", code: `c0 e0 09  0f 92 c1  c0 eb 08  0f 92 c5  c0 fb 0f  0f 92 c2  66 c1 e0 11 0f 92 c6  66 c1 f8 14 0f 92 c7`, undefined: af | of},
-		{name: "shld/shrd 32 with count 33", code: `0f a4 c3 21  0f 92 c1  0f ac c3 21  0f 92 c2`, undefined: af},
+		{name: "narrow shifts by large constants", code: `c0 e0 09  0f 92 c1  c0 eb 08  0f 92 c5  c0 fb 0f  0f 92 c2  66 c1 e0 11 0f 92 c6  66 c1 f8 14 0f 92 c7`, undefined: AF | OF},
+		{name: "shld/shrd 32 with count 33", code: `0f a4 c3 21  0f 92 c1  0f ac c3 21  0f 92 c2`, undefined: AF},
 		{name: "shld with count 0", code: `0f a4 c3 00  48 0f a4 c1 40`},
-		{name: "shifts of the count register by CL", code: `b1 05  d3 e1  0f 92 c0  b1 21  48 d3 e9  0f 92 c4  b1 03  d2 e1  0f 92 c3  b1 07 d3 c1  0f 90 c7  b1 01 48 d3 c9 0f 90 c7`, undefined: af | of},
+		{name: "shifts of the count register by CL", code: `b1 05  d3 e1  0f 92 c0  b1 21  48 d3 e9  0f 92 c4  b1 03  d2 e1  0f 92 c3  b1 07 d3 c1  0f 90 c7  b1 01 48 d3 c9 0f 90 c7`, undefined: AF | OF},
 		{name: "high and low halves of xmm", code: `0f 12 c1  0f 16 ca  0f 12 12  66 0f 12 5a 08  0f 16 22  66 0f 16 6a 10  0f 13 72 20  0f 17 7a 28  66 0f 13 42 30  66 0f 17 4a 38`},
 		{name: "indirect calls and jumps", code: `
 			48 8d 05 12 00 00 00  48 89 02  ff d0  ff 12  48 8d 0d 0f 00 00 00  ff e1  90 90
 			48 ff c3  c2 00 00  90  48 ff c6  c3  48 ff c7`},
-		{name: "byte registers that need REX", code: `40 00 c6  40 88 e7  40 0f 94 c5  40 fe c4  40 d0 e6  40 86 f7`, undefined: af},
+		{name: "byte registers that need REX", code: `40 00 c6  40 88 e7  40 0f 94 c5  40 fe c4  40 d0 e6  40 86 f7`, undefined: AF},
 		{name: "ret imm16", code: `48 8d 05 0d 00 00 00  50  48 83 ec 10  48 83 c4 10  ff e0  90  48 83 ec 20  e8 00 00 00 00  58  c2 20 00`},
 	}
 	for _, rc := range cases {

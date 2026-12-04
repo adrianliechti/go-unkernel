@@ -16,7 +16,7 @@ const noMerge = -1
 // are zero, or with FPCR.NEP set those of Vmerge.
 func (s *Interpreter) setFP(d, eb uint32, x uint64, merge int) {
 	var v vec
-	if merge != noMerge && s.r.fpcr&fpcrNEP != 0 {
+	if merge != noMerge && s.r.fpcr&FpcrNEP != 0 {
 		v = s.r.v[merge]
 	}
 	v.put(0, eb, x)
@@ -29,11 +29,11 @@ func (s *Interpreter) setFP(d, eb uint32, x uint64, merge int) {
 func (s *Interpreter) ftype(i uint32, anyHalf bool) (fpFormat, bool) {
 	switch i >> 22 & 3 {
 	case 0:
-		return fpSingle, true
+		return FpSingle, true
 	case 1:
-		return fpDouble, true
+		return FpDouble, true
 	case 3:
-		return fpHalf, anyHalf || s.has(isaFP16)
+		return FpHalf, anyHalf || s.has(IsaFP16)
 	}
 	return fpFormat{}, false
 }
@@ -43,18 +43,18 @@ func (s *Interpreter) ftype(i uint32, anyHalf bool) (fpFormat, bool) {
 func vfmt(i uint32, half bool) fpFormat {
 	switch {
 	case half:
-		return fpHalf
+		return FpHalf
 	case i>>22&1 != 0:
-		return fpDouble
+		return FpDouble
 	}
-	return fpSingle
+	return FpSingle
 }
 
 // fpModes are the rounding modes of the rmode field of FCVT*: N, P, M, Z.
 var fpModes = [4]int{roundNearest, roundPlus, roundMinus, roundZero}
 
 // halfToSingle widens a NaN of half precision for FPMulAddH.
-func halfToSingle(x uint64) uint64 { return convertNaN(fpHalf, fpSingle, x) }
+func halfToSingle(x uint64) uint64 { return convertNaN(FpHalf, FpSingle, x) }
 
 // Scalar floating point.
 
@@ -98,14 +98,14 @@ func (s *Interpreter) fp3(i uint32) bool {
 	eb := f.bits()
 	o1, o0 := i>>21&1, i>>15&1
 	e := s.fpEnv()
-	x, y, a := s.r.v[rn(i)].get(0, eb), s.r.v[rm(i)].get(0, eb), s.r.v[ra(i)].get(0, eb)
+	x, y, a := s.r.v[Rn(i)].get(0, eb), s.r.v[Rm(i)].get(0, eb), s.r.v[Ra(i)].get(0, eb)
 	if o0 != o1 {
 		x = e.neg(f, x)
 	}
 	if o1 != 0 {
 		a = e.neg(f, a)
 	}
-	s.setFP(rd(i), eb, e.fma(f, a, x, y), int(ra(i)))
+	s.setFP(Rd(i), eb, e.fma(f, a, x, y), int(Ra(i)))
 	s.raiseFP(e)
 	return true
 }
@@ -121,9 +121,9 @@ func (s *Interpreter) fpFixed(i uint32) bool {
 	e := s.fpEnv()
 	switch op {
 	case 2, 3: // SCVTF, UCVTF
-		s.setFP(rd(i), f.bits(), e.fromFixed(f, s.reg(rn(i), sf), fbits, op == 3, e.mode(), width(sf)), int(rd(i)))
+		s.setFP(Rd(i), f.bits(), e.fromFixed(f, s.reg(Rn(i), sf), fbits, op == 3, e.mode(), Width(sf)), int(Rd(i)))
 	case 24, 25: // FCVTZS, FCVTZU
-		s.setReg(rd(i), sf, e.toFixed(f, s.r.v[rn(i)].get(0, f.bits()), fbits, op == 25, roundZero, width(sf)))
+		s.setReg(Rd(i), sf, e.toFixed(f, s.r.v[Rn(i)].get(0, f.bits()), fbits, op == 25, roundZero, Width(sf)))
 	default:
 		return false
 	}
@@ -135,10 +135,10 @@ func (s *Interpreter) fpFixed(i uint32) bool {
 // to and from a general register, and FJCVTZS.
 func (s *Interpreter) fpInteger(i uint32) bool {
 	sf, ptype, rmode, op := i>>31, i>>22&3, i>>19&3, i>>16&7
-	d, n := rd(i), rn(i)
+	d, n := Rd(i), Rn(i)
 	if op >= 6 {
 		switch {
-		case rmode == 0 && (ptype == sf || ptype == 3 && s.has(isaFP16)):
+		case rmode == 0 && (ptype == sf || ptype == 3 && s.has(IsaFP16)):
 			eb := uint32(16)
 			if ptype != 3 {
 				eb = 32 << ptype
@@ -173,13 +173,13 @@ func (s *Interpreter) fpInteger(i uint32) bool {
 	x := s.r.v[n].get(0, f.bits())
 	switch {
 	case op < 2: // FCVTNS to FCVTZU
-		s.setReg(d, sf, e.toFixed(f, x, 0, op == 1, fpModes[rmode], width(sf)))
+		s.setReg(d, sf, e.toFixed(f, x, 0, op == 1, fpModes[rmode], Width(sf)))
 	case rmode != 0:
 		return false
 	case op < 4: // SCVTF, UCVTF
-		s.setFP(d, f.bits(), e.fromFixed(f, s.reg(n, sf), 0, op == 3, e.mode(), width(sf)), int(d))
+		s.setFP(d, f.bits(), e.fromFixed(f, s.reg(n, sf), 0, op == 3, e.mode(), Width(sf)), int(d))
 	default: // FCVTAS, FCVTAU
-		s.setReg(d, sf, e.toFixed(f, x, 0, op == 5, roundAway, width(sf)))
+		s.setReg(d, sf, e.toFixed(f, x, 0, op == 5, roundAway, Width(sf)))
 	}
 	s.raiseFP(e)
 	return true
@@ -192,7 +192,7 @@ func (s *Interpreter) fp1(i uint32) bool {
 	if i>>31 != 0 {
 		return false
 	}
-	d, n := rd(i), rn(i)
+	d, n := Rd(i), Rn(i)
 	cvt := op >= 4 && op <= 7
 	f, ok := s.ftype(i, cvt)
 	if !ok {
@@ -213,14 +213,14 @@ func (s *Interpreter) fp1(i uint32) bool {
 	case op == 3:
 		r = e.sqrt(f, x)
 	case op == 6: // BFCVT
-		if i>>22&3 != 1 || !s.has(isaBF16) {
+		if i>>22&3 != 1 || !s.has(IsaBF16) {
 			return false
 		}
 		s.setFP(d, 16, e.bfConvert(s.r.v[n].get(0, 32)), int(d))
 		s.raiseFP(e)
 		return true
 	case cvt:
-		to := [4]fpFormat{fpSingle, fpDouble, {}, fpHalf}[op-4]
+		to := [4]fpFormat{FpSingle, FpDouble, {}, FpHalf}[op-4]
 		if to == f {
 			return false
 		}
@@ -237,7 +237,7 @@ func (s *Interpreter) fp1(i uint32) bool {
 			r = e.roundInt(f, x, [5]int{roundNearest, roundPlus, roundMinus, roundZero, roundAway}[op-8], false)
 		}
 	case op >= 16 && op <= 19: // FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
-		if f.half || !s.has(isaFRINTTS) {
+		if f.half || !s.has(IsaFRINTTS) {
 			return false
 		}
 		mode := roundZero
@@ -260,9 +260,9 @@ func (s *Interpreter) fpCompare(i uint32) bool {
 		return false
 	}
 	eb := f.bits()
-	x, y := s.r.v[rn(i)].get(0, eb), uint64(0)
+	x, y := s.r.v[Rn(i)].get(0, eb), uint64(0)
 	if i&8 == 0 {
-		y = s.r.v[rm(i)].get(0, eb)
+		y = s.r.v[Rm(i)].get(0, eb)
 	}
 	e := s.fpEnv()
 	s.r.flags = e.compare(f, x, y, i&16 != 0)
@@ -282,7 +282,7 @@ func (s *Interpreter) fpCondCompare(i uint32) bool {
 	}
 	eb := f.bits()
 	e := s.fpEnv()
-	s.r.flags = e.compare(f, s.r.v[rn(i)].get(0, eb), s.r.v[rm(i)].get(0, eb), i&16 != 0)
+	s.r.flags = e.compare(f, s.r.v[Rn(i)].get(0, eb), s.r.v[Rm(i)].get(0, eb), i&16 != 0)
 	s.raiseFP(e)
 	return true
 }
@@ -293,11 +293,11 @@ func (s *Interpreter) fpSelect(i uint32) bool {
 	if !ok || i>>31 != 0 {
 		return false
 	}
-	src := rn(i)
+	src := Rn(i)
 	if !s.holds(i >> 12 & 15) {
-		src = rm(i)
+		src = Rm(i)
 	}
-	s.setFP(rd(i), f.bits(), s.r.v[src].get(0, f.bits()), noMerge)
+	s.setFP(Rd(i), f.bits(), s.r.v[src].get(0, f.bits()), noMerge)
 	return true
 }
 
@@ -307,68 +307,68 @@ func (s *Interpreter) fpImmediate(i uint32) bool {
 	if !ok || i>>31 != 0 || i>>5&31 != 0 {
 		return false
 	}
-	s.setFP(rd(i), f.bits(), expandFP(i>>13&0xff, f), noMerge)
+	s.setFP(Rd(i), f.bits(), ExpandFP(i>>13&0xff, f), noMerge)
 	return true
 }
 
 // Operations of two operands, which the scalar and vector forms share.
 const (
-	fAdd = iota
-	fSub
-	fMul
-	fDiv
-	fMax
-	fMin
-	fMaxNM
-	fMinNM
+	FAdd = iota
+	FSub
+	FMul
+	FDiv
+	FMax
+	FMin
+	FMaxNM
+	FMinNM
 	fNMul
-	fMulX
-	fAbd
-	fRecps
-	fRsqrts
-	fCmEQ
-	fCmGE
-	fCmGT
-	fAcGE
-	fAcGT
+	FMulX
+	FAbd
+	FRecps
+	FRsqrts
+	FCmEQ
+	FCmGE
+	FCmGT
+	FAcGE
+	FAcGT
 )
 
 // binary is the operation op of x and y.
 func (e *fpEnv) binary(op int, f fpFormat, x, y uint64) uint64 {
 	switch op {
-	case fAdd:
+	case FAdd:
 		return e.add(f, x, y)
-	case fSub:
+	case FSub:
 		return e.sub(f, x, y)
-	case fMul:
+	case FMul:
 		return e.mul(f, x, y)
-	case fDiv:
+	case FDiv:
 		return e.div(f, x, y)
-	case fMax:
+	case FMax:
 		return e.minMax(f, x, y, true, e.ah())
-	case fMin:
+	case FMin:
 		return e.minMax(f, x, y, false, e.ah())
-	case fMaxNM:
+	case FMaxNM:
 		return e.minMaxNum(f, x, y, true)
-	case fMinNM:
+	case FMinNM:
 		return e.minMaxNum(f, x, y, false)
 	case fNMul:
 		return e.neg(f, e.mul(f, x, y))
-	case fMulX:
+	case FMulX:
 		return e.mulx(f, x, y, true)
-	case fAbd:
+	case FAbd:
 		return e.abs(f, e.sub(f, x, y))
-	case fRecps:
+	case FRecps:
 		return e.recipStep(f, x, y, false)
-	case fRsqrts:
+	case FRsqrts:
 		return e.recipStep(f, x, y, true)
-	case fCmEQ:
+	case FCmEQ:
 		return all(e.compareMask(f, x, y, cmpEQ), f.bits())
-	case fCmGE:
+	case FCmGE:
 		return all(e.compareMask(f, x, y, cmpGE), f.bits())
-	case fCmGT:
+	case FCmGT:
 		return all(e.compareMask(f, x, y, cmpGT), f.bits())
-	case fAcGE:
+	case FAcGE:
 		return all(e.compareMask(f, x&^f.sign, y&^f.sign, cmpGE), f.bits())
 	}
 	return all(e.compareMask(f, x&^f.sign, y&^f.sign, cmpGT), f.bits())
@@ -383,33 +383,33 @@ func (s *Interpreter) fp2(i uint32) bool {
 	}
 	eb := f.bits()
 	e := s.fpEnv()
-	ops := [9]int{fMul, fDiv, fAdd, fSub, fMax, fMin, fMaxNM, fMinNM, fNMul}
-	r := e.binary(ops[op], f, s.r.v[rn(i)].get(0, eb), s.r.v[rm(i)].get(0, eb))
-	s.setFP(rd(i), eb, r, int(rn(i)))
+	ops := [9]int{FMul, FDiv, FAdd, FSub, FMax, FMin, FMaxNM, FMinNM, fNMul}
+	r := e.binary(ops[op], f, s.r.v[Rn(i)].get(0, eb), s.r.v[Rm(i)].get(0, eb))
+	s.setFP(Rd(i), eb, r, int(Rn(i)))
 	s.raiseFP(e)
 	return true
 }
 
 // AdvSIMD floating point.
 
-// threeSameOps are the operations of the three same encodings by U, a (bit
+// ThreeSameOps are the operations of the three same encodings by U, a (bit
 // 23) and the low three bits of the opcode; -1 is unallocated, -2 FMLA,
 // -3 FMLS and -4 the FMLAL family.
-var threeSameOps = [32]int{
-	fMaxNM, -2, fAdd, fMulX, fCmEQ, -4, fMax, fRecps,
-	fMinNM, -3, fSub, -1, -1, -4, fMin, fRsqrts,
-	fMaxNM, -4, fAdd, fMul, fCmGE, fAcGE, fMax, fDiv,
-	fMinNM, -4, fAbd, -1, fCmGT, fAcGT, fMin, -1,
+var ThreeSameOps = [32]int{
+	FMaxNM, -2, FAdd, FMulX, FCmEQ, -4, FMax, FRecps,
+	FMinNM, -3, FSub, -1, -1, -4, FMin, FRsqrts,
+	FMaxNM, -4, FAdd, FMul, FCmGE, FAcGE, FMax, FDiv,
+	FMinNM, -4, FAbd, -1, FCmGT, FAcGT, FMin, -1,
 }
 
 // threeSameFP runs the floating-point instructions of three registers of
 // the same type; half selects the encodings of FP16.
 func (s *Interpreter) threeSameFP(i uint32, scalar, half bool) bool {
 	q, key := i>>30&1, i>>29&1<<4|i>>23&1<<3|i>>11&7
-	op := threeSameOps[key]
+	op := ThreeSameOps[key]
 	pairwise := key == 0x10 || key == 0x12 || key == 0x16 || key == 0x18 || key == 0x1e
 	switch {
-	case half && !s.has(isaFP16), op == -1:
+	case half && !s.has(IsaFP16), op == -1:
 		return false
 	case op == -4:
 		return !half && !scalar && s.fmlal(i)
@@ -429,7 +429,7 @@ func (s *Interpreter) threeSameFP(i uint32, scalar, half bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	e := s.fpEnv()
 	var r vec
 	for k := range elems {
@@ -455,13 +455,13 @@ func (s *Interpreter) threeSameFP(i uint32, scalar, half bool) bool {
 		r.put(k, eb, v)
 	}
 	if scalar {
-		merge := rn(i)
-		if op >= fCmEQ {
-			merge = rm(i)
+		merge := Rn(i)
+		if op >= FCmEQ {
+			merge = Rm(i)
 		}
-		s.setFP(rd(i), eb, r.get(0, eb), int(merge))
+		s.setFP(Rd(i), eb, r.get(0, eb), int(merge))
 	} else {
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	}
 	s.raiseFP(e)
 	return true
@@ -469,22 +469,22 @@ func (s *Interpreter) threeSameFP(i uint32, scalar, half bool) bool {
 
 // fmlal runs FMLAL, FMLSL, FMLAL2 and FMLSL2 of vectors.
 func (s *Interpreter) fmlal(i uint32) bool {
-	if !s.has(isaFHM) || i>>22&1 != 0 {
+	if !s.has(IsaFHM) || i>>22&1 != 0 {
 		return false
 	}
 	q, part, sub := i>>30&1, int(i>>29&1), i>>23&1 != 0
 	elems := 2 << q
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	e := s.fpEnv()
 	var r vec
 	for k := range elems {
 		x, y := n.get(part*elems+k, 16), m.get(part*elems+k, 16)
 		if sub {
-			x = e.neg(fpHalf, x)
+			x = e.neg(FpHalf, x)
 		}
-		r.put(k, 32, e.fmaMixed(fpSingle, fpHalf, d.get(k, 32), x, y, halfToSingle))
+		r.put(k, 32, e.fmaMixed(FpSingle, FpHalf, d.get(k, 32), x, y, halfToSingle))
 	}
-	s.setV(rd(i), r, q)
+	s.setV(Rd(i), r, q)
 	s.raiseFP(e)
 	return true
 }
@@ -494,7 +494,7 @@ func (s *Interpreter) fmlal(i uint32) bool {
 func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 	q, u, op := i>>30&1, i>>29&1 != 0, i>>12&31
 	key := i>>29&1<<6 | i>>23&1<<5 | op
-	if half && !s.has(isaFP16) {
+	if half && !s.has(IsaFP16) {
 		return false
 	}
 	if !half {
@@ -505,7 +505,7 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 			if scalar || i>>22&1 != 0 {
 				return false
 			}
-			n := s.r.v[rn(i)]
+			n := s.r.v[Rn(i)]
 			var r vec
 			for k := range 2 << q {
 				x := n.get(k, 32)
@@ -518,7 +518,7 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 					r.put(k, 32, rsqrtEstimate(x>>23)<<23)
 				}
 			}
-			s.setV(rd(i), r, q)
+			s.setV(Rd(i), r, q)
 			return true
 		}
 	}
@@ -536,7 +536,7 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 			return false
 		}
 	case 0x1e, 0x1f, 0x5e, 0x5f: // FRINT32Z, FRINT64Z, FRINT32X, FRINT64X
-		if scalar || half || !s.has(isaFRINTTS) {
+		if scalar || half || !s.has(IsaFRINTTS) {
 			return false
 		}
 	default:
@@ -551,7 +551,7 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	e := s.fpEnv()
 	var r vec
 	for k := range elems {
@@ -559,15 +559,15 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 		var v uint64
 		switch key {
 		case 0x2c:
-			v = e.binary(fCmGT, f, x, 0)
+			v = e.binary(FCmGT, f, x, 0)
 		case 0x6c:
-			v = e.binary(fCmGE, f, x, 0)
+			v = e.binary(FCmGE, f, x, 0)
 		case 0x2d:
-			v = e.binary(fCmEQ, f, x, 0)
+			v = e.binary(FCmEQ, f, x, 0)
 		case 0x6d:
-			v = e.binary(fCmGE, f, 0, x)
+			v = e.binary(FCmGE, f, 0, x)
 		case 0x2e:
-			v = e.binary(fCmGT, f, 0, x)
+			v = e.binary(FCmGT, f, 0, x)
 		case 0x2f:
 			v = e.abs(f, x)
 		case 0x6f:
@@ -619,13 +619,13 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 		r.put(k, eb, v)
 	}
 	if scalar {
-		merge := int(rd(i))
+		merge := int(Rd(i))
 		if compare {
 			merge = noMerge
 		}
-		s.setFP(rd(i), eb, r.get(0, eb), merge)
+		s.setFP(Rd(i), eb, r.get(0, eb), merge)
 	} else {
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	}
 	s.raiseFP(e)
 	return true
@@ -634,12 +634,12 @@ func (s *Interpreter) twoMiscFP(i uint32, scalar, half bool) bool {
 // convertVector runs FCVTN, FCVTXN, BFCVTN and FCVTL.
 func (s *Interpreter) convertVector(i uint32, scalar bool, key uint32) bool {
 	q, sz := i>>30&1, i>>22&1
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	e := s.fpEnv()
 	var r vec
-	from, to := fpSingle, fpHalf
+	from, to := FpSingle, FpHalf
 	if sz == 1 {
-		from, to = fpDouble, fpSingle
+		from, to = FpDouble, FpSingle
 	}
 	switch key {
 	case 0x16, 0x56: // FCVTN, FCVTXN
@@ -658,18 +658,18 @@ func (s *Interpreter) convertVector(i uint32, scalar bool, key uint32) bool {
 			r.put(k, to.bits(), e.convert(from, to, n.get(k, from.bits()), mode))
 		}
 		if scalar {
-			s.setFP(rd(i), to.bits(), r.get(0, to.bits()), int(rd(i)))
+			s.setFP(Rd(i), to.bits(), r.get(0, to.bits()), int(Rd(i)))
 		} else {
-			s.setHalf(rd(i), q, r.lo())
+			s.setHalf(Rd(i), q, r.lo())
 		}
 	case 0x36: // BFCVTN
-		if scalar || sz != 0 || !s.has(isaBF16) {
+		if scalar || sz != 0 || !s.has(IsaBF16) {
 			return false
 		}
 		for k := range 4 {
 			r.put(k, 16, e.bfConvert(n.get(k, 32)))
 		}
-		s.setHalf(rd(i), q, r.lo())
+		s.setHalf(Rd(i), q, r.lo())
 	default: // FCVTL
 		if scalar {
 			return false
@@ -679,7 +679,7 @@ func (s *Interpreter) convertVector(i uint32, scalar bool, key uint32) bool {
 		for k := range elems {
 			r.put(k, to.bits(), e.convert(from, to, n.get(int(q)*elems+k, from.bits()), e.mode()))
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 	}
 	s.raiseFP(e)
 	return true
@@ -698,30 +698,30 @@ func reduce(v []uint64, op func(x, y uint64) uint64) uint64 {
 // reduceFP runs FMAXNMV, FMINNMV, FMAXV and FMINV.
 func (s *Interpreter) reduceFP(i uint32) bool {
 	q, u, a, op := i>>30&1, i>>29&1, i>>23&1, i>>12&31
-	f := fpSingle
+	f := FpSingle
 	switch {
 	case u == 0:
-		if i>>22&1 != 0 || !s.has(isaFP16) {
+		if i>>22&1 != 0 || !s.has(IsaFP16) {
 			return false
 		}
-		f = fpHalf
+		f = FpHalf
 	case i>>22&1 != 0 || q == 0:
 		return false
 	}
 	eb := f.bits()
 	elems := int(64 << q / eb)
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	var v [8]uint64
 	for k := range elems {
 		v[k] = n.get(k, eb)
 	}
-	kind := fMaxNM + int(a)
+	kind := FMaxNM + int(a)
 	if op == 0x0f {
-		kind = fMax + int(a)
+		kind = FMax + int(a)
 	}
 	e := s.fpEnv()
 	r := reduce(v[:elems], func(x, y uint64) uint64 { return e.binary(kind, f, x, y) })
-	s.setScalar(rd(i), eb, r)
+	s.setScalar(Rd(i), eb, r)
 	s.raiseFP(e)
 	return true
 }
@@ -731,26 +731,26 @@ func (s *Interpreter) pairwiseFP(i uint32) bool {
 	u, a, op := i>>29&1, i>>23&1, i>>12&31
 	f := vfmt(i, false)
 	if u == 0 {
-		if i>>22&1 != 0 || !s.has(isaFP16) {
+		if i>>22&1 != 0 || !s.has(IsaFP16) {
 			return false
 		}
-		f = fpHalf
+		f = FpHalf
 	}
 	var kind int
 	switch {
 	case op == 0x0c:
-		kind = fMaxNM + int(a)
+		kind = FMaxNM + int(a)
 	case op == 0x0d && a == 0:
-		kind = fAdd
+		kind = FAdd
 	case op == 0x0f:
-		kind = fMax + int(a)
+		kind = FMax + int(a)
 	default:
 		return false
 	}
 	eb := f.bits()
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	e := s.fpEnv()
-	s.setScalar(rd(i), eb, e.binary(kind, f, n.get(0, eb), n.get(1, eb)))
+	s.setScalar(Rd(i), eb, e.binary(kind, f, n.get(0, eb), n.get(1, eb)))
 	s.raiseFP(e)
 	return true
 }
@@ -762,17 +762,17 @@ func (s *Interpreter) fixedVector(i uint32, scalar bool, eb, fbits uint32) bool 
 	var f fpFormat
 	switch eb {
 	case 16:
-		if !s.has(isaFP16) {
+		if !s.has(IsaFP16) {
 			return false
 		}
-		f = fpHalf
+		f = FpHalf
 	case 32:
-		f = fpSingle
+		f = FpSingle
 	case 64:
 		if !scalar && q == 0 {
 			return false
 		}
-		f = fpDouble
+		f = FpDouble
 	default:
 		return false
 	}
@@ -780,7 +780,7 @@ func (s *Interpreter) fixedVector(i uint32, scalar bool, eb, fbits uint32) bool 
 	if scalar {
 		elems = 1
 	}
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	e := s.fpEnv()
 	var r vec
 	for k := range elems {
@@ -792,9 +792,9 @@ func (s *Interpreter) fixedVector(i uint32, scalar bool, eb, fbits uint32) bool 
 		}
 	}
 	if scalar {
-		s.setFP(rd(i), eb, r.get(0, eb), int(rd(i)))
+		s.setFP(Rd(i), eb, r.get(0, eb), int(Rd(i)))
 	} else {
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	}
 	s.raiseFP(e)
 	return true
@@ -822,8 +822,8 @@ func (e *fpEnv) fcmla(f fpFormat, rot uint32, d0, d1, n0, n1, m0, m1 uint64) (ui
 func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 	q, u, size, op := i>>30&1, i>>29&1, i>>22&3, i>>12&15
 	l, m1, h := i>>21&1, i>>20&1, i>>11&1
-	d, mreg := rd(i), rm(i)
-	n, dv := s.r.v[rn(i)], s.r.v[d]
+	d, mreg := Rd(i), Rm(i)
+	n, dv := s.r.v[Rn(i)], s.r.v[d]
 	e := s.fpEnv()
 	var r vec
 	switch key := u<<4 | op; key {
@@ -832,17 +832,17 @@ func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 		var index int
 		switch size {
 		case 0:
-			if !s.has(isaFP16) {
+			if !s.has(IsaFP16) {
 				return false
 			}
-			f, index, mreg = fpHalf, int(h<<2|l<<1|m1), mreg&15
+			f, index, mreg = FpHalf, int(h<<2|l<<1|m1), mreg&15
 		case 2:
-			f, index = fpSingle, int(h<<1|l)
+			f, index = FpSingle, int(h<<1|l)
 		case 3:
 			if l != 0 || !scalar && q == 0 {
 				return false
 			}
-			f, index = fpDouble, int(h)
+			f, index = FpDouble, int(h)
 		default:
 			return false
 		}
@@ -871,14 +871,14 @@ func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 		if scalar {
 			merge := int(d)
 			if op == 9 {
-				merge = int(rn(i))
+				merge = int(Rn(i))
 			}
 			s.setFP(d, eb, r.get(0, eb), merge)
 		} else {
 			s.setV(d, r, q)
 		}
 	case 0x00, 0x04, 0x18, 0x1c: // FMLAL, FMLSL, FMLAL2, FMLSL2
-		if scalar || size != 2 || !s.has(isaFHM) {
+		if scalar || size != 2 || !s.has(IsaFHM) {
 			return false
 		}
 		m := s.r.v[mreg&15]
@@ -887,22 +887,22 @@ func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 		for k := range elems {
 			x := n.get(part*elems+k, 16)
 			if op&4 != 0 {
-				x = e.neg(fpHalf, x)
+				x = e.neg(FpHalf, x)
 			}
-			r.put(k, 32, e.fmaMixed(fpSingle, fpHalf, dv.get(k, 32), x, y, halfToSingle))
+			r.put(k, 32, e.fmaMixed(FpSingle, FpHalf, dv.get(k, 32), x, y, halfToSingle))
 		}
 		s.setV(d, r, q)
 	case 0x11, 0x13, 0x15, 0x17: // FCMLA
-		if scalar || !s.has(isaFCMA) {
+		if scalar || !s.has(IsaFCMA) {
 			return false
 		}
 		var f fpFormat
 		var index int
 		switch {
-		case size == 1 && s.has(isaFP16) && !(h == 1 && q == 0):
-			f, index = fpHalf, int(h<<1|l)
+		case size == 1 && s.has(IsaFP16) && !(h == 1 && q == 0):
+			f, index = FpHalf, int(h<<1|l)
 		case size == 2 && l == 0 && q == 1:
-			f, index = fpSingle, int(h)
+			f, index = FpSingle, int(h)
 		default:
 			return false
 		}
@@ -916,7 +916,7 @@ func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 		}
 		s.setV(d, r, q)
 	case 0x0f: // BFDOT, BFMLALB, BFMLALT
-		if scalar || !s.has(isaBF16) {
+		if scalar || !s.has(IsaBF16) {
 			return false
 		}
 		switch size {
@@ -949,7 +949,7 @@ func (s *Interpreter) byElementFP(i uint32, scalar bool) bool {
 // three registers.
 func (s *Interpreter) complexBF16(i uint32) bool {
 	q, size, op := i>>30&1, i>>22&3, i>>11&15
-	n, m, dv := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, dv := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	e := s.fpEnv()
 	var r vec
 	switch {
@@ -957,21 +957,21 @@ func (s *Interpreter) complexBF16(i uint32) bool {
 		var f fpFormat
 		switch size {
 		case 1:
-			if !s.has(isaFP16) {
+			if !s.has(IsaFP16) {
 				return false
 			}
-			f = fpHalf
+			f = FpHalf
 		case 2:
-			f = fpSingle
+			f = FpSingle
 		case 3:
 			if q == 0 {
 				return false
 			}
-			f = fpDouble
+			f = FpDouble
 		default:
 			return false
 		}
-		if !s.has(isaFCMA) {
+		if !s.has(IsaFCMA) {
 			return false
 		}
 		eb := f.bits()
@@ -988,9 +988,9 @@ func (s *Interpreter) complexBF16(i uint32) bool {
 			r.put(p, eb, r0)
 			r.put(p+1, eb, r1)
 		}
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	case op == 13: // BFMMLA
-		if size != 1 || q == 0 || !s.has(isaBF16) {
+		if size != 1 || q == 0 || !s.has(IsaBF16) {
 			return false
 		}
 		for a := range 2 {
@@ -1003,24 +1003,24 @@ func (s *Interpreter) complexBF16(i uint32) bool {
 				r.put(2*a+b, 32, uint64(sum))
 			}
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 	case op == 15 && size == 1: // BFDOT
-		if !s.has(isaBF16) {
+		if !s.has(IsaBF16) {
 			return false
 		}
 		for k := range 2 << q {
 			r.put(k, 32, uint64(e.bfDot(uint32(dv.get(k, 32)), uint16(n.get(2*k, 16)), uint16(n.get(2*k+1, 16)),
 				uint16(m.get(2*k, 16)), uint16(m.get(2*k+1, 16)))))
 		}
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	case op == 15 && size == 3: // BFMLALB, BFMLALT
-		if !s.has(isaBF16) {
+		if !s.has(IsaBF16) {
 			return false
 		}
 		for k := range 4 {
 			r.put(k, 32, e.bfMulAdd(dv.get(k, 32), n.get(2*k+int(q), 16), m.get(2*k+int(q), 16)))
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 	default:
 		return false
 	}

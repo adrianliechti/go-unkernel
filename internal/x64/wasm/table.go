@@ -1,6 +1,8 @@
-package x64
+package wasm
 
 import (
+	"github.com/adrianliechti/roomette/internal/x64"
+
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -28,7 +30,7 @@ func (h xHandler) translate(t *xwtr) (ok, end bool) {
 
 var (
 	xDense  [][]xHandler            // by op, of x86asm's
-	xSparse = map[x.Op][]xHandler{} // of the package's own ops (opANDN and its kin)
+	xSparse = map[x.Op][]xHandler{} // of the package's own ops (OpANDN and its kin)
 )
 
 // xHandlers are the handlers of op.
@@ -51,7 +53,7 @@ func on[H func(*xwtr) bool | func(*xwtr) (bool, bool)](f H, ops ...x.Op) {
 		h.ends = f
 	}
 	for _, op := range ops {
-		if op >= opANDN {
+		if op >= x64.OpANDN {
 			xSparse[op] = append(xSparse[op], h)
 			continue
 		}
@@ -87,7 +89,7 @@ func init() {
 	on((*xwtr).movbe, x.MOVBE)
 	on((*xwtr).flagOp, x.CLC, x.STC, x.CMC, x.CLD, x.STD, x.LAHF, x.SAHF)
 	on((*xwtr).bmi,
-		opANDN, opBEXTR, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX)
+		x64.OpANDN, x64.OpBEXTR, x64.OpBLSI, x64.OpBLSMSK, x64.OpBLSR, x64.OpBZHI, x64.OpMULX, x64.OpPDEP, x64.OpPEXT, x64.OpRORX, x64.OpSARX, x64.OpSHLX, x64.OpSHRX)
 	on((*xwtr).crc32, x.CRC32)
 	on((*xwtr).cmpxchg16b, x.CMPXCHG16B)
 	on((*xwtr).cmpxchg8b, x.CMPXCHG8B)
@@ -158,11 +160,11 @@ func init() {
 		x.PSIGNW, x.PSLLD, x.PSLLQ, x.PSLLW, x.PSRAD, x.PSRAW, x.PSRLD, x.PSRLQ, x.PSRLW, x.PTEST, x.SHUFPD, x.SHUFPS,
 		x.UNPCKHPD, x.UNPCKHPS, x.UNPCKLPD, x.UNPCKLPS)
 
-	// AVX: the moves and VZEROUPPER, and the others (wasm_vex.go).
+	// AVX: the moves and VZEROUPPER, and the others (vex.go).
 	on((*xwtr).avx,
 		x.VLDDQU, x.VMOVAPD, x.VMOVAPS, x.VMOVDQA, x.VMOVDQU, x.VMOVNTDQ, x.VMOVNTDQA, x.VMOVNTPD, x.VMOVNTPS, x.VMOVUPD,
 		x.VMOVUPS, x.VZEROUPPER)
-	for _, m := range []map[x.Op]sseForm{vexSSE, vexMore} {
+	for _, m := range []map[x.Op]x64.SSEForm{x64.VEXSSE, vexMore} {
 		for op := range m {
 			on((*xwtr).vex, op)
 		}
@@ -170,7 +172,7 @@ func init() {
 	for op := range vexOther {
 		on((*xwtr).vex, op)
 	}
-	for op := range fmaShapes {
+	for op := range x64.FMAShapes {
 		on((*xwtr).vex, op)
 	}
 	on((*xwtr).vex, vexOwnOps...)

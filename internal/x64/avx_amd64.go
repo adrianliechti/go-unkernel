@@ -18,7 +18,7 @@ import (
 
 func init() {
 	all := slices.Clone(vexOwn)
-	for op := range vexSSE {
+	for op := range VEXSSE {
 		all = append(all, op)
 	}
 	for _, op := range all {
@@ -45,7 +45,7 @@ func init() {
 // memory operand has it in its ModRM byte, and writes it if it is the
 // first. What the host has no instruction for is the interpreter's.
 func classifyAVX(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
-	if !p.vex || !isVEX(i) || !hostYMM() || p.modrm != vexHasModRM(byte(i.Opcode>>16), byte(i.Opcode>>8)) {
+	if !p.vex || !IsVEX(i) || !hostYMM() || p.modrm != vexHasModRM(byte(i.Opcode>>16), byte(i.Opcode>>8)) {
 		return opInfo{}
 	}
 	switch vexFeature(i) {

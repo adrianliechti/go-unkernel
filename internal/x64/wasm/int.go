@@ -1,9 +1,10 @@
-package x64
+package wasm
 
 import (
 	"math/bits"
 
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -208,8 +209,8 @@ func (t *xwtr) mulOne() (ok, end bool) {
 func (t *xwtr) widenA() (ok, end bool) {
 	op, _, _, _ := t.args()
 	regs := map[x.Op][2]x.Reg{x.CBW: {x.AL, x.AX}, x.CWDE: {x.AX, x.EAX}, x.CDQE: {x.EAX, x.RAX}}[op]
-	_, from, _ := regInfo(regs[0])
-	_, to, _ := regInfo(regs[1])
+	_, from, _ := x64.RegInfo(regs[0])
+	_, to, _ := x64.RegInfo(regs[1])
 	return t.writeReg(regs[1], func() { t.readReg(regs[0]); t.sext(from); t.mask(to) }), false
 }
 
@@ -218,7 +219,7 @@ func (t *xwtr) widenAD() (ok, end bool) {
 	c := &t.C
 	op, _, _, _ := t.args()
 	regs := map[x.Op][2]x.Reg{x.CWD: {x.AX, x.DX}, x.CDQ: {x.EAX, x.EDX}, x.CQO: {x.RAX, x.RDX}}[op]
-	_, w2, _ := regInfo(regs[0])
+	_, w2, _ := x64.RegInfo(regs[0])
 	return t.writeReg(regs[1], func() {
 		t.readReg(regs[0])
 		t.sext(w2)
@@ -270,7 +271,7 @@ func (t *xwtr) xchg() (ok, end bool) {
 func (t *xwtr) cmov() (ok, end bool) {
 	c := &t.C
 	op, a, b, n := t.args()
-	cc, _ := ccOf(op)
+	cc, _ := x64.CCOf(op)
 	src, ok := t.operand(b, n, w.Load)
 	if !ok {
 		return false, false
@@ -293,7 +294,7 @@ func (t *xwtr) cmov() (ok, end bool) {
 func (t *xwtr) setcc() (ok, end bool) {
 	c := &t.C
 	op, a, _, _ := t.args()
-	cc, _ := ccOf(op)
+	cc, _ := x64.CCOf(op)
 	dst, ok := t.operand(a, 1, w.Store)
 	if !ok {
 		return false, false
@@ -366,7 +367,7 @@ func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
 	// The flags: CF, OF for a shift by one, SF, ZF and PF of the result,
 	// AF as it was.
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of | sf | zf | pf)))
+	c.I64Const(bitsOf(^(x64.CF | x64.OF | x64.SF | x64.ZF | x64.PF)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t2)
 	c.Op(w.I64Or)
@@ -498,10 +499,10 @@ func (t *xwtr) imul(n int) bool {
 	}
 	c.LocalSet(t.t3)
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of)))
+	c.I64Const(bitsOf(^(x64.CF | x64.OF)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t3)
-	c.I64Const(int64(cf | of))
+	c.I64Const(int64(x64.CF | x64.OF))
 	c.Op(w.I64Mul, w.I64Or)
 	c.LocalSet(t.fl)
 	t.fdirty = true
@@ -615,7 +616,7 @@ func (t *xwtr) shiftCL(op x.Op, a x.Arg, n int) bool {
 	c.Op(w.I64And)
 	c.LocalSet(t.t2)
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of | sf | zf | pf)))
+	c.I64Const(bitsOf(^(x64.CF | x64.OF | x64.SF | x64.ZF | x64.PF)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t2)
 	c.Op(w.I64Or)
@@ -658,7 +659,7 @@ func (t *xwtr) bswap() bool {
 	if !isReg {
 		return false
 	}
-	_, n, _ := regInfo(r)
+	_, n, _ := x64.RegInfo(r)
 	if n == 2 { // undefined, but as the interpreter has it
 		t.readReg(r)
 		c.LocalSet(t.t0)
@@ -719,7 +720,7 @@ func (t *xwtr) bitScan() bool {
 	c.LocalSet(t.t0)
 	t.materialize()
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^uint64(zf)))
+	c.I64Const(bitsOf(^uint64(x64.ZF)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t0)
 	c.Op(w.I64Eqz, w.I64ExtendI32U)
@@ -755,7 +756,7 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 	}
 	signed := op == x.IMUL
 	t.materialize()
-	t.readReg(acc(n))
+	t.readReg(x64.Acc(n))
 	if signed {
 		t.sext(n)
 	}
@@ -806,10 +807,10 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 	c.Op(w.I64Ne, w.I64ExtendI32U)
 	c.LocalSet(t.t3)
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of)))
+	c.I64Const(bitsOf(^(x64.CF | x64.OF)))
 	c.Op(w.I64And)
 	c.LocalGet(t.t3)
-	c.I64Const(int64(cf | of))
+	c.I64Const(int64(x64.CF | x64.OF))
 	c.Op(w.I64Mul, w.I64Or)
 	c.LocalSet(t.fl)
 	t.fdirty = true
@@ -823,7 +824,7 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 			c.Op(w.I64Shl, w.I64Or)
 		})
 	}
-	return t.writeReg(acc(n), func() { c.LocalGet(t.t2); t.mask(n) }) && t.writeReg(high(n), func() { c.LocalGet(t.fb) })
+	return t.writeReg(x64.Acc(n), func() { c.LocalGet(t.t2); t.mask(n) }) && t.writeReg(x64.High(n), func() { c.LocalGet(t.fb) })
 }
 
 // bitTest translates BT, BTS, BTR and BTC of a register, or of memory
@@ -859,7 +860,7 @@ func (t *xwtr) bitTest() bool {
 	dst.get()
 	c.LocalSet(t.t0)
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^cf))
+	c.I64Const(bitsOf(^x64.CF))
 	c.Op(w.I64And)
 	c.LocalGet(t.t0)
 	c.LocalGet(t.t1)
@@ -904,7 +905,7 @@ func (t *xwtr) carryArith() bool {
 	}
 	t.materialize()
 	c.LocalGet(t.fl)
-	c.I64Const(int64(cf))
+	c.I64Const(int64(x64.CF))
 	c.Op(w.I64And)
 	c.LocalSet(t.fc)
 	dst.get()
@@ -951,7 +952,7 @@ func (t *xwtr) carryArith() bool {
 	}
 	t.flags()
 	t.fk = saved
-	c.I64Const(bitsOf(^cf))
+	c.I64Const(bitsOf(^x64.CF))
 	c.Op(w.I64And, w.I64Or)
 	c.LocalSet(t.fl)
 	t.fdirty = true
@@ -984,10 +985,10 @@ func (t *xwtr) div() bool {
 			t.sext(2)
 		}
 	case n < 8:
-		t.readReg(high(n))
+		t.readReg(x64.High(n))
 		c.I64Const(int64(8 * n))
 		c.Op(w.I64Shl)
-		t.readReg(acc(n))
+		t.readReg(x64.Acc(n))
 		c.Op(w.I64Or)
 		if signed && n == 2 {
 			t.sext(4)
@@ -1042,7 +1043,7 @@ func (t *xwtr) div() bool {
 			t.sext(n)
 			c.Op(w.I64Ne)
 		} else {
-			c.I64Const(int64(mask(n)))
+			c.I64Const(int64(x64.Mask(n)))
 			c.Op(w.I64GtU)
 		}
 		c.If(w.Void)
@@ -1061,7 +1062,7 @@ func (t *xwtr) div() bool {
 			c.Op(w.I64And, w.I64Or)
 		})
 	}
-	return t.writeReg(acc(n), func() { c.LocalGet(t.t2); t.mask(n) }) && t.writeReg(high(n), func() { c.LocalGet(t.t3); t.mask(n) })
+	return t.writeReg(x64.Acc(n), func() { c.LocalGet(t.t2); t.mask(n) }) && t.writeReg(x64.High(n), func() { c.LocalGet(t.t3); t.mask(n) })
 }
 
 // xchgMem translates XCHG of a register and memory. The guest has one
@@ -1136,7 +1137,7 @@ func (t *xwtr) cmpxchg() bool {
 		return false
 	}
 	// All registers are read before the branches below.
-	if !t.readReg(acc(n)) {
+	if !t.readReg(x64.Acc(n)) {
 		return false
 	}
 	c.LocalSet(t.fa)
@@ -1163,7 +1164,7 @@ func (t *xwtr) cmpxchg() bool {
 		c.LocalGet(t.fb)
 		c.Op(w.I64Ne)
 		c.If(w.Void)
-		t.writeReg(acc(n), func() { c.LocalGet(t.fb) })
+		t.writeReg(x64.Acc(n), func() { c.LocalGet(t.fb) })
 		c.End()
 		return true
 	}
@@ -1173,7 +1174,7 @@ func (t *xwtr) cmpxchg() bool {
 	c.If(w.Void)
 	dst.set(func() { c.LocalGet(t.t0) })
 	c.Else()
-	t.writeReg(acc(n), func() { c.LocalGet(t.fb) })
+	t.writeReg(x64.Acc(n), func() { c.LocalGet(t.fb) })
 	c.End()
 	return true
 }
@@ -1182,7 +1183,7 @@ func (t *xwtr) cmpxchg() bool {
 // bit may be in an operand before or after the one the address names.
 func (t *xwtr) bitTestMem(op x.Op, m x.Mem, r x.Reg, n int, access int) bool {
 	c := &t.C
-	if _, rn, _ := regInfo(r); rn != n {
+	if _, rn, _ := x64.RegInfo(r); rn != n {
 		return false
 	}
 	t.materialize()
@@ -1208,7 +1209,7 @@ func (t *xwtr) bitTestMem(op x.Op, m x.Mem, r x.Reg, n int, access int) bool {
 	t.loadH(n)
 	c.LocalSet(t.t0)
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^cf))
+	c.I64Const(bitsOf(^x64.CF))
 	c.Op(w.I64And)
 	c.LocalGet(t.t0)
 	c.LocalGet(bit)
@@ -1273,7 +1274,7 @@ func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
 			return false
 		}
 	}
-	W, m := int64(8*n), int64(mask(n))
+	W, m := int64(8*n), int64(x64.Mask(n))
 	a, b, v, k, f := t.t0, t.t1, t.t2, t.t3, t.newI64()
 	t.materialize()
 	dst.get()
@@ -1441,9 +1442,9 @@ func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
 	}
 	// The flags: CF, and OF for a count of one; SF, ZF and PF of the
 	// result but for the rotations.
-	keep := ^(cf | of)
+	keep := ^(x64.CF | x64.OF)
 	if !rotate {
-		keep &^= sf | zf | pf
+		keep &^= x64.SF | x64.ZF | x64.PF
 	}
 	t.setFlagsTo(keep, func() {
 		c.LocalGet(f)
@@ -1491,8 +1492,8 @@ func (t *xwtr) rotShift(op x.Op, dstA, srcA, cntA x.Arg, n int) bool {
 func (t *xwtr) bitCount() bool {
 	op, a, b, n := t.args()
 	c := &t.C
-	need := map[x.Op]uint64{x.POPCNT: isaPOPCNT, x.LZCNT: isaLZCNT, x.TZCNT: isaBMI1}[op]
-	if t.cpu == nil || t.cpu.isa&need == 0 || n == 1 {
+	need := map[x.Op]uint64{x.POPCNT: x64.IsaPOPCNT, x.LZCNT: x64.IsaLZCNT, x.TZCNT: x64.IsaBMI1}[op]
+	if t.cpu == nil || t.cpu.ISA()&need == 0 || n == 1 {
 		return false
 	}
 	src, ok := t.operand(b, n, w.Load)
@@ -1587,7 +1588,7 @@ func (t *xwtr) byteSwap(l uint32, n int) {
 func (t *xwtr) movbe() bool {
 	_, a, b, n := t.args()
 	c := &t.C
-	if t.cpu == nil || t.cpu.isa&isaMOVBE == 0 || n == 1 {
+	if t.cpu == nil || t.cpu.ISA()&x64.IsaMOVBE == 0 || n == 1 {
 		return false
 	}
 	src, ok := t.operand(b, n, w.Load)
@@ -1611,11 +1612,11 @@ func (t *xwtr) flagOp() bool {
 	c := &t.C
 	switch op {
 	case x.CLC, x.STC:
-		t.setFlagsTo(^uint64(cf), func() { c.I64Const(int64(map[x.Op]uint64{x.CLC: 0, x.STC: cf}[op])) })
+		t.setFlagsTo(^uint64(x64.CF), func() { c.I64Const(int64(map[x.Op]uint64{x.CLC: 0, x.STC: x64.CF}[op])) })
 	case x.CMC:
 		t.materialize()
 		c.LocalGet(t.fl)
-		c.I64Const(int64(cf))
+		c.I64Const(int64(x64.CF))
 		c.Op(w.I64Xor)
 		c.LocalSet(t.fl)
 		t.fdirty = true
@@ -1623,15 +1624,15 @@ func (t *xwtr) flagOp() bool {
 		c.LocalGet(xlRegs)
 		c.LocalGet(xlRegs)
 		c.Mem(w.I64Load, 0, 3, xrFlags)
-		c.I64Const(bitsOf(^uint64(df)))
+		c.I64Const(bitsOf(^uint64(x64.DF)))
 		c.Op(w.I64And)
 		if op == x.STD {
-			c.I64Const(int64(df))
+			c.I64Const(int64(x64.DF))
 			c.Op(w.I64Or)
 		}
 		c.Mem(w.I64Store, 0, 3, xrFlags)
 	case x.LAHF, x.SAHF:
-		if t.cpu == nil || t.cpu.isa&isaLAHF == 0 {
+		if t.cpu == nil || t.cpu.ISA()&x64.IsaLAHF == 0 {
 			return false
 		}
 		t.materialize()
@@ -1667,11 +1668,11 @@ func (t *xwtr) bmi() bool {
 	if n != 4 && n != 8 {
 		return false
 	}
-	need := isaBMI2
-	if op >= opANDN && op <= opBLSR {
-		need = isaBMI1
+	need := x64.IsaBMI2
+	if op >= x64.OpANDN && op <= x64.OpBLSR {
+		need = x64.IsaBMI1
 	}
-	if t.cpu == nil || t.cpu.isa&need == 0 {
+	if t.cpu == nil || t.cpu.ISA()&need == 0 {
 		return false
 	}
 	W := int64(8 * n)
@@ -1699,13 +1700,13 @@ func (t *xwtr) bmi() bool {
 	updateFlags := true
 	setC := func() { c.Op(w.I64ExtendI32U); c.LocalSet(cflag) }
 	switch op {
-	case opANDN:
+	case x64.OpANDN:
 		c.LocalGet(l)
 		c.I64Const(-1)
 		c.Op(w.I64Xor)
 		c.LocalGet(r)
 		c.Op(w.I64And)
-	case opBEXTR:
+	case x64.OpBEXTR:
 		// l >> start & (1<<length - 1), with Go's shifts of 64 or more.
 		start, length := t.newI64(), t.newI64()
 		c.LocalGet(r)
@@ -1737,7 +1738,7 @@ func (t *xwtr) bmi() bool {
 		c.Op(w.I64LtU)
 		c.Select()
 		c.Op(w.I64And)
-	case opBLSI:
+	case x64.OpBLSI:
 		c.LocalGet(l)
 		c.Op(w.I64Eqz, w.I32Eqz)
 		setC()
@@ -1745,7 +1746,7 @@ func (t *xwtr) bmi() bool {
 		c.I64Const(0)
 		c.LocalGet(l)
 		c.Op(w.I64Sub, w.I64And)
-	case opBLSMSK, opBLSR:
+	case x64.OpBLSMSK, x64.OpBLSR:
 		c.LocalGet(l)
 		c.Op(w.I64Eqz)
 		setC()
@@ -1753,12 +1754,12 @@ func (t *xwtr) bmi() bool {
 		c.LocalGet(l)
 		c.I64Const(1)
 		c.Op(w.I64Sub)
-		if op == opBLSMSK {
+		if op == x64.OpBLSMSK {
 			c.Op(w.I64Xor)
 		} else {
 			c.Op(w.I64And)
 		}
-	case opBZHI:
+	case x64.OpBZHI:
 		k := t.newI64()
 		c.LocalGet(r)
 		c.I64Const(255)
@@ -1779,7 +1780,7 @@ func (t *xwtr) bmi() bool {
 		c.Op(w.I64LtU)
 		c.Select()
 		c.Op(w.I64And)
-	case opMULX:
+	case x64.OpMULX:
 		rdx := t.newI64()
 		t.readReg(x.RDX)
 		c.LocalSet(rdx)
@@ -1803,7 +1804,7 @@ func (t *xwtr) bmi() bool {
 		}
 		ok := t.writeReg(b.(x.Reg), func() { c.LocalGet(lo); t.mask(n) })
 		return ok && t.writeReg(a.(x.Reg), func() { c.LocalGet(hi); t.mask(n) })
-	case opPDEP, opPEXT:
+	case x64.OpPDEP, x64.OpPEXT:
 		// For each set bit of the mask r, lowest first: PDEP puts the
 		// next bit of l there, PEXT takes the bit there to the next.
 		bit, next := t.newI64(), t.newI64()
@@ -1822,7 +1823,7 @@ func (t *xwtr) bmi() bool {
 		c.Op(w.I64Sub, w.I64And)
 		c.LocalSet(next)
 		c.LocalGet(out)
-		if op == opPDEP {
+		if op == x64.OpPDEP {
 			c.LocalGet(next)
 			c.I64Const(0)
 			c.LocalGet(l)
@@ -1853,22 +1854,22 @@ func (t *xwtr) bmi() bool {
 		c.End()
 		c.LocalGet(out)
 		updateFlags = false
-	case opRORX, opSARX, opSHLX, opSHRX:
+	case x64.OpRORX, x64.OpSARX, x64.OpSHLX, x64.OpSHRX:
 		c.LocalGet(l)
-		if op == opSARX {
+		if op == x64.OpSARX {
 			t.sext(n)
 		}
 		c.LocalGet(r)
 		c.I64Const(W - 1)
 		c.Op(w.I64And)
-		if op == opRORX && n == 4 {
+		if op == x64.OpRORX && n == 4 {
 			c.Op(w.I32WrapI64)
 			c.LocalSet(t.E)
 			c.Op(w.I32WrapI64)
 			c.LocalGet(t.E)
 			c.Op(w.I32Rotr, w.I64ExtendI32U)
 		} else {
-			c.Op(map[x.Op]byte{opRORX: w.I64Rotr, opSARX: w.I64ShrS, opSHLX: w.I64Shl, opSHRX: w.I64ShrU}[op])
+			c.Op(map[x.Op]byte{x64.OpRORX: w.I64Rotr, x64.OpSARX: w.I64ShrS, x64.OpSHLX: w.I64Shl, x64.OpSHRX: w.I64ShrU}[op])
 		}
 		updateFlags = false
 	default:
@@ -1879,7 +1880,7 @@ func (t *xwtr) bmi() bool {
 	if updateFlags {
 		t.setFlagsTo(^xArith, func() {
 			t.logicFlags(out, n)
-			c.I64Const(int64(sf | zf))
+			c.I64Const(int64(x64.SF | x64.ZF))
 			c.Op(w.I64And)
 			c.LocalGet(cflag)
 			c.Op(w.I64Or)
@@ -1892,7 +1893,7 @@ func (t *xwtr) bmi() bool {
 func (t *xwtr) crc32() bool {
 	_, a, b, _ := t.args()
 	c := &t.C
-	if t.cpu == nil || t.cpu.isa&isaSSE42 == 0 {
+	if t.cpu == nil || t.cpu.ISA()&x64.IsaSSE42 == 0 {
 		return false
 	}
 	n := t.width(b)
@@ -1904,7 +1905,7 @@ func (t *xwtr) crc32() bool {
 	if !isReg {
 		return false
 	}
-	_, an, _ := regInfo(ra)
+	_, an, _ := x64.RegInfo(ra)
 	acc := map[int]x.Reg{4: ra, 8: ra - x.RAX + x.EAX}[an]
 	if acc == 0 {
 		return false
@@ -1936,7 +1937,7 @@ func (t *xwtr) cmpxchg16b() bool {
 	a := t.inst.Args[0]
 	c := &t.C
 	m, isMem := a.(x.Mem)
-	if !isMem || t.cpu == nil || t.cpu.isa&isaCX16 == 0 || !t.address(m, true) {
+	if !isMem || t.cpu == nil || t.cpu.ISA()&x64.IsaCX16 == 0 || !t.address(m, true) {
 		return false
 	}
 	c.LocalSet(t.va)
@@ -1981,7 +1982,7 @@ func (t *xwtr) cmpxchg16b() bool {
 	t.writeReg(x.RAX, func() { c.LocalGet(lo) })
 	t.writeReg(x.RDX, func() { c.LocalGet(hi) })
 	c.End()
-	t.setFlagsTo(^uint64(zf), func() {
+	t.setFlagsTo(^uint64(x64.ZF), func() {
 		c.LocalGet(match)
 		c.I64Const(6)
 		c.Op(w.I64Shl)
@@ -2045,7 +2046,7 @@ func (t *xwtr) cmpxchg8b() bool {
 			c.Select()
 		})
 	}
-	t.setFlagsTo(^uint64(zf), func() {
+	t.setFlagsTo(^uint64(x64.ZF), func() {
 		c.LocalGet(match)
 		c.I64Const(6)
 		c.Op(w.I64Shl)

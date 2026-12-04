@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -22,7 +23,7 @@ func (t *xwtr) vexOwn() bool {
 			imm = int(byte(v))
 		}
 	}
-	_, size, _ := vectorReg(a)
+	_, size, _ := x64.VectorReg(a)
 	zero := func() { c.V128Const([16]byte{}) }
 	switch i.Op {
 	case x.VLDMXCSR, x.VSTMXCSR:
@@ -83,7 +84,7 @@ func (t *xwtr) vexOwn() bool {
 			n = 8
 		}
 		var value func()
-		if _, _, isV := vectorReg(b); isV || isMem(b) {
+		if _, _, isV := x64.VectorReg(b); isV || isMem(b) {
 			src, _, ok := t.vexOperand(b)
 			if !ok {
 				return false
@@ -91,7 +92,7 @@ func (t *xwtr) vexOwn() bool {
 			l := t.v128Local(src[0])
 			value = func() { c.LocalGet(l); c.SIMDLane(w.I64x2Extract, 0) }
 		} else if r, isReg := b.(x.Reg); isReg {
-			if _, rn, _ := regInfo(r); rn != n {
+			if _, rn, _ := x64.RegInfo(r); rn != n {
 				return false
 			}
 			value = func() { t.readReg(r) }
@@ -105,7 +106,7 @@ func (t *xwtr) vexOwn() bool {
 		}
 		c.LocalSet(v)
 		if r, isReg := a.(x.Reg); isReg {
-			if _, _, isV := vectorReg(r); !isV {
+			if _, _, isV := x64.VectorReg(r); !isV {
 				return t.writeReg(r, func() { c.LocalGet(v) })
 			}
 		}
@@ -297,7 +298,7 @@ func (t *xwtr) vexOthers() bool {
 	i := &t.inst
 	a := i.Args
 	op := i.Op
-	_, size, _ := vectorReg(a[0])
+	_, size, _ := x64.VectorReg(a[0])
 	zero := func() { c.V128Const([16]byte{}) }
 	imm := 0
 	for _, arg := range a[1:] {
@@ -342,7 +343,7 @@ func (t *xwtr) vexOthers() bool {
 	case x.VCVTPS2PH:
 		// Singles as halves, rounded to nearest: as the constant says, or
 		// as MXCSR does, which fp has be the default.
-		_, ssize, isV := vectorReg(a[1])
+		_, ssize, isV := x64.VectorReg(a[1])
 		if !isV || imm&4 == 0 && imm&3 != 0 {
 			return false
 		}

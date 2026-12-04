@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -186,15 +187,15 @@ func (t *xwtr) packed() bool {
 // sseNeeds is the feature that an instruction of SSSE3, SSE4.1 or SSE4.2
 // that sseInt takes needs.
 var sseNeeds = map[x.Op]uint64{
-	x.PABSB: isaSSSE3, x.PABSW: isaSSSE3, x.PABSD: isaSSSE3, x.PSIGNB: isaSSSE3, x.PSIGNW: isaSSSE3, x.PSIGND: isaSSSE3,
-	x.PHADDW: isaSSSE3, x.PHADDD: isaSSSE3, x.PHSUBW: isaSSSE3, x.PHSUBD: isaSSSE3, x.PHADDSW: isaSSSE3, x.PHSUBSW: isaSSSE3,
-	x.PMADDUBSW: isaSSSE3, x.PMULHRSW: isaSSSE3, x.PALIGNR: isaSSSE3,
-	x.PMINSB: isaSSE41, x.PMINSD: isaSSE41, x.PMINUW: isaSSE41, x.PMINUD: isaSSE41,
-	x.PMAXSB: isaSSE41, x.PMAXSD: isaSSE41, x.PMAXUW: isaSSE41, x.PMAXUD: isaSSE41,
-	x.PMULLD: isaSSE41, x.PMULDQ: isaSSE41, x.PCMPEQQ: isaSSE41, x.PCMPGTQ: isaSSE42, x.PACKUSDW: isaSSE41,
-	x.PBLENDW: isaSSE41, x.PBLENDVB: isaSSE41, x.MPSADBW: isaSSE41, x.PHMINPOSUW: isaSSE41,
-	x.PMOVSXBW: isaSSE41, x.PMOVSXBD: isaSSE41, x.PMOVSXBQ: isaSSE41, x.PMOVSXWD: isaSSE41, x.PMOVSXWQ: isaSSE41, x.PMOVSXDQ: isaSSE41,
-	x.PMOVZXBW: isaSSE41, x.PMOVZXBD: isaSSE41, x.PMOVZXBQ: isaSSE41, x.PMOVZXWD: isaSSE41, x.PMOVZXWQ: isaSSE41, x.PMOVZXDQ: isaSSE41,
+	x.PABSB: x64.IsaSSSE3, x.PABSW: x64.IsaSSSE3, x.PABSD: x64.IsaSSSE3, x.PSIGNB: x64.IsaSSSE3, x.PSIGNW: x64.IsaSSSE3, x.PSIGND: x64.IsaSSSE3,
+	x.PHADDW: x64.IsaSSSE3, x.PHADDD: x64.IsaSSSE3, x.PHSUBW: x64.IsaSSSE3, x.PHSUBD: x64.IsaSSSE3, x.PHADDSW: x64.IsaSSSE3, x.PHSUBSW: x64.IsaSSSE3,
+	x.PMADDUBSW: x64.IsaSSSE3, x.PMULHRSW: x64.IsaSSSE3, x.PALIGNR: x64.IsaSSSE3,
+	x.PMINSB: x64.IsaSSE41, x.PMINSD: x64.IsaSSE41, x.PMINUW: x64.IsaSSE41, x.PMINUD: x64.IsaSSE41,
+	x.PMAXSB: x64.IsaSSE41, x.PMAXSD: x64.IsaSSE41, x.PMAXUW: x64.IsaSSE41, x.PMAXUD: x64.IsaSSE41,
+	x.PMULLD: x64.IsaSSE41, x.PMULDQ: x64.IsaSSE41, x.PCMPEQQ: x64.IsaSSE41, x.PCMPGTQ: x64.IsaSSE42, x.PACKUSDW: x64.IsaSSE41,
+	x.PBLENDW: x64.IsaSSE41, x.PBLENDVB: x64.IsaSSE41, x.MPSADBW: x64.IsaSSE41, x.PHMINPOSUW: x64.IsaSSE41,
+	x.PMOVSXBW: x64.IsaSSE41, x.PMOVSXBD: x64.IsaSSE41, x.PMOVSXBQ: x64.IsaSSE41, x.PMOVSXWD: x64.IsaSSE41, x.PMOVSXWQ: x64.IsaSSE41, x.PMOVSXDQ: x64.IsaSSE41,
+	x.PMOVZXBW: x64.IsaSSE41, x.PMOVZXBD: x64.IsaSSE41, x.PMOVZXBQ: x64.IsaSSE41, x.PMOVZXWD: x64.IsaSSE41, x.PMOVZXWQ: x64.IsaSSE41, x.PMOVZXDQ: x64.IsaSSE41,
 }
 
 // An sseWiden is a PMOVSX or PMOVZX: of the low bytes of its source.
@@ -244,7 +245,7 @@ func (t *xwtr) sseInt() bool {
 	switch op {
 	case x.PEXTRW, x.PEXTRB, x.PEXTRD, x.PEXTRQ, x.EXTRACTPS:
 		s, isX := xmmOf(b)
-		if !isX || op != x.PEXTRW && !t.has(isaSSE41) {
+		if !isX || op != x.PEXTRW && !t.has(x64.IsaSSE41) {
 			return false
 		}
 		size := map[x.Op]int{x.PEXTRW: 2, x.PEXTRB: 1, x.PEXTRD: 4, x.PEXTRQ: 8, x.EXTRACTPS: 4}[op]
@@ -281,7 +282,7 @@ func (t *xwtr) sseInt() bool {
 		return false
 	case x.PINSRW, x.PINSRB, x.PINSRD, x.PINSRQ, x.INSERTPS:
 		d, isX := xmmOf(a)
-		if !isX || op != x.PINSRW && !t.has(isaSSE41) {
+		if !isX || op != x.PINSRW && !t.has(x64.IsaSSE41) {
 			return false
 		}
 		size := map[x.Op]int{x.PINSRW: 2, x.PINSRB: 1, x.PINSRD: 4, x.PINSRQ: 8, x.INSERTPS: 4}[op]
@@ -356,7 +357,7 @@ func (t *xwtr) sseInt() bool {
 		return true
 	case x.PTEST:
 		d, isX := xmmOf(a)
-		if !isX || !t.has(isaSSE41) {
+		if !isX || !t.has(x64.IsaSSE41) {
 			return false
 		}
 		src, ok := t.v128(b, t.lane == nil)

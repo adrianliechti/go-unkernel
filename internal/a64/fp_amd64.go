@@ -22,7 +22,7 @@ import (
 var hostFMA = cpu.X86.HasFMA
 
 // vreg is half of a V register: 0 the low 64 bits, 8 the high.
-func vreg(n uint8, half int32) opnd { return xm(xRegs, regV+16*int32(n)+half) }
+func vreg(n uint8, half int32) opnd { return xm(xRegs, RegV+16*int32(n)+half) }
 
 // setV writes rax to the low half of V register rd and clears the high one,
 // as writing a scalar does.
@@ -35,7 +35,7 @@ func (t *translator) setV(rd uint8) {
 // to nearest without any of FPCR's modes.
 func (t *translator) fpDefault() {
 	if !t.fpChecked {
-		t.aluImm(xCmp, false, xm(xRegs, regFPCR), 0)
+		t.aluImm(xCmp, false, xm(xRegs, RegFPCR), 0)
 		t.late = append(t.late, late{kind: lateStep, at: t.jcc(ccNE), k: t.n, pc: t.pc})
 		t.fpChecked = true
 	}
@@ -341,7 +341,7 @@ func (t *translator) fp(inst uint32) bool {
 		t.alu(xSub, true, rax, xr(rcx))
 		fits := t.jcc(ccAE)
 		t.movAbs(rax, 0)
-		t.aluImm(xOr, false, xm(xRegs, regFPSR), 1<<27) // QC: it saturated
+		t.aluImm(xOr, false, xm(xRegs, RegFPSR), 1<<27) // QC: it saturated
 		t.bind(fits)
 		t.setV(rd)
 

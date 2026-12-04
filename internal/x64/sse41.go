@@ -132,7 +132,7 @@ func (c *CPU) sse41() bool {
 			intersection |= d[j] & s[j]
 			difference |= ^d[j] & s[j]
 		}
-		c.r.flags = c.r.flags&^arithmeticFlags | flag(intersection == 0, zf) | flag(difference == 0, cf)
+		c.r.flags = c.r.flags&^ArithmeticFlags | flag(intersection == 0, ZF) | flag(difference == 0, CF)
 		return true
 	case x.PHMINPOSUW:
 		best, pos := le.Uint16(s[:]), 0
@@ -263,9 +263,9 @@ func (c *CPU) sse41() bool {
 			case x.PMULLD:
 				z = l * r
 			case x.PCMPEQQ:
-				z = flag(l == r, mask(n))
+				z = flag(l == r, Mask(n))
 			case x.PCMPGTQ:
-				z = flag(int64(l) > int64(r), mask(n))
+				z = flag(int64(l) > int64(r), Mask(n))
 			}
 			setLane(d[j:], n, z)
 		}

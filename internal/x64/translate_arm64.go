@@ -219,7 +219,7 @@ func (t *translator) cond(cc uint32) (uint32, bool) {
 // gpr returns the general register that r is all or part of, how many
 // bytes of it, and whether those are its second byte.
 func gpr(r x.Reg) (g uint32, n int, high, ok bool) {
-	i, w, shift := regInfo(r)
+	i, w, shift := RegInfo(r)
 	return uint32(i), w, shift != 0, i >= 0
 }
 
@@ -227,7 +227,7 @@ func gpr(r x.Reg) (g uint32, n int, high, ok bool) {
 func widthOf(i *x.Inst, a x.Arg) int {
 	switch a := a.(type) {
 	case x.Reg:
-		_, n, _ := regInfo(a)
+		_, n, _ := RegInfo(a)
 		return n
 	case x.Mem:
 		return i.MemBytes
@@ -244,12 +244,12 @@ func (t *translator) eaInto(d uint32, m x.Mem) bool {
 	} else {
 		base, index := -1, -1
 		if m.Base != 0 {
-			if base, _, _ = regInfo(m.Base); base < 0 {
+			if base, _, _ = RegInfo(m.Base); base < 0 {
 				return false
 			}
 		}
 		if m.Index != 0 {
-			if index, _, _ = regInfo(m.Index); index < 0 {
+			if index, _, _ = RegInfo(m.Index); index < 0 {
 				return false
 			}
 		}
@@ -500,7 +500,7 @@ func (t *translator) put(p place, src uint32) {
 // open does, for an operand that is only read: also an immediate.
 func (t *translator) value(a x.Arg, n int, tmp uint32) (uint32, bool) {
 	if imm, ok := a.(x.Imm); ok {
-		t.movImm(tmp, uint64(imm)&mask(n))
+		t.movImm(tmp, uint64(imm)&Mask(n))
 		return tmp, true
 	}
 	_, v, ok := t.open(a, n, false, tmp)
@@ -681,7 +681,7 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 				t.logic(opORRi, opORR, true, hT2, hT2, 1<<shift-1, hA)
 			}
 			if b == noReg {
-				t.movImm(hA, uint64(imm)&mask(n)<<shift)
+				t.movImm(hA, uint64(imm)&Mask(n)<<shift)
 			} else {
 				t.lsl(true, hA, b, shift)
 			}
@@ -712,7 +712,7 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 			o = opSUBS
 		}
 		if b == noReg {
-			t.movImm(hA, uint64(imm)&mask(n)<<shift)
+			t.movImm(hA, uint64(imm)&Mask(n)<<shift)
 			t.rrr(o, false, hT2, hT2, hA)
 		} else {
 			t.rrs(o, false, hT2, hT2, b, shift)
@@ -751,7 +751,7 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 				d = hT2
 			}
 			if b == noReg {
-				t.logic(oi, o, wide, d, a, uint64(imm)&mask(n), hA)
+				t.logic(oi, o, wide, d, a, uint64(imm)&Mask(n), hA)
 			} else {
 				t.rrr(o, wide, d, a, b)
 			}
@@ -819,7 +819,7 @@ func (t *translator) bare(op x.Op, wide bool, d, a, b uint32, imm int64, n int) 
 			o, oi = opEOR, opEORi
 		}
 		if b == noReg {
-			t.logic(oi, o, wide, d, a, uint64(imm)&mask(n), hA)
+			t.logic(oi, o, wide, d, a, uint64(imm)&Mask(n), hA)
 		} else {
 			t.rrr(o, wide, d, a, b)
 		}
@@ -839,8 +839,8 @@ func (t *translator) move(i *x.Inst) bool {
 			if v, ok = t.value(src, n, hT0); !ok {
 				return false
 			}
-		} else if uint64(imm)&mask(n) != 0 {
-			t.movImm(hT0, uint64(imm)&mask(n))
+		} else if uint64(imm)&Mask(n) != 0 {
+			t.movImm(hT0, uint64(imm)&Mask(n))
 			v = hT0
 		}
 		va, ok := t.ea(m)
@@ -859,10 +859,10 @@ func (t *translator) move(i *x.Inst) bool {
 	switch s := src.(type) {
 	case x.Imm:
 		if n >= 4 {
-			t.movImm(g, uint64(s)&mask(n))
+			t.movImm(g, uint64(s)&Mask(n))
 			return true
 		}
-		t.movImm(hT0, uint64(s)&mask(n))
+		t.movImm(hT0, uint64(s)&Mask(n))
 		t.put(p, hT0)
 	case x.Mem:
 		va, ok := t.ea(s)
@@ -2058,7 +2058,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 	t.grouped, t.page = noReg, hB
 	i := &ti.inst
 	next := int64(ti.off + i.Len)
-	if isVEX(i) || i.Op >= opANDN {
+	if IsVEX(i) || i.Op >= OpANDN {
 		return t.vex(i), false
 	}
 	lock := false
@@ -2272,7 +2272,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		t.late = append(t.late, late{kind: lateTaken, at: t.cbz(i.Op == x.JRCXZ, 1), k: t.n + 1, target: next + r, carry: t.carry})
 		return true, false
 	}
-	if cc, isCond := ccOf(i.Op); isCond {
+	if cc, isCond := CCOf(i.Op); isCond {
 		switch {
 		case i.Op >= x.SETA && i.Op <= x.SETS:
 			// The condition first: the look at the table keeps the
@@ -2389,7 +2389,7 @@ func liveness(insts []tinst, safe func(int) bool) {
 // instruction: it is what ends a block before the instruction, and what
 // counts the instructions that the interpreter runs in a row.
 func translatable(i *x.Inst) bool {
-	if isVEX(i) || i.Op >= opANDN {
+	if IsVEX(i) || i.Op >= OpANDN {
 		return vexArm64(i)
 	}
 	switch i.Op {

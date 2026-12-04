@@ -286,7 +286,7 @@ func (c *CPU) x87() bool {
 			less, equal = cmp < 0, cmp == 0
 		}
 		if op == x.FCOMI || op == x.FCOMIP || op == x.FUCOMI || op == x.FUCOMIP {
-			c.r.flags = c.r.flags&^arithmeticFlags | flag(less, cf) | flag(equal, zf) | flag(unordered, pf)
+			c.r.flags = c.r.flags&^ArithmeticFlags | flag(less, CF) | flag(equal, ZF) | flag(unordered, PF)
 		} else {
 			c.r.fpuSW = c.r.fpuSW&^0x4500 | uint16(flag(less, 1<<8)|flag(equal, 1<<14)|flag(unordered, 1<<10))
 		}

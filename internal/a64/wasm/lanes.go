@@ -1,9 +1,10 @@
-package a64
+package wasm
 
 import (
 	"math"
 	"math/bits"
 
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -61,11 +62,11 @@ func (t *wtr) qcEnd(q uint32) {
 	c := &t.C
 	c.LocalGet(lRegs)
 	c.LocalGet(lRegs)
-	c.Mem(w.I32Load, 0, 2, regFPSR)
+	c.Mem(w.I32Load, 0, 2, a64.RegFPSR)
 	c.LocalGet(q)
 	c.I32Const(27)
 	c.Op(w.I32Shl, w.I32Or)
-	c.Mem(w.I32Store, 0, 2, regFPSR)
+	c.Mem(w.I32Store, 0, 2, a64.RegFPSR)
 }
 
 // qcOr ORs the i32 on the stack into q.
@@ -119,7 +120,7 @@ func (t *wtr) sat(x uint32, eb uint32, signed bool, q uint32) {
 // mask pushes the i64 on the stack masked to eb bits.
 func (t *wtr) maskTo(eb uint32) {
 	if eb < 64 {
-		t.C.I64Const(int64(ones(eb)))
+		t.C.I64Const(int64(a64.Ones(eb)))
 		t.C.Op(w.I64And)
 	}
 }
@@ -327,7 +328,7 @@ func (t *wtr) shiftLeftSat(x, n uint32, eb uint32, in, out bool, q uint32, when 
 			c.I64Const(1<<(eb-1) - 1)
 			c.Op(w.I64GtS, w.I32Or)
 		} else {
-			c.I64Const(int64(ones(eb)))
+			c.I64Const(int64(a64.Ones(eb)))
 			c.Op(w.I64GtU)
 			// A negative in, to unsigned out, saturates to zero.
 			c.LocalGet(v)
@@ -355,17 +356,17 @@ func (t *wtr) shiftLeftSat(x, n uint32, eb uint32, in, out bool, q uint32, when 
 		c.LocalGet(v)
 		c.I64Const(63)
 		c.Op(w.I64ShrS)
-		c.I64Const(int64(ones(eb) >> 1))
+		c.I64Const(int64(a64.Ones(eb) >> 1))
 		c.Op(w.I64Xor)
 	case in:
-		c.I64Const(int64(ones(eb)))
+		c.I64Const(int64(a64.Ones(eb)))
 		c.I64Const(0)
 		c.LocalGet(v)
 		c.I64Const(0)
 		c.Op(w.I64GeS)
 		c.Select()
 	default:
-		c.I64Const(int64(ones(eb)))
+		c.I64Const(int64(a64.Ones(eb)))
 	}
 	t.maskTo(eb)
 	c.LocalGet(sv)
@@ -536,12 +537,12 @@ func (t *wtr) vsameLanes(inst uint32, scalar bool) bool {
 		}
 		if u { // PMUL
 			a, b := t.TmpV(0), t.TmpV(2)
-			t.vget(rn(inst))
+			t.vget(a64.Rn(inst))
 			t.C.LocalSet(a)
-			t.vget(rm(inst))
+			t.vget(a64.Rm(inst))
 			t.C.LocalSet(b)
 			t.clmul8(a, b, 0)
-			t.vput(rd(inst), q)
+			t.vput(a64.Rd(inst), q)
 			return true
 		}
 	case 0x16:
@@ -566,7 +567,7 @@ func (t *wtr) vsameLanes(inst uint32, scalar bool) bool {
 	}
 	t.ResetI32()
 	qc := t.qcStart()
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	t.lanes(eb, 0, elems, t.zeros, func(e int) { t.sameLane(op, u, eb, n, m, d, e, qc) })
 	if scalar {
 		t.vput(d, 1)
@@ -587,7 +588,7 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1 != 0, inst>>22&3, inst>>12&31
 	eb := uint32(8) << size
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	switch {
 	case op == 0x12 || op == 0x14: // XTN, SQXTUN, SQXTN, UQXTN
 		if size == 3 || op == 0x12 && !u {
@@ -610,13 +611,13 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 				// as they are.
 				t.elem(n, e, 64, false)
 				c.LocalTee(x)
-				c.I64Const(int64(ones(32)))
+				c.I64Const(int64(a64.Ones(32)))
 				c.Op(w.I64GtU)
 				t.qcOr(qc)
-				c.I64Const(int64(ones(32)))
+				c.I64Const(int64(a64.Ones(32)))
 				c.LocalGet(x)
 				c.LocalGet(x)
-				c.I64Const(int64(ones(32)))
+				c.I64Const(int64(a64.Ones(32)))
 				c.Op(w.I64GtU)
 				c.Select()
 				return
@@ -625,7 +626,7 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 			c.LocalSet(x)
 			switch {
 			case eb == 32 && op == 0x12: // SQXTUN of 64 bits
-				t.clamp(x, 0, int64(ones(32)), qc)
+				t.clamp(x, 0, int64(a64.Ones(32)), qc)
 			default:
 				t.sat(x, eb, op != 0x12 && !u, qc)
 			}
@@ -748,7 +749,7 @@ func (t *wtr) vmiscLanes(inst uint32, scalar bool) bool {
 				c.Op(w.I64ShrU)
 				c.LocalGet(x)
 				c.Op(w.I64Xor)
-				c.I64Const(int64(ones(eb - 1)))
+				c.I64Const(int64(a64.Ones(eb - 1)))
 				c.Op(w.I64And)
 				c.Op(w.I64Clz)
 				c.I64Const(int64(64 - eb + 1))
@@ -855,15 +856,15 @@ func (t *wtr) vdiff(inst uint32, scalar bool) bool {
 			return false
 		}
 	case op == 14: // PMULL
-		if u == 1 || size == 1 || size == 2 || size == 3 && t.isa&isaPMULL == 0 {
+		if u == 1 || size == 1 || size == 2 || size == 3 && t.isa&a64.IsaPMULL == 0 {
 			return false
 		}
-		t.pmull(rn(inst), rm(inst), rd(inst), q, size)
+		t.pmull(a64.Rn(inst), a64.Rm(inst), a64.Rd(inst), q, size)
 		return true
 	case op == 15, size == 3:
 		return false
 	}
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	eb := uint32(8) << size
 	if saturating {
 		// SQDMLAL, SQDMLSL, SQDMULL: 2*a*b, saturated, and the sum.
@@ -1040,25 +1041,25 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 		}
 	case 0x03, 0x07, 0x0b, 0x0c, 0x0d:
 	case 0x1d, 0x1f:
-		if t.isa&isaRDM == 0 {
+		if t.isa&a64.IsaRDM == 0 {
 			return false
 		}
 	case 0x0e, 0x1e: // SDOT, UDOT
-		if scalar || size != 2 || t.isa&isaDotProd == 0 {
+		if scalar || size != 2 || t.isa&a64.IsaDotProd == 0 {
 			return false
 		}
 		var lanes [16]byte
 		for k := range lanes {
 			lanes[k] = byte(4*(h<<1|l) + uint32(k%4))
 		}
-		mr := rm(inst)
-		t.dot(rn(inst), func() { t.vshuffle(mr, mr, lanes) }, rd(inst), q, u)
+		mr := a64.Rm(inst)
+		t.dot(a64.Rn(inst), func() { t.vshuffle(mr, mr, lanes) }, a64.Rd(inst), q, u)
 		return true
 	default:
 		return false
 	}
 	var index uint32
-	mreg := rm(inst)
+	mreg := a64.Rm(inst)
 	switch size {
 	case 1:
 		index, mreg = h<<2|l<<1|m1, mreg&15
@@ -1068,7 +1069,7 @@ func (t *wtr) vbyElem(inst uint32, scalar bool) bool {
 		return false
 	}
 	eb := uint32(8) << size
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	// The element of Vm, in every lane.
 	spl := func() {
 		var lanes [16]byte
@@ -1170,7 +1171,7 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 	size := uint32(31 - bits.LeadingZeros32(immh))
 	eb := uint32(8) << size
 	right, left := 2*eb-immhb, immhb-eb
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	elems := int(64 << q / eb)
 	if scalar {
 		elems = 1
@@ -1222,13 +1223,13 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 			case u == 1: // UQSHRN, UQRSHRN: of an unsigned value
 				if 2*eb == 64 {
 					c.LocalGet(x)
-					c.I64Const(int64(ones(eb)))
+					c.I64Const(int64(a64.Ones(eb)))
 					c.Op(w.I64GtU)
 					t.qcOr(qc)
-					c.I64Const(int64(ones(eb)))
+					c.I64Const(int64(a64.Ones(eb)))
 					c.LocalGet(x)
 					c.LocalGet(x)
-					c.I64Const(int64(ones(eb)))
+					c.I64Const(int64(a64.Ones(eb)))
 					c.Op(w.I64GtU)
 					c.Select()
 				} else {
@@ -1247,7 +1248,7 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 		c.LocalSet(x)
 		switch op {
 		case 0x08: // SRI
-			keep := ones(eb) &^ (ones(eb) >> right)
+			keep := a64.Ones(eb) &^ (a64.Ones(eb) >> right)
 			t.elem(d, e, eb, false)
 			c.I64Const(int64(keep))
 			c.Op(w.I64And)
@@ -1261,7 +1262,7 @@ func (t *wtr) vshiftLanes(inst uint32, scalar bool) bool {
 			c.Op(w.I64Shl)
 			if u == 1 {
 				t.elem(d, e, eb, false)
-				c.I64Const(int64(ones(left)))
+				c.I64Const(int64(a64.Ones(left)))
 				c.Op(w.I64And, w.I64Or)
 			}
 		case 0x0c, 0x0e: // SQSHLU, SQSHL, UQSHL
@@ -1303,8 +1304,8 @@ func (t *wtr) insElement(inst uint32) bool {
 	bytes := uint32(1) << size
 	c.LocalGet(lRegs)
 	c.LocalGet(lRegs)
-	c.Mem(loadOp(int(bytes), extZero), 0, 0, vOff(rn(inst))+(imm4>>size)*bytes)
-	c.Mem(storeOp(int(bytes)), 0, 0, vOff(rd(inst))+(imm5>>(size+1))*bytes)
+	c.Mem(loadOp(int(bytes), extZero), 0, 0, vOff(a64.Rn(inst))+(imm4>>size)*bytes)
+	c.Mem(storeOp(int(bytes)), 0, 0, vOff(a64.Rd(inst))+(imm5>>(size+1))*bytes)
 	return true
 }
 
@@ -1318,9 +1319,9 @@ func (t *wtr) scalarCopy(inst uint32) bool {
 		return false
 	}
 	bytes := uint32(1) << size
-	t.putV(rd(inst), 0, func() {
+	t.putV(a64.Rd(inst), 0, func() {
 		c.LocalGet(lRegs)
-		c.Mem(loadOp(int(bytes), extZero), 0, 0, vOff(rn(inst))+(imm5>>(size+1))*bytes)
+		c.Mem(loadOp(int(bytes), extZero), 0, 0, vOff(a64.Rn(inst))+(imm5>>(size+1))*bytes)
 	}, nil)
 	return true
 }
@@ -1368,10 +1369,10 @@ func (t *wtr) vscalar(inst uint32) bool {
 func (t *wtr) vextension(inst uint32, scalar bool) bool {
 	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>11&15
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	switch {
 	case u == 1 && op < 2: // SQRDMLAH, SQRDMLSH
-		if t.isa&isaRDM == 0 || size == 0 || size == 3 {
+		if t.isa&a64.IsaRDM == 0 || size == 0 || size == 3 {
 			return false
 		}
 		eb := uint32(8) << size
@@ -1397,7 +1398,7 @@ func (t *wtr) vextension(inst uint32, scalar bool) bool {
 	case scalar:
 		return false
 	case op == 2: // SDOT, UDOT
-		if t.isa&isaDotProd == 0 || size != 2 {
+		if t.isa&a64.IsaDotProd == 0 || size != 2 {
 			return false
 		}
 		t.dot(n, func() { t.vget(m) }, d, q, u)

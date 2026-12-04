@@ -1,6 +1,7 @@
-package a64
+package wasm
 
 import (
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -11,10 +12,10 @@ import (
 // aes translates AESE, AESD, AESMC and AESIMC (exec_crypto.go).
 func (t *wtr) aes(inst uint32) bool {
 	c := &t.C
-	if t.isa&isaAES == 0 || inst>>22&3 != 0 {
+	if t.isa&a64.IsaAES == 0 || inst>>22&3 != 0 {
 		return false
 	}
-	d, n := rd(inst), rn(inst)
+	d, n := a64.Rd(inst), a64.Rn(inst)
 	v, r := t.Local(w.V128), t.Local(w.V128)
 	vreg := func(k uint32) { c.LocalGet(lRegs); c.V128Load(0, vOff(k)) }
 	switch op := inst >> 12 & 31; op {
@@ -153,7 +154,7 @@ func (t *wtr) structures(inst uint32) bool {
 	}
 	regBytes := 8 << q
 	total := rpt * selem * regBytes
-	reg := func(k int) uint32 { return (rd(inst) + uint32(k)) % 32 }
+	reg := func(k int) uint32 { return (a64.Rd(inst) + uint32(k)) % 32 }
 	if selem > 1 {
 		return t.structAccess(inst, total, load, func(h uint32) { t.interleaved(h, reg, selem, 1<<size, q, load) })
 	}
@@ -342,7 +343,7 @@ func (t *wtr) structure(inst uint32) bool {
 	ebytes := 1 << scale
 	return t.structAccess(inst, selem*ebytes, load, func(h uint32) {
 		for k := range selem {
-			r := (rd(inst) + uint32(k)) % 32
+			r := (a64.Rd(inst) + uint32(k)) % 32
 			v := vOff(r)
 			at := uint32(k * ebytes)
 			switch {
@@ -376,7 +377,7 @@ func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32
 	if !post && inst>>16&31 != 0 {
 		return false
 	}
-	n := rn(inst)
+	n := a64.Rn(inst)
 	t.gsp(n)
 	c.LocalTee(t.base)
 	c.LocalSet(t.va)
@@ -385,7 +386,7 @@ func (t *wtr) structAccess(inst uint32, total int, load bool, move func(h uint32
 	move(t.h)
 	if post {
 		c.LocalGet(t.base)
-		if m := rm(inst); m != 31 {
+		if m := a64.Rm(inst); m != 31 {
 			t.gx(m)
 		} else {
 			c.I64Const(int64(total))
@@ -423,15 +424,15 @@ func (t *wtr) sha(inst uint32) bool {
 	switch {
 	case inst>>22&3 != 0, three && op == 7, !three && op > 2:
 		return false
-	case sha1 && t.isa&isaSHA1 == 0, !sha1 && t.isa&isaSHA2 == 0:
+	case sha1 && t.isa&a64.IsaSHA1 == 0, !sha1 && t.isa&a64.IsaSHA2 == 0:
 		return false
 	}
 	t.ResetI32()
-	d := rd(inst)
-	x, y := t.words(d), t.words(rn(inst))
+	d := a64.Rd(inst)
+	x, y := t.words(d), t.words(a64.Rn(inst))
 	var m [4]uint32
 	if three {
-		m = t.words(rm(inst))
+		m = t.words(a64.Rm(inst))
 	}
 	get := c.LocalGet
 	op2 := func(op byte) { c.Op(op) }
@@ -595,8 +596,8 @@ func (t *wtr) sha(inst uint32) bool {
 // i64 locals.
 func (t *wtr) cryptoWide(inst uint32) bool {
 	c := &t.C
-	d, n, m := rd(inst), rn(inst), rm(inst)
-	sha512, sha3 := t.isa&isaSHA512 != 0, t.isa&isaSHA3 != 0
+	d, n, m := a64.Rd(inst), a64.Rn(inst), a64.Rm(inst)
+	sha512, sha3 := t.isa&a64.IsaSHA512 != 0, t.isa&a64.IsaSHA3 != 0
 	switch {
 	case inst&0xff808000 == 0xce000000: // EOR3, BCAX
 		if !sha3 || inst>>21&3 > 1 {
@@ -605,11 +606,11 @@ func (t *wtr) cryptoWide(inst uint32) bool {
 		t.vget(n)
 		t.vget(m)
 		if inst>>21&3 == 1 {
-			t.vget(ra(inst))
+			t.vget(a64.Ra(inst))
 			c.SIMD(w.V128AndNot)
 		} else {
 			c.SIMD(w.V128Xor)
-			t.vget(ra(inst))
+			t.vget(a64.Ra(inst))
 		}
 		c.SIMD(w.V128Xor)
 		t.vput(d, 1)

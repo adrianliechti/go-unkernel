@@ -216,15 +216,15 @@ func (p *randomProgram) bmiInst() (undefined uint64) {
 		layout      string // where the destination and sources are: r reg, v vvvv, m rm
 		flags       uint64 // undefined
 	}{
-		{2, 0, 0xf2, -1, "rvm", pf | af},      // ANDN
-		{2, 0, 0xf3, 1, "vm", pf | af},        // BLSR
-		{2, 0, 0xf3, 2, "vm", pf | af},        // BLSMSK
-		{2, 0, 0xf3, 3, "vm", pf | af},        // BLSI
-		{2, 0, 0xf5, -1, "rmv", pf | af},      // BZHI
+		{2, 0, 0xf2, -1, "rvm", PF | AF},      // ANDN
+		{2, 0, 0xf3, 1, "vm", PF | AF},        // BLSR
+		{2, 0, 0xf3, 2, "vm", PF | AF},        // BLSMSK
+		{2, 0, 0xf3, 3, "vm", PF | AF},        // BLSI
+		{2, 0, 0xf5, -1, "rmv", PF | AF},      // BZHI
 		{2, 2, 0xf5, -1, "rvm", 0},            // PEXT
 		{2, 3, 0xf5, -1, "rvm", 0},            // PDEP
 		{2, 3, 0xf6, -1, "rvm", 0},            // MULX
-		{2, 0, 0xf7, -1, "rmv", pf | af | sf}, // BEXTR
+		{2, 0, 0xf7, -1, "rmv", PF | AF | SF}, // BEXTR
 		{2, 1, 0xf7, -1, "rmv", 0},            // SHLX
 		{2, 2, 0xf7, -1, "rmv", 0},            // SARX
 		{2, 3, 0xf7, -1, "rmv", 0},            // SHRX
@@ -290,7 +290,7 @@ func randomVEXCode(seed, at uint64, count int) *randomProgram {
 				if p.chance(60) {
 					for range 3 {
 						cc := byte(p.rng.IntN(16))
-						reads := [8]uint64{of, cf, zf, cf | zf, sf, pf, sf | of, sf | of | zf}[cc>>1]
+						reads := [8]uint64{OF, CF, ZF, CF | ZF, SF, PF, SF | OF, SF | OF | ZF}[cc>>1]
 						if reads&undefined == 0 {
 							p.put(nil, false, []byte{0x0f, 0x90 | cc}, none, p.register(1, true, false), nil)
 							break
@@ -324,7 +324,7 @@ func TestRandomVEXDecodes(t *testing.T) {
 			if k+1 < len(p.note) {
 				end = int(p.note[k+1])
 			}
-			i, err := decode(p.b[at:])
+			i, err := Decode(p.b[at:])
 			if err != nil || i.Len != end-int(at) {
 				t.Fatalf("seed %d: % x decodes to %v (%v), length %d", seed, p.b[at:end], i, err, i.Len)
 			}

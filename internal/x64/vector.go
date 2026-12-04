@@ -27,7 +27,7 @@ func (c *CPU) getVector(a x.Arg, n int) (v vector, ok bool) {
 			copy(v[:], c.r.st[t-x.M0][:min(8, n)])
 			return v, true
 		}
-		if _, w, _ := regInfo(t); w != 0 && n <= 8 {
+		if _, w, _ := RegInfo(t); w != 0 && n <= 8 {
 			le.PutUint64(v[:], c.reg(t))
 			return v, true
 		}
@@ -337,7 +337,7 @@ func (c *CPU) vector() bool {
 		le.PutUint16(d[2*index:], uint16(c.read(b, 2)))
 		return c.putVector(a, d, 16)
 	case x.PEXTRW:
-		if c.inst.Opcode>>16 == 0x0f3a && c.isa&isaSSE41 == 0 {
+		if c.inst.Opcode>>16 == 0x0f3a && c.isa&IsaSSE41 == 0 {
 			return false
 		}
 		v, ok := c.getVector(b, 16)
@@ -500,7 +500,7 @@ func (c *CPU) vector() bool {
 			case 7:
 				condition = !math.IsNaN(l) && !math.IsNaN(r)
 			}
-			setLane(d[i:], n, flag(condition, mask(n)))
+			setLane(d[i:], n, flag(condition, Mask(n)))
 		}
 		if c.raise(status) {
 			return true
@@ -525,11 +525,11 @@ func (c *CPU) vector() bool {
 			return true
 		}
 		l, r := c.input(d[:], n), c.input(v[:], n)
-		f := flag(l < r, cf) | flag(l == r, zf)
+		f := flag(l < r, CF) | flag(l == r, ZF)
 		if math.IsNaN(l) || math.IsNaN(r) {
-			f = zf | pf | cf
+			f = ZF | PF | CF
 		}
-		c.r.flags = c.r.flags&^arithmeticFlags | f
+		c.r.flags = c.r.flags&^ArithmeticFlags | f
 		return true
 	}
 	return c.extension()

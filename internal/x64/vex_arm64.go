@@ -124,17 +124,17 @@ func (t *translator) vexOperand(a x.Arg, wide bool, lo, hi uint32, size int, ali
 // interpreter does not run yet has none either.
 func vexArm64(i *x.Inst) bool {
 	switch i.Op {
-	case opANDN, opBEXTR, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opRORX, opSARX, opSHLX, opSHRX:
+	case OpANDN, OpBEXTR, OpBLSI, OpBLSMSK, OpBLSR, OpBZHI, OpMULX, OpRORX, OpSARX, OpSHLX, OpSHRX:
 		return true
 	}
-	if !isVEX(i) || !vexInterpreted(i.Op) {
+	if !IsVEX(i) || !vexInterpreted(i.Op) {
 		return false
 	}
 	if vexOwnArm64[i.Op] || vexFPArm64(i) {
 		return true
 	}
-	f, ok := vexSSE[i.Op]
-	return ok && sseArm64(f.op)
+	f, ok := VEXSSE[i.Op]
+	return ok && sseArm64(f.Op)
 }
 
 // vexOwnArm64 is the VEX instructions that vex translates without an
@@ -174,7 +174,7 @@ func sseArm64(op x.Op) bool {
 		return true
 	}
 	if _, ok := floatOps[op]; ok {
-		// Floating point too, for what vexSSE has of it: a result that
+		// Floating point too, for what VEXSSE has of it: a result that
 		// the interpreter has to make starts the instruction again
 		// there, and nothing of it is written before.
 		return true
@@ -191,7 +191,7 @@ func sseArm64(op x.Op) bool {
 
 // vex translates instruction i, which has a VEX prefix, if it can.
 func (t *translator) vex(i *x.Inst) bool {
-	if i.Op >= opANDN {
+	if i.Op >= OpANDN {
 		return t.bmi(i)
 	}
 	switch i.Op {
@@ -270,20 +270,20 @@ func (t *translator) vex(i *x.Inst) bool {
 	if vexFPArm64(i) {
 		return t.vexFP(i)
 	}
-	if f, ok := vexSSE[i.Op]; ok && sseArm64(f.op) {
+	if f, ok := VEXSSE[i.Op]; ok && sseArm64(f.Op) {
 		switch {
-		case shiftByCount(i, f.op):
-			return t.vexShiftCount(i, f.op)
-		case f.op == x.COMISS || f.op == x.COMISD || f.op == x.UCOMISS || f.op == x.UCOMISD:
+		case shiftByCount(i, f.Op):
+			return t.vexShiftCount(i, f.Op)
+		case f.Op == x.COMISS || f.Op == x.COMISD || f.Op == x.UCOMISS || f.Op == x.UCOMISD:
 			// The flags of two numbers, as SSE's.
 			legacy := *i
-			legacy.Op = f.op
+			legacy.Op = f.Op
 			return t.vector(&legacy)
 		}
-		if p, ok := packedOps[f.op]; ok && i.Args[3] == nil {
+		if p, ok := packedOps[f.Op]; ok && i.Args[3] == nil {
 			return t.vexPacked(i, p.word, p.swap, false)
 		}
-		if g, ok := floatOps[f.op]; ok && hostAFP && g.packed && (g.kind == fArith || g.kind == fSelect) && i.Args[3] == nil {
+		if g, ok := floatOps[f.Op]; ok && hostAFP && g.packed && (g.kind == fArith || g.kind == fSelect) && i.Args[3] == nil {
 			return t.vexPacked(i, g.word, false, true)
 		}
 		return t.vexLanes(i, f)
@@ -1565,11 +1565,11 @@ func (t *translator) vexBlend(i *x.Inst) bool {
 	return true
 }
 
-// vexLanes translates an instruction of vexSSE with the translation of its
+// vexLanes translates an instruction of VEXSSE with the translation of its
 // instruction of SSE, on each half: X24 (V24) and X25 for the lower one,
 // X26 and X27 for the upper one. Their operands are as the interpreter's
 // vexLanes has them.
-func (t *translator) vexLanes(i *x.Inst, f sseForm) bool {
+func (t *translator) vexLanes(i *x.Inst, f SSEForm) bool {
 	a := i.Args
 	d, wide, ok := vecOf(a[0])
 	if !ok {
@@ -1578,11 +1578,11 @@ func (t *translator) vexLanes(i *x.Inst, f sseForm) bool {
 	t.frame()
 	_, constant := a[2].(x.Imm)
 	shift := false
-	switch f.op {
+	switch f.Op {
 	case x.PSLLW, x.PSLLD, x.PSLLQ, x.PSRLW, x.PSRLD, x.PSRLQ, x.PSRAW, x.PSRAD, x.PSLLDQ, x.PSRLDQ:
 		shift = true
 	}
-	legacy := x.Inst{Op: f.op, Mode: 64, AddrSize: 64, DataSize: 32, Len: i.Len}
+	legacy := x.Inst{Op: f.Op, Mode: 64, AddrSize: 64, DataSize: 32, Len: i.Len}
 	var last x.Arg
 	switch {
 	case shift && constant:
@@ -1639,7 +1639,7 @@ func (t *translator) vexLanes(i *x.Inst, f sseForm) bool {
 		}
 		for k, arg := range upper.Args {
 			if imm, ok := arg.(x.Imm); ok && !(shift && constant) {
-				upper.Args[k] = x.Imm(byte(imm) >> f.shift)
+				upper.Args[k] = x.Imm(byte(imm) >> f.Shift)
 			}
 		}
 		if !t.vector(&upper) {
@@ -1668,7 +1668,7 @@ func (t *translator) bmi(i *x.Inst) bool {
 	// The operand in ModRM.rm, which may be memory.
 	rm := a[2]
 	switch i.Op {
-	case opBEXTR, opBLSI, opBLSMSK, opBLSR, opRORX, opSARX, opSHLX, opSHRX, opBZHI:
+	case OpBEXTR, OpBLSI, OpBLSMSK, OpBLSR, OpRORX, OpSARX, OpSHLX, OpSHRX, OpBZHI:
 		rm = a[1]
 	}
 	src, ok := t.value(rm, n, hT0)
@@ -1678,35 +1678,35 @@ func (t *translator) bmi(i *x.Inst) bool {
 	// A carry of its own, in hT1: bit 0 is the guest's CF.
 	ownCarry := false
 	switch i.Op {
-	case opANDN:
+	case OpANDN:
 		v, _, _, ok := gpr(a[1].(x.Reg))
 		if !ok {
 			return false
 		}
 		t.rrr(opBIC, wide, hT2, src, v)
-	case opBLSI:
+	case OpBLSI:
 		t.rrr(opSUB, wide, hT1, zr, src)
 		t.rrr(opAND, wide, hT2, src, hT1)
 		t.rrr(opSUBS, wide, zr, src, zr)
 		t.cset(hT1, cNE)
 		ownCarry = true
-	case opBLSMSK, opBLSR:
+	case OpBLSMSK, OpBLSR:
 		t.addImm(wide, hT1, src, -1, hT1)
 		o := uint32(opEOR)
-		if i.Op == opBLSR {
+		if i.Op == OpBLSR {
 			o = opAND
 		}
 		t.rrr(o, wide, hT2, src, hT1)
 		t.rrr(opSUBS, wide, zr, src, zr)
 		t.cset(hT1, cEQ)
 		ownCarry = true
-	case opBEXTR, opBZHI:
+	case OpBEXTR, OpBZHI:
 		v, _, _, ok := gpr(a[2].(x.Reg))
 		if !ok {
 			return false
 		}
 		t.ubfx(false, hT1, v, 0, 8)
-		if i.Op == opBEXTR {
+		if i.Op == OpBEXTR {
 			// Shift out the start bits. A start at or past the width
 			// yields zero even though the host's shift count wraps.
 			t.shiftv(1, wide, hT0, src, hT1)
@@ -1721,26 +1721,26 @@ func (t *translator) bmi(i *x.Inst) bool {
 		t.rrr(opBIC, wide, hT2, src, hA)
 		t.addsImm(true, true, zr, hT1, w)
 		t.csel(wide, hT2, src, hT2, cHS)
-		if i.Op == opBZHI {
+		if i.Op == OpBZHI {
 			t.cset(hT1, cHS)
 			ownCarry = true
 		}
-	case opSARX, opSHLX, opSHRX:
+	case OpSARX, OpSHLX, OpSHRX:
 		v, _, _, ok := gpr(a[2].(x.Reg))
 		if !ok {
 			return false
 		}
-		kind := map[x.Op]uint32{opSHLX: 0, opSHRX: 1, opSARX: 2}[i.Op]
+		kind := map[x.Op]uint32{OpSHLX: 0, OpSHRX: 1, OpSARX: 2}[i.Op]
 		t.shiftv(kind, wide, g, src, v)
 		return true
-	case opRORX:
+	case OpRORX:
 		imm, ok := a[2].(x.Imm)
 		if !ok {
 			return false
 		}
 		t.ror(wide, g, src, uint32(imm)&(w-1))
 		return true
-	case opMULX:
+	case OpMULX:
 		// The halves of RDX times the source: the lower to the second
 		// operand, then the upper to the first, which wins if both are
 		// one register.

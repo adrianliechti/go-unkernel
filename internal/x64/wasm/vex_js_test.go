@@ -1,6 +1,6 @@
 //go:build js
 
-package x64
+package wasm
 
 import (
 	"fmt"

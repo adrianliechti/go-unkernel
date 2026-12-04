@@ -1,10 +1,15 @@
-package x64
+// Package wasm translates x86-64 guest code to WebAssembly, a block at a
+// time, for the JIT of internal/wasm in a browser. What it knows of the
+// architecture is the interpreter's (internal/x64), which also runs what the
+// translator leaves.
+package wasm
 
 import (
 	"math/bits"
 	"sync"
 
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -50,7 +55,7 @@ type xwtr struct {
 
 	// lane, when not nil, has the v128 locals that are XMM0, XMM1 and
 	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
-	// operands (wasm_vex.go).
+	// operands (vex.go).
 	lane *[3]uint32
 	// em emits the floating point, for all the blocks that the translator
 	// makes.
@@ -66,7 +71,7 @@ type xwtr struct {
 	fa, fb, fr, fc, fl, fz, va, t0, t1, t2, t3 uint32 // i64
 	h, u0                                      uint32 // i32
 
-	cpu  *CPU
+	cpu  *x64.CPU
 	page []byte
 	off  uint64   // where the block starts in its page
 	at   []uint64 // where its instructions start, and the end of the last
@@ -93,7 +98,7 @@ var xArch = func() *w.Arch {
 // translating allocates, which the collector of Go in WebAssembly feels.
 var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
 
-func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
+func newXwtr(cpu *x64.CPU, page []byte, off uint64) *xwtr {
 	t := xwtrs.Get().(*xwtr)
 	t.Arch, t.Flags = xArch, t
 	t.Reset()
@@ -136,7 +141,7 @@ func (t *xwtr) restore(s xsnap) {
 
 func (t *xwtr) mask(n int) {
 	if n < 8 {
-		t.C.I64Const(int64(mask(n)))
+		t.C.I64Const(int64(x64.Mask(n)))
 		t.C.Op(w.I64And)
 	}
 }
@@ -155,7 +160,7 @@ func (t *xwtr) sext(n int) {
 
 // readReg pushes register r, of its own width, zero-extended.
 func (t *xwtr) readReg(r x.Reg) bool {
-	i, n, shift := regInfo(r)
+	i, n, shift := x64.RegInfo(r)
 	if i < 0 {
 		return false
 	}
@@ -172,7 +177,7 @@ func (t *xwtr) readReg(r x.Reg) bool {
 // does: four bytes clear the upper half, one or two leave the rest.
 func (t *xwtr) writeReg(r x.Reg, v func()) bool {
 	c := &t.C
-	i, n, shift := regInfo(r)
+	i, n, shift := x64.RegInfo(r)
 	if i < 0 {
 		return false
 	}
@@ -184,7 +189,7 @@ func (t *xwtr) writeReg(r x.Reg, v func()) bool {
 		c.Op(w.I32WrapI64, w.I64ExtendI32U)
 	default:
 		t.Get(i)
-		c.I64Const(bitsOf(^(mask(n) << shift)))
+		c.I64Const(bitsOf(^(x64.Mask(n) << shift)))
 		c.Op(w.I64And)
 		v()
 		t.mask(n)
@@ -209,7 +214,7 @@ func (t *xwtr) next() uint64 { return t.at[t.k+1] }
 
 // Flags.
 
-const xArith = cf | pf | af | zf | sf | of
+const xArith = x64.CF | x64.PF | x64.AF | x64.ZF | x64.SF | x64.OF
 
 // xSubCond is the comparison of the operands of a subtraction that
 // condition cc is: of B, E, BE, L, LE and their negations.
@@ -325,7 +330,7 @@ func (t *xwtr) materialize() {
 // setFlag sets the lazy flags to kind k of n bytes.
 func (t *xwtr) setFlags(k uint8, n int) { t.fk, t.fn = k, n }
 
-// cond pushes an i32 that is not zero if condition cc holds (ccOf).
+// cond pushes an i32 that is not zero if condition cc holds (CCOf).
 func (t *xwtr) cond(cc uint32) {
 	c := &t.C
 	neg := cc&1 != 0
@@ -421,7 +426,7 @@ func (t *xwtr) cond(cc uint32) {
 		bit(6)
 	case 3:
 		c.LocalGet(f)
-		c.I64Const(int64(cf | zf))
+		c.I64Const(int64(x64.CF | x64.ZF))
 		c.Op(w.I64And)
 		c.I64Const(0)
 		c.Op(w.I64Ne, w.I64ExtendI32U)
@@ -596,7 +601,7 @@ func (t *xwtr) storeH(n int, v func()) {
 // width is c.width of the instruction being translated.
 func (t *xwtr) width(a x.Arg) int {
 	if r, ok := a.(x.Reg); ok {
-		if _, n, _ := regInfo(r); n != 0 {
+		if _, n, _ := x64.RegInfo(r); n != 0 {
 			return n
 		}
 		if r >= x.ES && r <= x.GS {
@@ -652,7 +657,7 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 	c := &t.C
 	switch v := a.(type) {
 	case x.Reg:
-		if i, rn, _ := regInfo(v); i < 0 || rn != n {
+		if i, rn, _ := x64.RegInfo(v); i < 0 || rn != n {
 			return o, false
 		}
 		return xopnd{t: t, n: n, reg: v}, true
@@ -660,7 +665,7 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 		if write {
 			return o, false
 		}
-		return xopnd{t: t, n: n, imm: int64(uint64(v) & mask(n))}, true
+		return xopnd{t: t, n: n, imm: int64(uint64(v) & x64.Mask(n))}, true
 	case x.Mem:
 		if !t.address(v, true) {
 			return o, false
@@ -746,10 +751,10 @@ func (t *xwtr) decode(at uint64) (x.Inst, bool) {
 	var err error
 	if len(data) >= 15 && t.cpu != nil {
 		var p *x.Inst
-		p, err = t.cpu.decodeBytes(data)
+		p, err = t.cpu.DecodeBytes(data)
 		inst = *p
 	} else {
-		inst, err = decode(data)
+		inst, err = x64.Decode(data)
 	}
 	if err != nil || inst.Op == 0 || inst.Len <= 0 || inst.Len > len(data) {
 		return inst, false
@@ -793,7 +798,7 @@ func (t *xwtr) dispatch() (ok, end bool) {
 }
 
 // sse translates t.inst, an instruction of SSE on a lane of a VEX one's
-// operands (wasm_vex.go).
+// operands (vex.go).
 func (t *xwtr) sse() bool {
 	ok, _ := t.dispatch()
 	return ok
@@ -806,15 +811,15 @@ func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
 	return i.Op, i.Args[0], i.Args[1], t.width(i.Args[0])
 }
 
-// translateWasm translates the block at offset off of page.
-func translateWasm(cpu *CPU, page []byte, off uint64) (f w.Func, n int, targets []uint64) {
+// translate translates the block at offset off of page.
+func translate(cpu *x64.CPU, page []byte, off uint64) (f w.Func, n int, targets []uint64) {
 	t := newXwtr(cpu, page, off)
 	defer func() { t.free() }()
 	n = t.body()
 	if n == 0 {
 		return f, 0, nil
 	}
-	if t.SelfLoop && wasmLoops {
+	if t.SelfLoop && optLoops {
 		// Again, as a loop.
 		t.free()
 		t = newXwtr(cpu, page, off)
@@ -826,14 +831,14 @@ func translateWasm(cpu *CPU, page []byte, off uint64) (f w.Func, n int, targets 
 	return t.Finish(n, int(t.end-off)), n, t.Targets
 }
 
-// wasmLoops has blocks that branch back to their start translated as
-// loops, and wasmFollow blocks go on at the target of a branch ahead in
-// their page: switches, for the tests and for measuring (SetWasmOptions).
-var wasmLoops, wasmFollow = true, true
+// optLoops has blocks that branch back to their start translated as
+// loops, and optFollow blocks go on at the target of a branch ahead in
+// their page: switches, for the tests and for measuring (SetOptions).
+var optLoops, optFollow = true, true
 
-// SetWasmOptions turns the translator's loops and its following branches
+// SetOptions turns the translator's loops and its following branches
 // on or off.
-func SetWasmOptions(loops, follow bool) { wasmLoops, wasmFollow = loops, follow }
+func SetOptions(loops, follow bool) { optLoops, optFollow = loops, follow }
 
 // logicFlags pushes PF, ZF and SF of the value in local v, of n bytes.
 func (t *xwtr) logicFlags(v uint32, n int) {

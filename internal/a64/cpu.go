@@ -33,7 +33,7 @@ const (
 const (
 	accRead  = 0
 	accWrite = 1
-	accExec  = 2
+	AccExec  = 2
 )
 
 // An Interpreter runs AArch64 user code one instruction at a time. It
@@ -43,7 +43,7 @@ type Interpreter struct {
 	mem  *mmu.Space
 	fast *Engine
 	isa  uint64
-	// monitor is the exclusive monitor without an Engine: exclKey of the
+	// monitor is the exclusive monitor without an Engine: ExclKey of the
 	// last load exclusive, or noPage.
 	monitor uint64
 	foreign func(page []byte) bool
@@ -66,6 +66,35 @@ func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage}
 	s.mem.OnStore(s.stored)
 	return s
+}
+
+// ISA is the mask of the guest's features, as SetISA left it.
+func (s *Interpreter) ISA() uint64 { return s.isa }
+
+// Interpret is Run for a translator that leaves to the interpreter what it
+// does not take: it stops before the instruction at a pc that stop accepts,
+// and the monitor of the exclusives is the translator's, which the
+// interpreter takes and gives back.
+func (s *Interpreter) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
+	s.monitor, s.stop = *monitor, stop
+	ev := s.Run(cpu, regs, limit)
+	*monitor, s.stop = s.monitor, nil
+	return ev
+}
+
+// Defined reports whether the interpreter takes the word as an instruction
+// of a guest with every feature: what a translator may take, and no more.
+// The word runs without memory, where an access panics, which means that
+// the interpreter got that far.
+func Defined(word uint32) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = true
+		}
+	}()
+	var regs registers
+	s := &Interpreter{isa: SupportedISA, monitor: noPage, r: &regs}
+	return s.execute(word)
 }
 
 // Space is the guest's user memory that the interpreter reads and writes:
@@ -152,7 +181,7 @@ const (
 	cpuEvAcc   = 44
 	cpuEvAddr  = 48
 	cpuEvInsn  = 56
-	regsFrame  = regV + 32*16
+	regsFrame  = RegV + 32*16
 	cpuEvBytes = 24
 )
 
@@ -169,8 +198,8 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 	c := ram[cpu:][:64]
 	s.r = (*registers)(unsafe.Pointer(&ram[frame:][:regsFrame][0]))
 	s.SetAddressSpace(le.Uint64(c[cpuPhysBase:]), le.Uint64(c[cpuPGD:]))
-	budget := le.Uint64(c[cpuBudget:])
-	s.count = le.Uint64(c[cpuICount:])
+	budget := le.Uint64(c[CPUBudget:])
+	s.count = le.Uint64(c[CPUICount:])
 	irq := le.Uint64(c[cpuIRQ:])
 	if irq != 0 && s.mem.Mirror != nil {
 		s.mem.Mirror.Touch(irq, 4, false)
@@ -184,7 +213,7 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 			break
 		}
 		if n == left {
-			s.event = evBudget
+			s.event = EvBudget
 			break
 		}
 		s.pc = s.r.pc
@@ -192,7 +221,7 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 			s.event, s.addr = evMisaligned, s.pc
 			break
 		}
-		page := s.page(s.pc, accExec)
+		page := s.page(s.pc, AccExec)
 		if page == nil {
 			break
 		}
@@ -201,22 +230,22 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 		if !s.execute(s.word) {
 			s.event, s.addr = evIllegal, s.pc
 		}
-		if s.event != retired && s.event != evSyscall {
+		if s.event != retired && s.event != EvSyscall {
 			break
 		}
 		s.r.pc = s.next
 		s.count++
 		n++
-		if s.event == evSyscall {
+		if s.event == EvSyscall {
 			break
 		}
 		if s.stop != nil && s.next != s.pc+4 && s.stop(s.next) {
-			s.event = evBudget // as at the limit
+			s.event = EvBudget // as at the limit
 			break
 		}
 	}
-	le.PutUint64(c[cpuBudget:], budget-n)
-	le.PutUint64(c[cpuICount:], s.count)
+	le.PutUint64(c[CPUBudget:], budget-n)
+	le.PutUint64(c[CPUICount:], s.count)
 	ev := c[cpuEvKind:][:cpuEvBytes]
 	clear(ev)
 	le.PutUint32(ev, uint32(s.event))

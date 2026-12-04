@@ -35,9 +35,9 @@ func TestPAuthStripLinux(t *testing.T) {
 		m.setReg(0, c.ptr)
 		m.setReg(1, c.ptr)
 		m.setReg(30, c.ptr)
-		le.PutUint64(m.ram[testRegs+regPC:], codeVA)
-		le.PutUint64(m.ram[testCPU+cpuBudget:], 10)
-		if ev := ref.Run(testCPU, testRegs, 10); ev != evSyscall {
+		le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+		le.PutUint64(m.ram[testCPU+CPUBudget:], 10)
+		if ev := ref.Run(testCPU, testRegs, 10); ev != EvSyscall {
 			t.Fatalf("event %d", ev)
 		}
 		if m.reg(0) != c.xpaci || m.reg(1) != c.xpacd || m.reg(30) != c.xpaci {
@@ -142,10 +142,10 @@ func TestLSE2Linux(t *testing.T) {
 		got := ""
 		for off := uint64(0); off < 18; off++ {
 			m.setReg(1, dataVA+0x40+off)
-			le.PutUint64(m.ram[testRegs+regPC:], codeVA)
-			le.PutUint64(m.ram[testCPU+cpuBudget:], 10)
+			le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+			le.PutUint64(m.ram[testCPU+CPUBudget:], 10)
 			switch ev := ref.Run(testCPU, testRegs, 10); ev {
-			case evSyscall:
+			case EvSyscall:
 				got += "."
 			case evMisaligned:
 				got += "F"
@@ -172,7 +172,7 @@ func TestIDRegisters(t *testing.T) {
 		code = append(code, r|uint32(i))
 	}
 	m.code(codeVA, append(code, svc)...)
-	all := SupportedISA | isaFP16 | isaFHM | isaJSCVT | isaFCMA | isaFRINTTS | isaBF16 | isaAFP
+	all := SupportedISA | IsaFP16 | IsaFHM | isaJSCVT | IsaFCMA | IsaFRINTTS | IsaBF16 | IsaAFP
 	for _, c := range []struct {
 		isa  uint64
 		want []uint64
@@ -182,9 +182,9 @@ func TestIDRegisters(t *testing.T) {
 		{0xff, []uint64{0x0000000100212120, 0, 0, 0x11, 0, 0x00000111ff000000, 0, 0}},
 	} {
 		ref.isa = c.isa
-		le.PutUint64(m.ram[testRegs+regPC:], codeVA)
-		le.PutUint64(m.ram[testCPU+cpuBudget:], 10)
-		if ev := ref.Run(testCPU, testRegs, 10); ev != evSyscall {
+		le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+		le.PutUint64(m.ram[testCPU+CPUBudget:], 10)
+		if ev := ref.Run(testCPU, testRegs, 10); ev != EvSyscall {
 			t.Fatalf("event %d", ev)
 		}
 		for i, want := range c.want {
@@ -193,7 +193,7 @@ func TestIDRegisters(t *testing.T) {
 			}
 		}
 	}
-	if got := ref.SetISA(isaFlagM2 | isaLRCPC2 | isaDPB2 | 2); got != 0 {
+	if got := ref.SetISA(isaFlagM2 | IsaLRCPC2 | isaDPB2 | 2); got != 0 {
 		t.Errorf("features without what they need: %#x", got)
 	}
 }

@@ -240,7 +240,7 @@ func (e *engine) load(r *registers) {
 func (e *engine) save(r *registers, last *exitDesc) {
 	st := e.st
 	f := st.slot[slotFlags]
-	r.flags = r.flags&^arithmeticFlags | f>>8&0xd5 | f&1<<11
+	r.flags = r.flags&^ArithmeticFlags | f>>8&0xd5 | f&1<<11
 	r.mxcsr = r.mxcsr&^0xffff | uint32(st.slot[slotMX])&0xffff
 	n := slotHome
 	for g, h := range home {

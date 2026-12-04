@@ -1,15 +1,16 @@
-package x64
+package wasm
 
 import (
 	"slices"
 
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
 // VEX instructions for the translator to WebAssembly, as the interpreter's
 // avx.go runs them: most are an instruction of SSE on each 128-bit lane of
-// their operands (vexSSE), which the translator translates with XMM0, XMM1
+// their operands (VEXSSE), which the translator translates with XMM0, XMM1
 // and XMM2 locals that have the lane; the moves; and FMA.
 
 // avx translates the AVX moves and VZEROUPPER, which the guest may run
@@ -17,7 +18,7 @@ import (
 func (t *xwtr) avx() bool {
 	c := &t.C
 	i := &t.inst
-	if t.cpu == nil || !isVEX(i) || !t.cpu.vexEnabled(i) {
+	if t.cpu == nil || !x64.IsVEX(i) || !t.cpu.VEXEnabled(i) {
 		return false
 	}
 	a, b := i.Args[0], i.Args[1]
@@ -47,11 +48,11 @@ func (t *xwtr) avx() bool {
 		return true
 	}
 	aligned := i.Op != x.VMOVUPS && i.Op != x.VMOVUPD && i.Op != x.VMOVDQU && i.Op != x.VLDDQU
-	if d, size, isV := vectorReg(a); isV {
+	if d, size, isV := x64.VectorReg(a); isV {
 		// From a register or memory, to all of a YMM register or to an
 		// XMM register with zeros above.
 		var halves [2]func()
-		if s, ssize, isV := vectorReg(b); isV {
+		if s, ssize, isV := x64.VectorReg(b); isV {
 			if ssize != size {
 				return false
 			}
@@ -90,7 +91,7 @@ func (t *xwtr) avx() bool {
 		return true
 	}
 	m, isMem := a.(x.Mem)
-	s, size, isV := vectorReg(b)
+	s, size, isV := x64.VectorReg(b)
 	if !isMem || !isV || i.MemBytes != size {
 		return false
 	}
@@ -112,7 +113,7 @@ func (t *xwtr) avx() bool {
 // of, zeros past it.
 func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
 	c := &t.C
-	if n, size, isV := vectorReg(a); isV {
+	if n, size, isV := x64.VectorReg(a); isV {
 		for k := range 2 {
 			off := ymmOff(n) + 16*uint32(k)
 			if 16*k < size {
@@ -166,7 +167,7 @@ func (t *xwtr) vexOperand(a x.Arg) (halves [2]func(), size int, ok bool) {
 // instruction says.
 func (t *xwtr) vexWrite(a x.Arg, lo, hi uint32) bool {
 	c := &t.C
-	if n, size, isV := vectorReg(a); isV {
+	if n, size, isV := x64.VectorReg(a); isV {
 		c.LocalGet(xlRegs)
 		c.LocalGet(lo)
 		c.V128Store(0, ymmOff(n))
@@ -231,11 +232,11 @@ var vexOwnOps = []x.Op{
 func (t *xwtr) vex() bool {
 	c := &t.C
 	i := &t.inst
-	if t.cpu == nil || !isVEX(i) || !t.cpu.vexEnabled(i) {
+	if t.cpu == nil || !x64.IsVEX(i) || !t.cpu.VEXEnabled(i) {
 		return false
 	}
-	_, sse := vexSSE[i.Op]
-	_, fma := fmaShapes[i.Op]
+	_, sse := x64.VEXSSE[i.Op]
+	_, fma := x64.FMAShapes[i.Op]
 	ok := slices.Contains(vexOwnOps, i.Op)
 	more, isMore := vexMore[i.Op]
 	sse = sse || isMore
@@ -255,9 +256,9 @@ func (t *xwtr) vex() bool {
 	case isMore:
 		return t.vexLanes(more)
 	case sse:
-		return t.vexLanes(vexSSE[i.Op])
+		return t.vexLanes(x64.VEXSSE[i.Op])
 	case fma:
-		return t.vexFMA(fmaShapes[i.Op])
+		return t.vexFMA(x64.FMAShapes[i.Op])
 	case vexOther[i.Op]:
 		return t.vexOthers()
 	}
@@ -265,12 +266,12 @@ func (t *xwtr) vex() bool {
 }
 
 // vexMore is the VEX instructions that are an instruction of SSE on each
-// lane as the translator runs it, though not as the interpreter's vexSSE
+// lane as the translator runs it, though not as the interpreter's VEXSSE
 // has it: the comparisons with 32 predicates, which SSE's of a lane take
 // for VEX, and the dot products.
-var vexMore = map[x.Op]sseForm{
-	x.VCMPPS: {op: x.CMPPS}, x.VCMPPD: {op: x.CMPPD}, x.VCMPSS: {op: x.CMPSS}, x.VCMPSD: {op: x.CMPSD_XMM},
-	x.VDPPS: {op: x.DPPS}, x.VDPPD: {op: x.DPPD},
+var vexMore = map[x.Op]x64.SSEForm{
+	x.VCMPPS: {Op: x.CMPPS}, x.VCMPPD: {Op: x.CMPPD}, x.VCMPSS: {Op: x.CMPSS}, x.VCMPSD: {Op: x.CMPSD_XMM},
+	x.VDPPS: {Op: x.DPPS}, x.VDPPD: {Op: x.DPPD},
 }
 
 // laneOp translates the SSE instruction op with args, X0, X1 and X2 being
@@ -287,19 +288,19 @@ func (t *xwtr) laneOp(op x.Op, args x.Args, m, d, s func()) (uint32, bool) {
 	return regs[1], ok
 }
 
-// vexLanes translates an instruction of vexSSE, with the operands that
+// vexLanes translates an instruction of VEXSSE, with the operands that
 // vexLanes gives its lanes.
-func (t *xwtr) vexLanes(f sseForm) bool {
+func (t *xwtr) vexLanes(f x64.SSEForm) bool {
 	c := &t.C
 	saved := t.inst
 	a := saved.Args
-	_, size, isV := vectorReg(a[0])
+	_, size, isV := x64.VectorReg(a[0])
 	if !isV {
 		return false
 	}
 	lanes := size / 16
 	shift, compare := false, false
-	switch f.op {
+	switch f.Op {
 	case x.PSLLW, x.PSLLD, x.PSLLQ, x.PSRLW, x.PSRLD, x.PSRLQ, x.PSRAW, x.PSRAD, x.PSLLDQ, x.PSRLDQ:
 		shift = true
 	case x.COMISS, x.COMISD, x.UCOMISS, x.UCOMISD:
@@ -348,9 +349,9 @@ func (t *xwtr) vexLanes(f sseForm) bool {
 	var out [2]uint32
 	for k := range lanes {
 		regs := [3]uint32{t.v128Local(m[k]), t.v128Local(d[k]), t.v128Local(s[k])}
-		inst := x.Inst{Op: f.op, Mode: 64, AddrSize: 64, DataSize: 32, Len: saved.Len, Args: x.Args{x.X1, x.X2}}
+		inst := x.Inst{Op: f.Op, Mode: 64, AddrSize: 64, DataSize: 32, Len: saved.Len, Args: x.Args{x.X1, x.X2}}
 		if hasImm {
-			v := x.Imm(byte(imm) >> (uint(f.shift) * uint(k)))
+			v := x.Imm(byte(imm) >> (uint(f.Shift) * uint(k)))
 			if shift && constant {
 				inst.Args[1] = v
 			} else {
@@ -376,10 +377,10 @@ func (t *xwtr) vexLanes(f sseForm) bool {
 
 // vexFMA translates an instruction of FMA, element by element with
 // the Emitter's fused multiply-add.
-func (t *xwtr) vexFMA(sh fmaShape) bool {
+func (t *xwtr) vexFMA(sh x64.FMAShape) bool {
 	c := &t.C
 	a := t.inst.Args
-	_, size, isV := vectorReg(a[0])
+	_, size, isV := x64.VectorReg(a[0])
 	if !isV {
 		return false
 	}
@@ -398,12 +399,12 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 			v[j][k] = t.v128Local(ops[j][k])
 		}
 	}
-	k := fpKind(sh.n)
-	elems := size / sh.n
-	if sh.scalar {
+	k := fpKind(sh.N)
+	elems := size / sh.N
+	if sh.Scalar {
 		elems = 1
 	}
-	perLane := 16 / sh.n
+	perLane := 16 / sh.N
 	get := func(j, e int) uint32 {
 		return t.flocal(k, func() {
 			c.LocalGet(v[j][e/perLane])
@@ -419,14 +420,14 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 	for el := range elems {
 		s1, s2, s3 := get(0, el), get(1, el), get(2, el)
 		ma, mb, ad := s2, s3, s1 // 231
-		switch sh.order {
+		switch sh.Order {
 		case 132:
 			ma, mb, ad = s1, s3, s2
 		case 213:
 			ma, mb, ad = s2, s1, s3
 		}
-		subtract := sh.negAdd
-		switch sh.alternate {
+		subtract := sh.NegAdd
+		switch sh.Alternate {
 		case 1:
 			subtract = el%2 == 0
 		case 2:
@@ -435,7 +436,7 @@ func (t *xwtr) vexFMA(sh fmaShape) bool {
 		neg := func(l uint32) uint32 {
 			return t.flocal(k, func() { c.LocalGet(l); c.Op(k.Op(w.F32Neg)) })
 		}
-		if sh.negMul {
+		if sh.NegMul {
 			ma = neg(ma)
 		}
 		if subtract {

@@ -4,26 +4,26 @@ package a64
 const (
 	cpuPhysBase = 0
 	cpuPGD      = 8
-	cpuBudget   = 24
-	cpuICount   = 32
+	CPUBudget   = 24
+	CPUICount   = 32
 
-	regSP     = 248
-	regPC     = 256
-	regNZCV   = 264
-	regFPCR   = 268
-	regFPSR   = 272
+	RegSP     = 248
+	RegPC     = 256
+	RegNZCV   = 264
+	RegFPCR   = 268
+	RegFPSR   = 272
 	regPSTATE = 276
-	regTPIDR  = 280
-	regV      = 288
+	RegTPIDR  = 280
+	RegV      = 288
 )
 
 // Events of kw_run (enum kw_event_kind) that the engine reports itself, and
 // where struct kw_cpu keeps the last event's details.
 const (
-	evBudget  = 0
-	evSyscall = 1
+	EvBudget  = 0
+	EvSyscall = 1
 	evFault   = 2
-	cpuEvent  = 40
+	CPUEvent  = 40
 
 	accessRead  = 0
 	accessWrite = 1
@@ -32,8 +32,8 @@ const (
 // noPage is no page: of the exclusive monitor, and of the translators' tables.
 const noPage = ^uint64(0)
 
-// exclKey is what the monitor holds for size bytes at va.
-func exclKey(va uint64, size uint8) uint64 {
+// ExclKey is what the monitor holds for size bytes at va.
+func ExclKey(va uint64, size uint8) uint64 {
 	switch size {
 	case 2:
 		return va | 1<<60

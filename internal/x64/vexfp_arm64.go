@@ -24,7 +24,7 @@ func vexFPArm64(i *x.Inst) bool {
 		imm, ok := last.(x.Imm)
 		return ok && imm&0xc != 0
 	}
-	_, ok := fmaShapes[i.Op]
+	_, ok := FMAShapes[i.Op]
 	return ok
 }
 
@@ -50,7 +50,7 @@ func (t *translator) vexFP(i *x.Inst) bool {
 	case x.VROUNDPS, x.VROUNDPD, x.VROUNDSS, x.VROUNDSD:
 		return t.vexRound(i)
 	}
-	if _, ok := fmaShapes[i.Op]; ok {
+	if _, ok := FMAShapes[i.Op]; ok {
 		return t.vexFMA(i)
 	}
 	return false
@@ -345,7 +345,7 @@ func (t *translator) vexBeyond(regs []uint32, n int, scalar bool, bound uint64) 
 // has its sign flipped in some elements, starts the instruction again on
 // the interpreter.
 func (t *translator) vexFMA(i *x.Inst) bool {
-	sh, ok := fmaShapes[i.Op]
+	sh, ok := FMAShapes[i.Op]
 	if !ok {
 		return false
 	}
@@ -355,7 +355,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 	if !ok || !ok2 {
 		return false
 	}
-	check := !hostAFP || sh.alternate != 0
+	check := !hostAFP || sh.Alternate != 0
 	t.frame()
 	s3, s3hi, ok := t.vexOperand(a[2], wide, vY1, vY3, i.MemBytes, false)
 	if !ok {
@@ -369,7 +369,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 	}
 	// What is multiplied, and what is added.
 	roles := func(s1, s2, s3 uint32) (uint32, uint32, uint32) {
-		switch sh.order {
+		switch sh.Order {
 		case 132:
 			return s1, s3, s2
 		case 213:
@@ -379,23 +379,23 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 	}
 	t.fp()
 	double := uint32(0)
-	if sh.n == 8 {
+	if sh.N == 8 {
 		double = 1 << 22
 	}
-	if sh.scalar {
+	if sh.Scalar {
 		// FMADD: a*b+c, FMSUB: c-a*b, FNMADD: -c-a*b, FNMSUB: a*b-c.
 		ma, mb, c := roles(s1, s2, s3)
 		word := uint32(0x1f000000) | double
 		switch {
-		case sh.negMul && sh.negAdd:
+		case sh.NegMul && sh.NegAdd:
 			word |= 1 << 21
-		case sh.negMul:
+		case sh.NegMul:
 			word |= 1 << 15
-		case sh.negAdd:
+		case sh.NegAdd:
 			word |= 1<<21 | 1<<15
 		}
 		size := uint32(2)
-		if sh.n == 8 {
+		if sh.N == 8 {
 			size = 3
 		}
 		if !check {
@@ -412,7 +412,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 			return true
 		}
 		t.emit(word | mb<<16 | c<<10 | ma<<5 | vY6)
-		t.vexNaN(vY6, vY6, false, sh.n, true)
+		t.vexNaN(vY6, vY6, false, sh.N, true)
 		t.vexStep()
 		t.vmov(vY0, s1)
 		t.ins(size, vY0, 0, vY6, 0)
@@ -420,31 +420,31 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 		t.commit(d, false, vY0, vY0)
 		return true
 	}
-	if sh.alternate != 0 {
+	if sh.Alternate != 0 {
 		// The signs of the elements whose addend is subtracted: the even
 		// ones of ADDSUB, the odd ones of SUBADD.
 		switch {
-		case sh.n == 4 && sh.alternate == 1:
+		case sh.N == 4 && sh.Alternate == 1:
 			t.dupConst(vY6, 1<<31, 3)
-		case sh.n == 4:
+		case sh.N == 4:
 			t.dupConst(vY6, 1<<63, 3)
 		default:
 			t.emit(0x6f00e400 | vY6) // MOVI: zeros
 			t.movImm(hA, 1<<63)
-			t.emit(0x4e001c00 | uint32(8+16*(sh.alternate-1))<<16 | hA<<5 | vY6) // INS from a general register
+			t.emit(0x4e001c00 | uint32(8+16*(sh.Alternate-1))<<16 | hA<<5 | vY6) // INS from a general register
 		}
 	}
 	half := func(r, ma, mb, c uint32) {
 		switch {
-		case sh.alternate != 0:
+		case sh.Alternate != 0:
 			t.v3(0x6e201c00, r, c, vY6) // EOR
-		case sh.negAdd:
+		case sh.NegAdd:
 			t.emit(0x6ea0f800 | double | c<<5 | r) // FNEG
 		default:
 			t.vmov(r, c)
 		}
 		op := uint32(0x4e20cc00) // FMLA: r + ma*mb
-		if sh.negMul {
+		if sh.NegMul {
 			op = 0x4ea0cc00 // FMLS: r - ma*mb
 		}
 		t.v3(op|double, r, ma, mb)
@@ -452,7 +452,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 	// What accumulates the results: an addend that is the destination
 	// itself where nothing starts again and nothing negates it first.
 	lo, hi := uint32(vY0), uint32(vY2)
-	if !check && sh.order == 231 && !sh.negAdd {
+	if !check && sh.Order == 231 && !sh.NegAdd {
 		lo, hi = d, s1hi
 	}
 	ma, mb, c := roles(s1, s2, s3)
@@ -462,7 +462,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 		half(hi, ma, mb, c)
 	}
 	if check {
-		t.vexNaN(lo, hi, wide, sh.n, false)
+		t.vexNaN(lo, hi, wide, sh.N, false)
 		t.vexStep()
 	}
 	t.frame()

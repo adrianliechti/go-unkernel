@@ -464,7 +464,7 @@ func (p *randomProgram) integer() (undefined uint64) {
 		default:
 			p.put(prefix, wide, []byte{0x6b}, reg, rm, p.immediate(1))
 		}
-		undefined = sf | zf | af | pf
+		undefined = SF | ZF | AF | PF
 	case k < 70: // MUL, IMUL, DIV and IDIV of the accumulator
 		undefined = p.wide(n)
 	case k < 80: // shifts and rotates
@@ -484,7 +484,7 @@ func (p *randomProgram) integer() (undefined uint64) {
 		} else {
 			p.put(prefix, wide, []byte{0x0f, 0x83 | byte(d)<<3}, p.register(n, false, false), p.register(n, d != 4, false), nil)
 		}
-		undefined = of | sf | af | pf
+		undefined = OF | SF | AF | PF
 	case k < 87: // BSF, BSR, TZCNT, LZCNT, POPCNT
 		if n == 1 {
 			n = 4
@@ -494,10 +494,10 @@ func (p *randomProgram) integer() (undefined uint64) {
 		switch p.rng.IntN(5) {
 		case 0, 1:
 			p.put(prefix, wide, []byte{0x0f, 0xbc | byte(p.rng.IntN(2))}, reg, rm, nil)
-			undefined = cf | of | sf | af | pf
+			undefined = CF | OF | SF | AF | PF
 		case 2, 3:
 			p.put(append(prefix, 0xf3), wide, []byte{0x0f, 0xbc | byte(p.rng.IntN(2))}, reg, rm, nil)
-			undefined = of | sf | af | pf
+			undefined = OF | SF | AF | PF
 		default:
 			p.put(append(prefix, 0xf3), wide, []byte{0x0f, 0xb8}, reg, rm, nil)
 		}
@@ -652,9 +652,9 @@ func (p *randomProgram) wide(n int) (undefined uint64) {
 	d := 4 + p.rng.IntN(4)
 	// A multiplication says in two flags whether its upper half counts;
 	// a division defines none.
-	undefined = sf | zf | af | pf
+	undefined = SF | ZF | AF | PF
 	if d >= 6 {
-		undefined = arithmeticFlags
+		undefined = ArithmeticFlags
 	}
 	rm := p.operand(n, false, false)
 	if d >= 6 {
@@ -713,9 +713,9 @@ func (p *randomProgram) shift(n int) (undefined uint64) {
 			return 0
 		}
 		if count == 1 {
-			return af
+			return AF
 		}
-		return af | of
+		return AF | OF
 	}
 	d := []int{0, 1, 2, 3, 4, 5, 7}[p.rng.IntN(7)]
 	rm := p.operand(n, true, false)
@@ -746,13 +746,13 @@ func (p *randomProgram) shift(n int) (undefined uint64) {
 		if count == 1 {
 			return 0
 		}
-		return of
+		return OF
 	case count == 1:
-		return af
+		return AF
 	case count >= width:
-		return af | of | cf
+		return AF | OF | CF
 	}
-	return af | of
+	return AF | OF
 }
 
 // stack puts a push and a pop, with the stack pointer where it was after
@@ -1044,7 +1044,7 @@ func randomCode(seed uint64, at uint64, count int) *randomProgram {
 		if p.chance(50) {
 			for range 3 {
 				cc := byte(p.rng.IntN(16))
-				reads := [8]uint64{of, cf, zf, cf | zf, sf, pf, sf | of, sf | of | zf}[cc>>1]
+				reads := [8]uint64{OF, CF, ZF, CF | ZF, SF, PF, SF | OF, SF | OF | ZF}[cc>>1]
 				if reads&undefined == 0 {
 					p.put(nil, false, []byte{0x0f, 0x90 | cc}, none, p.register(1, true, false), nil)
 					break
@@ -1245,13 +1245,13 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 		// Where the program ended, some flags may be undefined.
 		undefined, known := code.before[ri.rip]
 		if !known {
-			undefined = arithmeticFlags
+			undefined = ArithmeticFlags
 		}
 		// An x86-64 host does not keep flags for a fault that the
 		// instructions after it set before they read them: a program
 		// that ends early has the flags of the translator's own code.
 		if runtime.GOARCH == "amd64" && ri.rip != code.at+uint64(len(code.b)) {
-			undefined = arithmeticFlags
+			undefined = ArithmeticFlags
 		}
 		ri.flags &^= undefined
 		rn.flags &^= undefined
@@ -1290,7 +1290,7 @@ func randomRun(pair *randomPair, seed uint64, gen func(seed, at uint64, count in
 func (p *randomProgram) listing() string {
 	var s string
 	for at := 0; at < len(p.b); {
-		i, err := decode(p.b[at:])
+		i, err := Decode(p.b[at:])
 		if err != nil || i.Len == 0 {
 			s += fmt.Sprintf("  %#06x  % x  ?\n", p.at+uint64(at), p.b[at:min(at+15, len(p.b))])
 			break
@@ -1314,14 +1314,14 @@ func TestDecodedBytes(t *testing.T) {
 			var inst x.Inst
 			for round := range 2 {
 				b := append(append([]byte{}, code[at:min(at+15, len(code))]...), make([]byte, 15)...)
-				want, err := decode(b)
+				want, err := Decode(b)
 				if err != nil || want.Len == 0 {
 					t.Fatalf("seed %d: no instruction at %d: % x", seed, at, b[:15])
 				}
 				for i := want.Len; i < len(b); i++ {
 					b[i] = filler[(i+round)%len(filler)]
 				}
-				found, err := c.decodeBytes(b)
+				found, err := c.DecodeBytes(b)
 				got := *found
 				if err != nil || fmt.Sprint(got) != fmt.Sprint(want) || got.Len != want.Len || got.Args != want.Args || got.Prefix != want.Prefix || got.MemBytes != want.MemBytes || got.DataSize != want.DataSize || got.AddrSize != want.AddrSize {
 					t.Fatalf("seed %d: % x decodes to %v, from memory %v", seed, b[:want.Len], want, got)

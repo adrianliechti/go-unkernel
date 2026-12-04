@@ -36,7 +36,7 @@ func TestEngineCallReturnFlags(t *testing.T) {
 		r.rip, r.gpr[0], r.gpr[1], r.gpr[2] = 0, input, 0xaa, 0xaa
 		carryIn, carryOut, flags := uint64(1), uint64(0), uint64(0x202)
 		if input != 0 {
-			carryIn, carryOut, flags = 0, 1, 0x202|cf|af|zf|pf
+			carryIn, carryOut, flags = 0, 1, 0x202|CF|AF|ZF|PF
 		}
 		before := c.NativeInstructions
 		if got := run(c, 128); got != gpf || r.rip != 12 || r.gpr[4] != 5*4096 || r.gpr[1] != carryIn || r.gpr[2] != carryOut || r.flags != flags || r.gpr[0] != input+1 {
@@ -59,7 +59,7 @@ func TestEngineChainedBudget(t *testing.T) {
 	copy(m.page[0][:], []byte{0x48, 0xff, 0xc0, 0xeb, 0xfb})
 	for _, n := range []uint64{129, 1, 80} {
 		prior := le.Uint64(c.ram[32:])
-		if got := run(c, n); got != budget || le.Uint64(c.ram[24:]) != 0 || le.Uint64(c.ram[32:]) != prior+n {
+		if got := run(c, n); got != EvBudget || le.Uint64(c.ram[24:]) != 0 || le.Uint64(c.ram[32:]) != prior+n {
 			t.Fatalf("budget %d event %d", n, got)
 		}
 		total := prior + n
@@ -136,14 +136,14 @@ func TestEngineMaskedISA(t *testing.T) {
 		t.Skip("executable memory unavailable")
 	}
 	copy(m.page[0][:], []byte{0xf3, 0x48, 0x0f, 0xb8, 0xc1, 0xf4}) // popcnt rax,rcx; hlt
-	for _, mask := range []uint64{SupportedISA, SupportedISA &^ isaBMI2, SupportedISA &^ isaPOPCNT, SupportedISA} {
+	for _, mask := range []uint64{SupportedISA, SupportedISA &^ IsaBMI2, SupportedISA &^ IsaPOPCNT, SupportedISA} {
 		c.SetISA(mask)
 		r.rip, r.gpr[0], r.gpr[1] = 0, 42, 0xabcd
 		before := c.NativeInstructions
 		got := run(c, 128)
 		translated := c.NativeInstructions - before
 		switch {
-		case mask&isaPOPCNT == 0:
+		case mask&IsaPOPCNT == 0:
 			if got != illegal || r.rip != 0 || r.gpr[0] != 42 || translated != 0 {
 				t.Fatal("POPCNT ran without its feature")
 			}
@@ -195,11 +195,11 @@ func TestEngineBEXTR(t *testing.T) {
 		at := k * 16
 		copy(m.page[0][at:], []byte{0xc4, 0xe2, tc.vex, 0xf7, tc.modrm, 0xf4})
 		r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = uint64(at), src, tc.ctrl, 0x2000
-		r.flags = 0x202 | cf | of | zf
+		r.flags = 0x202 | CF | OF | ZF
 		before := c.NativeInstructions
 		ev := run(c, 128)
 		got := r.gpr[tc.modrm>>3&7]
-		if ev != gpf || r.rip != uint64(at+5) || got != tc.want || r.flags&(cf|of|zf) != flag(tc.want == 0, zf) || c.NativeInstructions != before+1 {
+		if ev != gpf || r.rip != uint64(at+5) || got != tc.want || r.flags&(CF|OF|ZF) != flag(tc.want == 0, ZF) || c.NativeInstructions != before+1 {
 			t.Fatalf("BEXTR %x/%x control %#x: event %d, RIP %#x, got %#x, flags %#x, %d translated",
 				tc.vex, tc.modrm, tc.ctrl, ev, r.rip, got, r.flags, c.NativeInstructions-before)
 		}
@@ -207,8 +207,8 @@ func TestEngineBEXTR(t *testing.T) {
 	// A fault fetching the source precedes changes to the destination or flags.
 	copy(m.page[0][0x100:], []byte{0xc4, 0xe2, 0xf0, 0xf7, 0x07, 0xf4})
 	r.rip, r.gpr[0], r.gpr[1], r.gpr[7] = 0x100, src, 0x0808, 0x5000
-	r.flags = 0x202 | cf | of
-	if ev := run(c, 128); ev != fault || c.addr != 0x5000 || c.access != 0 || r.rip != 0x100 || r.gpr[0] != src || r.flags != 0x202|cf|of {
+	r.flags = 0x202 | CF | OF
+	if ev := run(c, 128); ev != fault || c.addr != 0x5000 || c.access != 0 || r.rip != 0x100 || r.gpr[0] != src || r.flags != 0x202|CF|OF {
 		t.Fatalf("faulting BEXTR: event %d at %#x, RIP %#x, RAX %#x, flags %#x", ev, c.addr, r.rip, r.gpr[0], r.flags)
 	}
 }
@@ -421,7 +421,7 @@ func TestEngineJoinsBlocks(t *testing.T) {
 	// The budget counts across the two: the last instruction that it
 	// covers is the second block's first, and the interpreter's.
 	r.rip = 0
-	if got := run(c, 3); got != budget || r.rip != 9 || r.gpr[0] != 4 || r.gpr[3] != 5 {
+	if got := run(c, 3); got != EvBudget || r.rip != 9 || r.gpr[0] != 4 || r.gpr[3] != 5 {
 		t.Fatalf("with a budget of three: event %d rip %d rax %d rbx %d", got, r.rip, r.gpr[0], r.gpr[3])
 	}
 }

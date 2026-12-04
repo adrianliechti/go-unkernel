@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -77,7 +78,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 	c.End()
 	t.materialize()
 	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^arithmeticFlags))
+	c.I64Const(bitsOf(^x64.ArithmeticFlags))
 	c.Op(w.I64And)
 	c.LocalGet(l)
 	c.LocalGet(r)
@@ -92,7 +93,7 @@ func (t *xwtr) comis(op x.Op, a, b x.Arg) bool {
 	return true
 }
 
-// An sseForm is an instruction of floating point of SSE: its format,
+// An SSEForm is an instruction of floating point of SSE: its format,
 // whether it is of all the elements, and what it computes.
 type sseFP struct {
 	k      w.K
@@ -132,7 +133,7 @@ func (t *xwtr) sseFloat() bool {
 	if !ok {
 		return false
 	}
-	if (f.arith == "addsub" || f.arith == "hadd" || f.arith == "hsub") && !t.has(isaSSE3) {
+	if (f.arith == "addsub" || f.arith == "hadd" || f.arith == "hsub") && !t.has(x64.IsaSSE3) {
 		return false
 	}
 	d, isX := xmmOf(a)
@@ -306,7 +307,7 @@ func (t *xwtr) sseConvert() bool {
 		if !ok {
 			return false
 		}
-		_, bytes, _ := regInfo(r)
+		_, bytes, _ := x64.RegInfo(r)
 		e := t.fp()
 		xl := t.flocal(k, func() { src(0) })
 		mode := w.RoundNearest
@@ -459,7 +460,7 @@ func (t *xwtr) sseRound() bool {
 	op := t.inst.Op
 	c := &t.C
 	i := &t.inst
-	if !t.has(isaSSE41) {
+	if !t.has(x64.IsaSSE41) {
 		return false
 	}
 	d, isX := xmmOf(i.Args[0])
@@ -583,7 +584,7 @@ func (t *xwtr) sseShuffleFP() bool {
 		if !isReg || !isMem {
 			return false
 		}
-		_, n, _ := regInfo(r)
+		_, n, _ := x64.RegInfo(r)
 		h, ok := t.vmem(m, n, w.Store, false)
 		if !ok {
 			return false
@@ -654,7 +655,7 @@ func (t *xwtr) sseShuffleFP() bool {
 		identity()
 		set(8, 16, 8)
 	case x.MOVSLDUP, x.MOVSHDUP, x.MOVDDUP:
-		if !t.has(isaSSE3) {
+		if !t.has(x64.IsaSSE3) {
 			return false
 		}
 		switch op {
@@ -673,7 +674,7 @@ func (t *xwtr) sseShuffleFP() bool {
 			set(8, 16, 8)
 		}
 	case x.BLENDPS, x.BLENDPD:
-		if !t.has(isaSSE41) {
+		if !t.has(x64.IsaSSE41) {
 			return false
 		}
 		size := 4
@@ -688,7 +689,7 @@ func (t *xwtr) sseShuffleFP() bool {
 			set(k*size, from, size)
 		}
 	case x.BLENDVPS, x.BLENDVPD:
-		if !t.has(isaSSE41) {
+		if !t.has(x64.IsaSSE41) {
 			return false
 		}
 		// Where the sign of an element of XMM0 is set, the source's.
@@ -812,7 +813,7 @@ func (t *xwtr) sseDot() bool {
 	}
 	d, isX := xmmOf(i.Args[0])
 	v, isImm := i.Args[2].(x.Imm)
-	if !isX || !isImm || !t.has(isaSSE41) {
+	if !isX || !isImm || !t.has(x64.IsaSSE41) {
 		return false
 	}
 	imm := int(byte(v))

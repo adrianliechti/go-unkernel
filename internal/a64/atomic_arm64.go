@@ -17,7 +17,7 @@ func (t *translator) aligned(b uint32, size uint32) {
 	}
 }
 
-// exclKey leaves in rT0 what the monitor holds for an access of 1<<size
+// ExclKey leaves in rT0 what the monitor holds for an access of 1<<size
 // bytes at the address in b: the size is in bits that no address has.
 func (t *translator) exclKey(b, size uint32) {
 	switch size {
@@ -50,7 +50,7 @@ func (t *translator) atomic(inst uint32) bool {
 		// is on the host address, and what it adds to the base
 		// register afterwards is added here.
 		resume := t.pos()
-		t.check(base(rT0), int(m.total), m.store, inst, resume)
+		t.check(base(rT0), int(m.Total), m.Store, inst, resume)
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
 		t.emit(inst&^(1<<23|31<<16|31<<5) | rT1<<5)
 		if inst>>23&1 == 0 {
@@ -58,7 +58,7 @@ func (t *translator) atomic(inst uint32) bool {
 		}
 		b := base(rT0)
 		if rs == 31 {
-			t.addImm(b, b, int64(m.total))
+			t.addImm(b, b, int64(m.Total))
 		} else {
 			t.emit(0x8b000000 | t.getReg(rs, rT2)<<16 | b<<5 | b) // add b, b, xm
 		}
@@ -72,7 +72,7 @@ func (t *translator) atomic(inst uint32) bool {
 		resume := t.pos()
 		b := base(rT0)
 		t.aligned(b, size)
-		t.check(b, 1<<size, m.store, inst, resume)
+		t.check(b, 1<<size, m.Store, inst, resume)
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
 	}
 	load := 0x39400000 | size<<30 | rT1<<5  // ldr rt, [x17]
@@ -170,7 +170,7 @@ func (t *translator) system(inst uint32) bool {
 	case inst&0xffffffe0 == 0xd51b4200, inst&0xffffffe0 == 0xd51b4420: // msr nzcv, msr fpsr
 		return t.rename(inst, []use{{0, fR}})
 	case inst&0xffffffe0 == 0xd51b4400: // msr fpcr: only what fpcrMask has
-		if hostHas.fp&isaAFP == 0 {
+		if hostHas.fp&IsaAFP == 0 {
 			return false // FIZ, AH and NEP stay with the reference
 		}
 		x := t.getReg(rt, rT0)

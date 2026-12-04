@@ -30,36 +30,36 @@ func (t *translator) v86(inst uint32) (ok, end, done bool) {
 	rd := uint8(inst & 31)
 	switch {
 	case inst&0xfffff01f == 0xd503201f: // hints
-		if isa&isaPAuth == 0 || !pacHint(inst) {
+		if isa&IsaPAuth == 0 || !PacHint(inst) {
 			return false, false, false
 		}
-		ok = t.pacCheck(uint8(hintReg(inst)), false)
+		ok = t.pacCheck(uint8(HintReg(inst)), false)
 	case inst&0xffff0000 == 0xdac10000: // pacia to autdzb, xpaci, xpacd
 		op := inst >> 10 & 0x3f
-		ok = isa&isaPAuth != 0 && op < 18 && (op < 8 || inst>>5&31 == 31) && t.pacCheck(rd, false)
+		ok = isa&IsaPAuth != 0 && op < 18 && (op < 8 || inst>>5&31 == 31) && t.pacCheck(rd, false)
 	case inst&0xffe0fc00 == 0x9ac03000: // pacga: zero
-		if ok = isa&isaPAuth != 0; ok {
+		if ok = isa&IsaPAuth != 0; ok {
 			t.setReg(rd, func(h uint32) { t.movReg(h, rZR) })
 		}
 	case inst&0xfe1f0800 == 0xd61f0800: // braa and the others
 		ok = t.pacBranch(inst)
 		end = ok
 	case inst&0xff200400 == 0xf8200400: // ldraa, ldrab
-		w, plain := ldraWord(inst)
-		if ok = isa&isaPAuth != 0 && plain; ok {
+		w, plain := LdraWord(inst)
+		if ok = isa&IsaPAuth != 0 && plain; ok {
 			t.pacCheck(uint8(inst>>5&31), true)
-			m, _ := decodeMem(w)
+			m, _ := DecodeMem(w)
 			ok = t.memV86(w, m, lates)
 		}
 	case isLDAPR(inst):
-		ok = isa&isaLRCPC != 0 && t.atomic(ldaprWord(inst))
+		ok = isa&IsaLRCPC != 0 && t.atomic(ldaprWord(inst))
 	case inst&0x3f200c00 == 0x19000000: // ldapur, stlur
-		w, plain := rcpcWord(inst)
-		if ok = isa&isaLRCPC2 != 0 && plain; ok {
-			m, _ := decodeMem(w)
+		w, plain := RcpcWord(inst)
+		if ok = isa&IsaLRCPC2 != 0 && plain; ok {
+			m, _ := DecodeMem(w)
 			if size := inst >> 30; size != 0 {
 				// Misaligned is the reference's, which knows LSE2.
-				t.addImm(rT1, t.baseReg(m.base, rT0), m.disp)
+				t.addImm(rT1, t.baseReg(m.Base, rT0), m.Disp)
 				t.aligned(rT1, size)
 			}
 			ok = t.memV86(w, m, lates)
@@ -85,9 +85,9 @@ func (t *translator) v86(inst uint32) (ok, end, done bool) {
 	case isRDMDot(inst):
 		size := inst >> 22 & 3
 		if inst>>24&1 == 0 && inst>>11&15 == 2 || inst>>24&1 != 0 && inst>>12&15 == 14 {
-			ok = isa&isaDotProd != 0 && hostHas.dotProd && size == 2
+			ok = isa&IsaDotProd != 0 && hostHas.dotProd && size == 2
 		} else {
-			ok = isa&isaRDM != 0 && hostHas.rdm && (size == 1 || size == 2)
+			ok = isa&IsaRDM != 0 && hostHas.rdm && (size == 1 || size == 2)
 		}
 		ok = ok && t.rename(inst, nil)
 	default:
@@ -137,7 +137,7 @@ func (t *translator) pacCheck(g uint8, sp bool) bool {
 func (t *translator) pacBranch(inst uint32) bool {
 	rn := uint8(inst >> 5 & 31)
 	switch {
-	case t.e.isa&isaPAuth == 0:
+	case t.e.isa&IsaPAuth == 0:
 		return false
 	case inst&0xfffff800 == 0xd71f0800, inst&0xfffff800 == 0xd73f0800: // braa, blraa
 	case inst&0xfffff81f == 0xd61f081f, inst&0xfffff81f == 0xd63f081f: // braaz, blraaz

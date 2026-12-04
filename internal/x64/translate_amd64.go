@@ -460,7 +460,7 @@ func regNumber(a x.Arg) int {
 	if !ok {
 		return -1
 	}
-	n, _, _ := regInfo(r)
+	n, _, _ := RegInfo(r)
 	return n
 }
 
@@ -472,7 +472,7 @@ func writes(ti *tinst, g uint8) bool {
 		return false
 	case ti.inst.Op == x.XCHG, ti.inst.Op == x.XADD:
 		return true
-	case ti.inst.Op == opMULX:
+	case ti.inst.Op == OpMULX:
 		// The two halves of the product.
 		return regNumber(ti.inst.Args[0]) == int(g) || regNumber(ti.inst.Args[1]) == int(g)
 	}
@@ -488,7 +488,7 @@ func reads(ti *tinst, g uint8) bool {
 		if !ok {
 			return true
 		}
-		n, size, _ := regInfo(r)
+		n, size, _ := RegInfo(r)
 		return n != int(g) || size < 4 || regNumber(ti.inst.Args[1]) == int(g)
 	}
 	return true

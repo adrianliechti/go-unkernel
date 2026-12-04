@@ -1,8 +1,9 @@
-package a64
+package wasm
 
 import (
 	"math/bits"
 
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -132,7 +133,7 @@ func (t *wtr) vcmp(size uint32, unsigned, gt bool) {
 func (t *wtr) vsame(inst uint32) bool {
 	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1 != 0, inst>>22&3, inst>>11&31
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	switch op {
 	case 0x06, 0x07, 0x10, 0x11: // CMGT, CMHI, CMGE, CMHS, ADD, SUB, CMTST, CMEQ
 		if size == 3 && q == 0 {
@@ -251,7 +252,7 @@ func (t *wtr) vsame(inst uint32) bool {
 func (t *wtr) vmisc(inst uint32) bool {
 	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&31
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	eb := 1 << size
 	switch op {
 	case 0x00, 0x01: // REV64, REV32, REV16
@@ -376,7 +377,7 @@ func (t *wtr) narrow(d, q, size uint32) {
 func (t *wtr) vacross(inst uint32) bool {
 	c := &t.C
 	q, u, size, op := inst>>30&1, inst>>29&1, inst>>22&3, inst>>12&31
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	switch op {
 	case 0x03: // SADDLV, UADDLV
 		if size == 2 {
@@ -474,7 +475,7 @@ func (t *wtr) vshift(inst uint32) bool {
 	size := uint32(31 - bits.LeadingZeros32(immh))
 	eb := uint32(8) << size
 	right, left := 2*eb-immhb, immhb-eb
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	switch op {
 	case 0x00, 0x02: // SSHR, USHR, SSRA, USRA
 		if eb == 64 && q == 0 {
@@ -569,8 +570,8 @@ func (t *wtr) vpermute(inst uint32) bool {
 			put(2*p+1, 1, base+p)
 		}
 	}
-	t.vshuffle(rn(inst), rm(inst), lanes)
-	t.vput(rd(inst), q)
+	t.vshuffle(a64.Rn(inst), a64.Rm(inst), lanes)
+	t.vput(a64.Rd(inst), q)
 	return true
 }
 
@@ -589,8 +590,8 @@ func (t *wtr) vext(inst uint32) bool {
 			lanes[j] = byte(16 + k - size)
 		}
 	}
-	t.vshuffle(rn(inst), rm(inst), lanes)
-	t.vput(rd(inst), q)
+	t.vshuffle(a64.Rn(inst), a64.Rm(inst), lanes)
+	t.vput(a64.Rd(inst), q)
 	return true
 }
 
@@ -602,9 +603,9 @@ func (t *wtr) vtable(inst uint32) bool {
 		return false
 	}
 	q, regs, tbx := inst>>30&1, uint32(inst>>13&3)+1, inst>>12&1 != 0
-	n, d := rn(inst), rd(inst)
+	n, d := a64.Rn(inst), a64.Rd(inst)
 	ix := t.TmpV(0)
-	t.vget(rm(inst))
+	t.vget(a64.Rm(inst))
 	c.LocalSet(ix)
 	for k := range regs {
 		t.vget((n + k) % 32)
@@ -636,9 +637,9 @@ func (t *wtr) vpair(inst uint32) bool {
 		return false
 	}
 	c := &t.C
-	t.putV(rd(inst), 0, func() {
-		t.vHalf(rn(inst), 0)
-		t.vHalf(rn(inst), 1)
+	t.putV(a64.Rd(inst), 0, func() {
+		t.vHalf(a64.Rn(inst), 0)
+		t.vHalf(a64.Rn(inst), 1)
 		c.Op(w.I64Add)
 	}, nil)
 	return true

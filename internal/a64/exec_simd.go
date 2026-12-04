@@ -198,7 +198,7 @@ func copyIndex(imm5 uint32) (size uint32, index int, ok bool) {
 
 // splat is a vector of x in every element of eb bits.
 func splat(x uint64, eb uint32) vec {
-	v := replicate(x, eb, 64)
+	v := Replicate(x, eb, 64)
 	return vecOf(v, v)
 }
 
@@ -210,7 +210,7 @@ func (s *Interpreter) copyElement(i uint32) bool {
 		return false
 	}
 	eb := uint32(8) << size
-	n, d := rn(i), rd(i)
+	n, d := Rn(i), Rd(i)
 	src := s.r.v[n]
 	if op == 1 { // INS (element)
 		if q == 0 {
@@ -242,7 +242,7 @@ func (s *Interpreter) copyElement(i uint32) bool {
 		if size >= 2+q {
 			return false
 		}
-		s.setReg(d, q, sextend(src.get(index, eb), uint(eb)))
+		s.setReg(d, q, Sextend(src.get(index, eb), uint(eb)))
 	case 7: // UMOV
 		if size != 3*q && !(q == 0 && size < 3) {
 			return false
@@ -261,8 +261,8 @@ func (s *Interpreter) scalarCopy(i uint32) bool {
 		return false
 	}
 	eb := uint32(8) << size
-	src := s.r.v[rn(i)]
-	s.setScalar(rd(i), eb, src.get(index, eb))
+	src := s.r.v[Rn(i)]
+	s.setScalar(Rd(i), eb, src.get(index, eb))
 	return true
 }
 
@@ -275,7 +275,7 @@ func (s *Interpreter) permute(i uint32) bool {
 	eb := uint32(8) << size
 	elems := int(64 << q / eb)
 	part := int(op >> 2)
-	n, m := s.r.v[rn(i)], s.r.v[rm(i)]
+	n, m := s.r.v[Rn(i)], s.r.v[Rm(i)]
 	var r vec
 	switch op & 3 {
 	case 1: // UZP: the even or odd elements of m:n
@@ -299,7 +299,7 @@ func (s *Interpreter) permute(i uint32) bool {
 			r.put(2*p+1, eb, m.get(base+p, eb))
 		}
 	}
-	s.setV(rd(i), r, q)
+	s.setV(Rd(i), r, q)
 	return true
 }
 
@@ -309,13 +309,13 @@ func (s *Interpreter) extract(i uint32) bool {
 	if i>>22&3 != 0 || q == 0 && imm4 >= 8 {
 		return false
 	}
-	n, m := s.r.v[rn(i)], s.r.v[rm(i)]
+	n, m := s.r.v[Rn(i)], s.r.v[Rm(i)]
 	size := 8 << q
 	var cat [32]byte
 	copy(cat[copy(cat[:], n[:size]):], m[:size])
 	var r vec
 	copy(r[:size], cat[imm4:])
-	s.setV(rd(i), r, q)
+	s.setV(Rd(i), r, q)
 	return true
 }
 
@@ -327,10 +327,10 @@ func (s *Interpreter) table(i uint32) bool {
 	q, regs, tbx := i>>30&1, int(i>>13&3)+1, i>>12&1 != 0
 	var tab [64]byte
 	for k := range regs {
-		copy(tab[16*k:], s.r.v[(rn(i)+uint32(k))%32][:])
+		copy(tab[16*k:], s.r.v[(Rn(i)+uint32(k))%32][:])
 	}
-	idx := s.r.v[rm(i)]
-	r := s.r.v[rd(i)]
+	idx := s.r.v[Rm(i)]
+	r := s.r.v[Rd(i)]
 	for e := 0; e < 8<<q; e++ {
 		switch j := int(idx[e]); {
 		case j < 16*regs:
@@ -339,29 +339,29 @@ func (s *Interpreter) table(i uint32) bool {
 			r[e] = 0
 		}
 	}
-	s.setV(rd(i), r, q)
+	s.setV(Rd(i), r, q)
 	return true
 }
 
 // Immediates.
 
-// expandImm is AdvSIMDExpandImm but for the floating-point constants of
+// ExpandImm is AdvSIMDExpandImm but for the floating-point constants of
 // cmode 1111.
-func expandImm(op, cmode, imm8 uint32) uint64 {
+func ExpandImm(op, cmode, imm8 uint32) uint64 {
 	v := uint64(imm8)
 	switch cmode >> 1 {
 	case 0, 1, 2, 3:
-		return replicate(v<<(8*(cmode>>1)), 32, 64)
+		return Replicate(v<<(8*(cmode>>1)), 32, 64)
 	case 4, 5:
-		return replicate(v<<(8*(cmode>>1&1)), 16, 64)
+		return Replicate(v<<(8*(cmode>>1&1)), 16, 64)
 	case 6:
 		if cmode&1 == 0 {
-			return replicate(v<<8|0xff, 32, 64)
+			return Replicate(v<<8|0xff, 32, 64)
 		}
-		return replicate(v<<16|0xffff, 32, 64)
+		return Replicate(v<<16|0xffff, 32, 64)
 	}
 	if op == 0 {
-		return replicate(v, 8, 64)
+		return Replicate(v, 8, 64)
 	}
 	var r uint64
 	for b := range 8 {
@@ -372,10 +372,10 @@ func expandImm(op, cmode, imm8 uint32) uint64 {
 	return r
 }
 
-// expandFP is VFPExpandImm: the 8-bit constant of FMOV in format f.
-func expandFP(imm8 uint32, f fpFormat) uint64 {
+// ExpandFP is VFPExpandImm: the 8-bit constant of FMOV in format f.
+func ExpandFP(imm8 uint32, f fpFormat) uint64 {
 	b6 := uint64(imm8 >> 6 & 1)
-	exp := (b6^1)<<(f.exp-1) | replicate(b6, 1, f.exp-3)<<2 | uint64(imm8>>4&3)
+	exp := (b6^1)<<(f.exp-1) | Replicate(b6, 1, f.exp-3)<<2 | uint64(imm8>>4&3)
 	return uint64(imm8>>7)<<(f.exp+f.frac) | exp<<f.frac | uint64(imm8&15)<<(f.frac-4)
 }
 
@@ -383,26 +383,26 @@ func expandFP(imm8 uint32, f fpFormat) uint64 {
 func (s *Interpreter) modifiedImmediate(i uint32) bool {
 	q, op, cmode, o2 := i>>30&1, i>>29&1, i>>12&15, i>>11&1
 	imm8 := i>>16&7<<5 | i>>5&31
-	d := rd(i)
+	d := Rd(i)
 	switch {
 	case o2 == 1:
-		if cmode != 15 || op != 0 || !s.has(isaFP16) {
+		if cmode != 15 || op != 0 || !s.has(IsaFP16) {
 			return false
 		}
-		s.setV(d, splat(expandFP(imm8, fpHalf), 16), q)
+		s.setV(d, splat(ExpandFP(imm8, FpHalf), 16), q)
 		return true
 	case cmode == 15:
 		if op == 0 {
-			s.setV(d, splat(expandFP(imm8, fpSingle), 32), q)
+			s.setV(d, splat(ExpandFP(imm8, FpSingle), 32), q)
 			return true
 		}
 		if q == 0 {
 			return false
 		}
-		s.setV(d, splat(expandFP(imm8, fpDouble), 64), q)
+		s.setV(d, splat(ExpandFP(imm8, FpDouble), 64), q)
 		return true
 	}
-	imm := expandImm(op, cmode, imm8)
+	imm := ExpandImm(op, cmode, imm8)
 	cur := s.r.v[d]
 	lo, hi := cur.lo(), cur.hi()
 	switch {
@@ -436,7 +436,7 @@ func wideU(v uint64) wide { return wide{0, v} }
 // wideOf is the eb-bit element x as a signed or unsigned number.
 func wideOf(x uint64, eb uint32, signed bool) wide {
 	if signed {
-		return wideS(int64(sextend(x, uint(eb))))
+		return wideS(int64(Sextend(x, uint(eb))))
 	}
 	return wideU(x)
 }
@@ -465,8 +465,8 @@ func (a wide) sat(eb uint32, signed bool) (uint64, bool) {
 		switch {
 		case a.hi < 0:
 			return 0, true
-		case a.hi > 0 || a.lo > ones(eb):
-			return ones(eb), true
+		case a.hi > 0 || a.lo > Ones(eb):
+			return Ones(eb), true
 		}
 		return a.lo, false
 	}
@@ -475,15 +475,15 @@ func (a wide) sat(eb uint32, signed bool) (uint64, bool) {
 	case a.hi > 0 || a.hi == 0 && a.lo > max:
 		return max, true
 	case a.hi < -1 || a.hi == -1 && a.lo < ^max:
-		return ^max & ones(eb), true
+		return ^max & Ones(eb), true
 	}
-	return a.lo & ones(eb), false
+	return a.lo & Ones(eb), false
 }
 
 // ext is the eb-bit element x sign- or zero-extended to 64 bits.
 func ext(x uint64, eb uint32, signed bool) uint64 {
 	if signed {
-		return sextend(x, uint(eb))
+		return Sextend(x, uint(eb))
 	}
 	return x
 }
@@ -491,7 +491,7 @@ func ext(x uint64, eb uint32, signed bool) uint64 {
 // all is an element of eb bits, all ones if b.
 func all(b bool, eb uint32) uint64 {
 	if b {
-		return ones(eb)
+		return Ones(eb)
 	}
 	return 0
 }
@@ -504,7 +504,7 @@ func less(a, b uint64, eb uint32, signed bool) bool {
 	return a < b
 }
 
-func signed64(x uint64, eb uint32) int64 { return int64(sextend(x, uint(eb))) }
+func signed64(x uint64, eb uint32) int64 { return int64(Sextend(x, uint(eb))) }
 
 // absDiff is |a - b| of two elements of eb bits.
 func absDiff(a, b uint64, eb uint32, signed bool) uint64 {
@@ -533,13 +533,13 @@ func shiftLeftSat(x uint64, n, eb uint32, in, out bool) (uint64, bool) {
 	if n >= eb { // every bit goes out
 		switch {
 		case v.hi < 0 && out:
-			return ^(ones(eb) >> 1) & ones(eb), true
+			return ^(Ones(eb) >> 1) & Ones(eb), true
 		case v.hi < 0:
 			return 0, true
 		case out:
-			return ones(eb) >> 1, true
+			return Ones(eb) >> 1, true
 		}
-		return ones(eb), true
+		return Ones(eb), true
 	}
 	return v.shl(n).sat(eb, out)
 }
@@ -573,9 +573,9 @@ func shiftBy(x, sh uint64, eb uint32, signed, round, saturate bool) (uint64, boo
 		if n >= int(eb) {
 			return 0, false
 		}
-		return x << n & ones(eb), false
+		return x << n & Ones(eb), false
 	}
-	return shiftRight(x, uint32(-n), eb, signed, round) & ones(eb), false
+	return shiftRight(x, uint32(-n), eb, signed, round) & Ones(eb), false
 }
 
 // doublingHigh is SQDMULH or, if round, SQRDMULH of two elements of eb
@@ -718,7 +718,7 @@ func (s *Interpreter) threeSame(i uint32, scalar bool) bool {
 	if !scalar {
 		elems = int(64 << q / eb)
 	}
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	var r vec
 	if op == 0x14 || op == 0x15 || op == 0x17 { // SMAXP, SMINP, ADDP and the unsigned
 		for e := range elems {
@@ -746,7 +746,7 @@ func (s *Interpreter) threeSame(i uint32, scalar bool) bool {
 			s.saturated()
 		}
 	}
-	s.setV(rd(i), r, q&^bit32(scalar))
+	s.setV(Rd(i), r, q&^bit32(scalar))
 	return true
 }
 
@@ -755,7 +755,7 @@ func bit32(b bool) uint32 { return uint32(bit(b)) }
 // bitwise runs AND, BIC, ORR, ORN, EOR, BSL, BIT and BIF of vectors.
 func (s *Interpreter) bitwise(i uint32) bool {
 	q := i >> 30 & 1
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	f := func(a, b, c uint64) uint64 {
 		switch i>>29&1<<2 | i>>22&3 {
 		case 0:
@@ -775,7 +775,7 @@ func (s *Interpreter) bitwise(i uint32) bool {
 		}
 		return a&^b | c&b // BIF
 	}
-	s.setV(rd(i), vecOf(f(n.lo(), m.lo(), d.lo()), f(n.hi(), m.hi(), d.hi())), q)
+	s.setV(Rd(i), vecOf(f(n.lo(), m.lo(), d.lo()), f(n.hi(), m.hi(), d.hi())), q)
 	return true
 }
 
@@ -792,7 +792,7 @@ func (s *Interpreter) threeDifferent(i uint32, scalar bool) bool {
 	case op == 15:
 		return false
 	case op == 14: // PMULL
-		if u || size == 1 || size == 2 || size == 3 && !s.has(isaPMULL) {
+		if u || size == 1 || size == 2 || size == 3 && !s.has(IsaPMULL) {
 			return false
 		}
 	case saturating:
@@ -803,7 +803,7 @@ func (s *Interpreter) threeDifferent(i uint32, scalar bool) bool {
 		return false
 	}
 	eb := uint32(8) << size
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	elems, half := 64/int(eb), int(q)*64/int(eb)
 	if scalar {
 		elems, half = 1, 0
@@ -821,9 +821,9 @@ func (s *Interpreter) threeDifferent(i uint32, scalar bool) bool {
 			if u {
 				v += 1 << (eb - 1)
 			}
-			r.put(e, eb, v&ones(2*eb)>>eb)
+			r.put(e, eb, v&Ones(2*eb)>>eb)
 		}
-		s.setHalf(rd(i), q, r.lo())
+		s.setHalf(Rd(i), q, r.lo())
 		return true
 	case 14:
 		if size == 3 {
@@ -835,7 +835,7 @@ func (s *Interpreter) threeDifferent(i uint32, scalar bool) bool {
 				r.put(e, 16, lo)
 			}
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 		return true
 	}
 	sg, qc := !u, false
@@ -885,9 +885,9 @@ func (s *Interpreter) threeDifferent(i uint32, scalar bool) bool {
 		s.saturated()
 	}
 	if scalar {
-		s.setScalar(rd(i), 2*eb, r.get(0, 2*eb))
+		s.setScalar(Rd(i), 2*eb, r.get(0, 2*eb))
 	} else {
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 	}
 	return true
 }
@@ -924,7 +924,7 @@ func (s *Interpreter) twoMisc(i uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, d := s.r.v[rn(i)], s.r.v[rd(i)]
+	n, d := s.r.v[Rn(i)], s.r.v[Rd(i)]
 	var r vec
 	switch op {
 	case 0x00, 0x01: // REV64, REV32, REV16
@@ -956,7 +956,7 @@ func (s *Interpreter) twoMisc(i uint32, scalar bool) bool {
 			if u {
 				r.put(e, eb, uint64(int(eb)-bits.Len64(x)))
 			} else {
-				r.put(e, eb, uint64(int(eb)-1-bits.Len64((x>>1^x)&ones(eb-1))))
+				r.put(e, eb, uint64(int(eb)-1-bits.Len64((x>>1^x)&Ones(eb-1))))
 			}
 		}
 	case 0x05: // CNT, NOT, RBIT
@@ -982,7 +982,7 @@ func (s *Interpreter) twoMisc(i uint32, scalar bool) bool {
 		for e := range 64 / int(eb) {
 			r.put(e, 2*eb, n.get(half+e, eb)<<eb)
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 		return true
 	default: // 0x03, 0x07, 0x08 to 0x0b
 		if !scalar && size == 3 && q == 0 || op == 0x0a && u {
@@ -1024,9 +1024,9 @@ func (s *Interpreter) twoMisc(i uint32, scalar bool) bool {
 		}
 	}
 	if scalar {
-		s.setScalar(rd(i), eb, r.get(0, eb))
+		s.setScalar(Rd(i), eb, r.get(0, eb))
 	} else {
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	}
 	return true
 }
@@ -1039,7 +1039,7 @@ func (s *Interpreter) narrow(i uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	var r vec
 	qc := false
 	for e := range elems {
@@ -1061,9 +1061,9 @@ func (s *Interpreter) narrow(i uint32, scalar bool) bool {
 		s.saturated()
 	}
 	if scalar {
-		s.setScalar(rd(i), eb, r.get(0, eb))
+		s.setScalar(Rd(i), eb, r.get(0, eb))
 	} else {
-		s.setHalf(rd(i), q, r.lo())
+		s.setHalf(Rd(i), q, r.lo())
 	}
 	return true
 }
@@ -1087,7 +1087,7 @@ func (s *Interpreter) acrossLanes(i uint32) bool {
 	}
 	eb := uint32(8) << size
 	elems := int(64 << q / eb)
-	n := s.r.v[rn(i)]
+	n := s.r.v[Rn(i)]
 	v := ext(n.get(0, eb), eb, !u)
 	for e := 1; e < elems; e++ {
 		x := ext(n.get(e, eb), eb, !u)
@@ -1105,9 +1105,9 @@ func (s *Interpreter) acrossLanes(i uint32) bool {
 		}
 	}
 	if op == 0x03 {
-		s.setScalar(rd(i), 2*eb, v)
+		s.setScalar(Rd(i), 2*eb, v)
 	} else {
-		s.setScalar(rd(i), eb, v)
+		s.setScalar(Rd(i), eb, v)
 	}
 	return true
 }
@@ -1121,8 +1121,8 @@ func (s *Interpreter) scalarPairwise(i uint32) bool {
 	if i>>29&1 != 0 || i>>22&3 != 3 {
 		return false
 	}
-	n := s.r.v[rn(i)]
-	s.setScalar(rd(i), 64, n.lo()+n.hi())
+	n := s.r.v[Rn(i)]
+	s.setScalar(Rd(i), 64, n.lo()+n.hi())
 	return true
 }
 
@@ -1137,7 +1137,7 @@ func (s *Interpreter) shiftImmediate(i uint32, scalar bool) bool {
 	if scalar {
 		elems = 1
 	}
-	n, d := s.r.v[rn(i)], s.r.v[rd(i)]
+	n, d := s.r.v[Rn(i)], s.r.v[Rd(i)]
 	var r vec
 	qc := false
 	switch op {
@@ -1154,12 +1154,12 @@ func (s *Interpreter) shiftImmediate(i uint32, scalar bool) bool {
 			var sat bool
 			switch op {
 			case 0x08: // SRI
-				keep := ones(eb) &^ (ones(eb) >> right)
+				keep := Ones(eb) &^ (Ones(eb) >> right)
 				v = d.get(e, eb)&keep | x>>right
 			case 0x0a: // SHL, SLI
 				v = x << left
 				if u {
-					v |= d.get(e, eb) & ones(left)
+					v |= d.get(e, eb) & Ones(left)
 				}
 			case 0x0c: // SQSHLU
 				v, sat = shiftLeftSat(x, left, eb, true, false)
@@ -1204,9 +1204,9 @@ func (s *Interpreter) shiftImmediate(i uint32, scalar bool) bool {
 			s.saturated()
 		}
 		if scalar {
-			s.setScalar(rd(i), eb, r.get(0, eb))
+			s.setScalar(Rd(i), eb, r.get(0, eb))
 		} else {
-			s.setHalf(rd(i), q, r.lo())
+			s.setHalf(Rd(i), q, r.lo())
 		}
 		return true
 	case 0x14: // SSHLL, USHLL
@@ -1217,7 +1217,7 @@ func (s *Interpreter) shiftImmediate(i uint32, scalar bool) bool {
 		for e := range 64 / int(eb) {
 			r.put(e, 2*eb, ext(n.get(half+e, eb), eb, !u)<<left)
 		}
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 		return true
 	case 0x1c, 0x1f:
 		return s.fixedVector(i, scalar, eb, right)
@@ -1228,9 +1228,9 @@ func (s *Interpreter) shiftImmediate(i uint32, scalar bool) bool {
 		s.saturated()
 	}
 	if scalar {
-		s.setScalar(rd(i), eb, r.get(0, eb))
+		s.setScalar(Rd(i), eb, r.get(0, eb))
 	} else {
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 	}
 	return true
 }
@@ -1250,12 +1250,12 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 			return false
 		}
 	case 0x0e, 0x1e: // SDOT, UDOT
-		if scalar || size != 2 || !s.has(isaDotProd) {
+		if scalar || size != 2 || !s.has(IsaDotProd) {
 			return false
 		}
 	case 0x03, 0x07, 0x0b, 0x0c, 0x0d: // SQDMLAL, SQDMLSL, SQDMULL, SQDMULH, SQRDMULH
 	case 0x1d, 0x1f: // SQRDMLAH, SQRDMLSH
-		if !s.has(isaRDM) {
+		if !s.has(IsaRDM) {
 			return false
 		}
 	case 0x1b:
@@ -1264,7 +1264,7 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 		return s.byElementFP(i, scalar)
 	}
 	var index int
-	mreg := rm(i)
+	mreg := Rm(i)
 	switch size {
 	case 1:
 		index, mreg = int(h<<2|l<<1|m1), mreg&15
@@ -1274,7 +1274,7 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 		return false
 	}
 	eb := uint32(8) << size
-	n, m, d := s.r.v[rn(i)], s.r.v[mreg], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[mreg], s.r.v[Rd(i)]
 	b := m.get(index, eb)
 	var r vec
 	if op == 14 { // SDOT, UDOT
@@ -1285,7 +1285,7 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 			}
 			r.put(e, 32, acc)
 		}
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 		return true
 	}
 	elems := int(64 << q / eb)
@@ -1324,9 +1324,9 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 			s.saturated()
 		}
 		if scalar {
-			s.setScalar(rd(i), eb, r.get(0, eb))
+			s.setScalar(Rd(i), eb, r.get(0, eb))
 		} else {
-			s.setV(rd(i), r, q)
+			s.setV(Rd(i), r, q)
 		}
 		return true
 	}
@@ -1370,9 +1370,9 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 		s.saturated()
 	}
 	if scalar {
-		s.setScalar(rd(i), 2*eb, r.get(0, 2*eb))
+		s.setScalar(Rd(i), 2*eb, r.get(0, 2*eb))
 	} else {
-		s.setV(rd(i), r, 1)
+		s.setV(Rd(i), r, 1)
 	}
 	return true
 }
@@ -1382,11 +1382,11 @@ func (s *Interpreter) byElement(i uint32, scalar bool) bool {
 func (s *Interpreter) threeExtension(i uint32, scalar bool) bool {
 	q, u, size, op := i>>30&1, i>>29&1 != 0, i>>22&3, i>>11&15
 	eb := uint32(8) << size
-	n, m, d := s.r.v[rn(i)], s.r.v[rm(i)], s.r.v[rd(i)]
+	n, m, d := s.r.v[Rn(i)], s.r.v[Rm(i)], s.r.v[Rd(i)]
 	var r vec
 	switch {
 	case u && op < 2: // SQRDMLAH, SQRDMLSH
-		if !s.has(isaRDM) || size == 0 || size == 3 {
+		if !s.has(IsaRDM) || size == 0 || size == 3 {
 			return false
 		}
 		elems := int(64 << q / eb)
@@ -1403,15 +1403,15 @@ func (s *Interpreter) threeExtension(i uint32, scalar bool) bool {
 			s.saturated()
 		}
 		if scalar {
-			s.setScalar(rd(i), eb, r.get(0, eb))
+			s.setScalar(Rd(i), eb, r.get(0, eb))
 		} else {
-			s.setV(rd(i), r, q)
+			s.setV(Rd(i), r, q)
 		}
 		return true
 	case scalar:
 		return false
 	case op == 2: // SDOT, UDOT
-		if !s.has(isaDotProd) || size != 2 {
+		if !s.has(IsaDotProd) || size != 2 {
 			return false
 		}
 		for e := range 2 << q {
@@ -1421,7 +1421,7 @@ func (s *Interpreter) threeExtension(i uint32, scalar bool) bool {
 			}
 			r.put(e, 32, acc)
 		}
-		s.setV(rd(i), r, q)
+		s.setV(Rd(i), r, q)
 		return true
 	case u && op >= 8:
 		return s.complexBF16(i)

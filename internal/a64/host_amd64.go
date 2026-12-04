@@ -69,7 +69,7 @@ func (e *Engine) emitStubs() {
 // there, so that the engine and the kernel find all of them in one place.
 func pinHome(g uint8) opnd {
 	if g == 31 {
-		return xm(xRegs, regSP)
+		return xm(xRegs, RegSP)
 	}
 	return xm(xRegs, 8*int32(g))
 }
@@ -78,7 +78,7 @@ func pinHome(g uint8) opnd {
 // the stack pointer.
 func (e *Engine) reg(regs []byte, g uint8) uint64 {
 	if g == 31 {
-		return binary.LittleEndian.Uint64(regs[regSP:])
+		return binary.LittleEndian.Uint64(regs[RegSP:])
 	}
 	return binary.LittleEndian.Uint64(regs[8*int(g):])
 }
@@ -96,7 +96,7 @@ func (e *Engine) setReg(regs []byte, g uint8, v uint64) {
 // are in slotFlags as LAHF and SETO put them in AX: sign, zero and carry in
 // bits 15, 14 and 8, overflow in bit 0.
 func (e *Engine) syncIn(regs []byte) {
-	nzcv := binary.LittleEndian.Uint32(regs[regNZCV:])
+	nzcv := binary.LittleEndian.Uint32(regs[RegNZCV:])
 	ax := uint64(0x0200)
 	ax |= uint64(nzcv>>31&1) << 15
 	ax |= uint64(nzcv>>30&1) << 14
@@ -109,13 +109,13 @@ func (e *Engine) syncIn(regs []byte) {
 func (e *Engine) syncOut(regs []byte) {
 	ax := uint32(e.st.pre[slotFlags])
 	nzcv := ax>>15&1<<31 | ax>>14&1<<30 | ^ax>>8&1<<29 | ax&1<<28
-	binary.LittleEndian.PutUint32(regs[regNZCV:], nzcv)
+	binary.LittleEndian.PutUint32(regs[RegNZCV:], nzcv)
 	// The exceptions that translated floating point raised: invalid,
 	// divide by zero, overflow, underflow and inexact are FPSR's bits 0
 	// to 4. A denormal operand is none of the guest's.
 	if mx := uint32(e.st.pre[slotMX]) & 0x3d; mx != 0 {
-		fpsr := binary.LittleEndian.Uint32(regs[regFPSR:])
-		binary.LittleEndian.PutUint32(regs[regFPSR:], fpsr|mx&1|mx>>1&0x1e)
+		fpsr := binary.LittleEndian.Uint32(regs[RegFPSR:])
+		binary.LittleEndian.PutUint32(regs[RegFPSR:], fpsr|mx&1|mx>>1&0x1e)
 		e.st.pre[slotMX] = mxDefault
 	}
 }

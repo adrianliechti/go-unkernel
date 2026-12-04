@@ -13,7 +13,7 @@ func hostExtension(i uint32) bool {
 // one with FIZ, AH or NEP set needs a processor with FEAT_AFP, and without
 // it the reference runs the guest.
 func hostRunsFPCR(fpcr uint32) bool {
-	return hostHas.fp&isaAFP != 0 || fpcr&(fpcrFIZ|fpcrAH|fpcrNEP) == 0
+	return hostHas.fp&IsaAFP != 0 || fpcr&(FpcrFIZ|FpcrAH|FpcrNEP) == 0
 }
 
 // fpGuard makes the reference run FRECPE and FRSQRTE of singles while

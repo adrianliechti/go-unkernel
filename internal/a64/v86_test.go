@@ -46,8 +46,8 @@ func (p *tiers) load(code ...uint32) {
 func runTier(m *machine, translate bool, isa uint64) (event int) {
 	m.e.PGD = testPGD
 	c := m.ram[testCPU:][:64]
-	le.PutUint64(c[cpuBudget:], 1<<16)
-	le.PutUint64(m.ram[testRegs+regPC:], codeVA)
+	le.PutUint64(c[CPUBudget:], 1<<16)
+	le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
 	if !translate {
 		ref := NewInterpreter(m.ram, nil)
 		ref.SetISA(isa)
@@ -60,7 +60,7 @@ func runTier(m *machine, translate bool, isa uint64) (event int) {
 		if event >= 0 {
 			return event
 		}
-		if ev := ref.Run(testCPU, testRegs, steps); ev != evBudget || le.Uint64(c[cpuBudget:]) == 0 {
+		if ev := ref.Run(testCPU, testRegs, steps); ev != EvBudget || le.Uint64(c[CPUBudget:]) == 0 {
 			return ev
 		}
 	}
@@ -70,7 +70,7 @@ func runTier(m *machine, translate bool, isa uint64) (event int) {
 func (p *tiers) run(name string, f func(m *machine)) {
 	p.t.Helper()
 	for _, m := range []*machine{p.tr, p.in} {
-		clear(m.ram[testRegs:][:regV+32*16])
+		clear(m.ram[testRegs:][:RegV+32*16])
 		m.setReg(31, stackVA+0x800)
 		for _, va := range []uint64{dataVA, dataVA + 0x1000, dataVA + 0x2000} {
 			page := m.ram[m.phys(va):][:4096]
@@ -86,10 +86,10 @@ func (p *tiers) run(name string, f func(m *machine)) {
 	if evTr != evIn {
 		diffs = append(diffs, fmt.Sprintf("event %d, interpreter %d", evTr, evIn))
 	}
-	if a, b := p.tr.ram[testCPU+cpuEvent:][:24], p.in.ram[testCPU+cpuEvent:][:24]; evTr != evBudget && !bytes.Equal(a, b) {
+	if a, b := p.tr.ram[testCPU+CPUEvent:][:24], p.in.ram[testCPU+CPUEvent:][:24]; evTr != EvBudget && !bytes.Equal(a, b) {
 		diffs = append(diffs, fmt.Sprintf("event record %x, interpreter %x", a, b))
 	}
-	ra, rb := p.tr.ram[testRegs:][:regV+32*16], p.in.ram[testRegs:][:regV+32*16]
+	ra, rb := p.tr.ram[testRegs:][:RegV+32*16], p.in.ram[testRegs:][:RegV+32*16]
 	for g := 0; g < 32; g++ {
 		if a, b := le.Uint64(ra[8*g:]), le.Uint64(rb[8*g:]); a != b {
 			diffs = append(diffs, fmt.Sprintf("x%d %#x, interpreter %#x", g, a, b))
@@ -98,13 +98,13 @@ func (p *tiers) run(name string, f func(m *machine)) {
 	for _, w := range []struct {
 		name string
 		off  int
-	}{{"pc", regPC}, {"nzcv", regNZCV}, {"fpsr", regFPSR}, {"pstate", regPSTATE}} {
+	}{{"pc", RegPC}, {"nzcv", RegNZCV}, {"fpsr", RegFPSR}, {"pstate", regPSTATE}} {
 		if a, b := le.Uint32(ra[w.off:]), le.Uint32(rb[w.off:]); a != b {
 			diffs = append(diffs, fmt.Sprintf("%s %#x, interpreter %#x", w.name, a, b))
 		}
 	}
 	for v := 0; v < 32; v++ {
-		if a, b := ra[regV+16*v:][:16], rb[regV+16*v:][:16]; !bytes.Equal(a, b) {
+		if a, b := ra[RegV+16*v:][:16], rb[RegV+16*v:][:16]; !bytes.Equal(a, b) {
 			diffs = append(diffs, fmt.Sprintf("v%d %x, interpreter %x", v, a, b))
 		}
 	}
@@ -406,9 +406,9 @@ func TestRDMDotDifferential(t *testing.T) {
 			qc := uint32(r.IntN(2)) << 27
 			p.run("rdm dot", func(m *machine) {
 				for j, v := range vs {
-					le.PutUint64(m.ram[testRegs+regV+8*j:], v)
+					le.PutUint64(m.ram[testRegs+RegV+8*j:], v)
 				}
-				le.PutUint32(m.ram[testRegs+regFPSR:], qc)
+				le.PutUint32(m.ram[testRegs+RegFPSR:], qc)
 			})
 		}
 	}

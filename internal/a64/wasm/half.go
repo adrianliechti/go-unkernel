@@ -1,6 +1,7 @@
-package a64
+package wasm
 
 import (
+	"github.com/adrianliechti/roomette/internal/a64"
 	w "github.com/adrianliechti/roomette/internal/wasm"
 )
 
@@ -33,8 +34,8 @@ func (t *wtr) fcvtHalf(inst uint32) bool {
 	if from == 2 || from == to {
 		return false
 	}
-	d, n := rd(inst), rn(inst)
-	t.fbeginWith(fpcrFZ16 | fpcrAHP)
+	d, n := a64.Rd(inst), a64.Rn(inst)
+	t.fbeginWith(a64.FpcrFZ16 | a64.FpcrAHP)
 	var x uint32 // a double
 	switch from {
 	case 3:
@@ -70,7 +71,7 @@ func (t *wtr) fcvtHalf(inst uint32) bool {
 // FCVTL of the halves of half q of Vn to singles (convertVector's rules).
 func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 	c := &t.C
-	q, n, d := inst>>30&1, rn(inst), rd(inst)
+	q, n, d := inst>>30&1, a64.Rn(inst), a64.Rd(inst)
 	if scalar {
 		return false
 	}
@@ -80,7 +81,7 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 		if q == 1 {
 			start = func() { t.vget(d) }
 		}
-		t.fbeginWith(fpcrFZ16 | fpcrAHP)
+		t.fbeginWith(a64.FpcrFZ16 | a64.FpcrAHP)
 		t.lanes(16, 4*int(q), 4, start, func(e int) {
 			s := t.felem(wSingle, n, e)
 			x := t.ftmp(wDouble)
@@ -91,7 +92,7 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 		})
 		t.vput(d, 1)
 	case 0x36: // BFCVTN
-		if t.isa&isaBF16 == 0 {
+		if t.isa&a64.IsaBF16 == 0 {
 			return false
 		}
 		start := t.zeros
@@ -108,7 +109,7 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 		})
 		t.vput(d, 1)
 	case 0x17: // FCVTL
-		t.fbeginWith(fpcrFZ16 | fpcrAHP)
+		t.fbeginWith(a64.FpcrFZ16 | a64.FpcrAHP)
 		t.lanes(32, 0, 4, t.zeros, func(e int) {
 			x := t.halfElem(n, 4*int(q)+e)
 			c.LocalGet(x)
@@ -126,10 +127,10 @@ func (t *wtr) fpConvertHalf(inst uint32, scalar bool, key uint32) bool {
 func (t *wtr) fpReduceHalf(inst uint32) bool {
 	c := &t.C
 	q, a := inst>>30&1, inst>>23&1
-	if t.isa&isaFP16 == 0 {
+	if t.isa&a64.IsaFP16 == 0 {
 		return false
 	}
-	n := rn(inst)
+	n := a64.Rn(inst)
 	t.half = true
 	t.fbegin()
 	t.lanes(16, 0, 1, t.zeros, func(int) {
@@ -153,7 +154,7 @@ func (t *wtr) fpReduceHalf(inst uint32) bool {
 		}
 		t.halfStore(reduce(v))
 	})
-	t.vput(rd(inst), 1)
+	t.vput(a64.Rd(inst), 1)
 	return true
 }
 
@@ -207,17 +208,17 @@ func (t *wtr) bfRound(b uint32) {
 // bfcvt translates BFCVT, a single to BFloat16.
 func (t *wtr) bfcvt(inst uint32) bool {
 	c := &t.C
-	if inst>>22&3 != 1 || inst>>31 != 0 || t.isa&isaBF16 == 0 {
+	if inst>>22&3 != 1 || inst>>31 != 0 || t.isa&a64.IsaBF16 == 0 {
 		return false
 	}
 	t.fbegin()
 	b, v := t.TmpI32(), t.TmpI64()
 	c.LocalGet(lRegs)
-	c.Mem(w.I32Load, 0, 2, vOff(rn(inst)))
+	c.Mem(w.I32Load, 0, 2, vOff(a64.Rn(inst)))
 	c.LocalSet(b)
 	t.bfRound(b)
 	c.LocalSet(v)
-	t.putV(rd(inst), 0, func() { c.LocalGet(v) }, nil)
+	t.putV(a64.Rd(inst), 0, func() { c.LocalGet(v) }, nil)
 	return true
 }
 
@@ -226,20 +227,20 @@ func (t *wtr) bfcvt(inst uint32) bool {
 // rounded once.
 func (t *wtr) fmlal(inst uint32, byElem bool) bool {
 	c := &t.C
-	if t.isa&isaFHM == 0 || inst>>22&1 != 0 {
+	if t.isa&a64.IsaFHM == 0 || inst>>22&1 != 0 {
 		return false
 	}
 	q, part := inst>>30&1, int(inst>>29&1)
 	sub := inst>>23&1 != 0
 	elems := 2 << q
-	n, m, d := rn(inst), rm(inst), rd(inst)
+	n, m, d := a64.Rn(inst), a64.Rm(inst), a64.Rd(inst)
 	index := -1
 	if byElem {
 		sub = inst>>14&1 != 0
 		index = int(inst>>11&1<<2 | inst>>21&1<<1 | inst>>20&1)
 		m &= 15
 	}
-	t.fbeginWith(fpcrFZ16)
+	t.fbeginWith(a64.FpcrFZ16)
 	t.lanes(32, 0, elems, t.zeros, func(e int) {
 		acc := t.felem(wSingle, d, e)
 		x := t.halfElem(n, part*elems+e)

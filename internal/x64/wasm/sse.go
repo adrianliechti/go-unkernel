@@ -1,7 +1,8 @@
-package x64
+package wasm
 
 import (
 	w "github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/x64"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -132,7 +133,7 @@ func (t *xwtr) sseBasic() bool {
 	case x.MOVNTDQA, x.LDDQU:
 		d, isX := xmmOf(a)
 		_, isMem := b.(x.Mem)
-		if !isX || !isMem || !t.has(map[x.Op]uint64{x.MOVNTDQA: isaSSE41, x.LDDQU: isaSSE3}[op]) {
+		if !isX || !isMem || !t.has(map[x.Op]uint64{x.MOVNTDQA: x64.IsaSSE41, x.LDDQU: x64.IsaSSE3}[op]) {
 			return false
 		}
 		v, ok := t.v128(b, op == x.MOVNTDQA)
@@ -226,7 +227,7 @@ func (t *xwtr) sseBasic() bool {
 	case x.PXOR, x.XORPD, x.XORPS, x.PAND, x.ANDPD, x.ANDPS, x.POR, x.ORPD, x.ORPS, x.PANDN, x.ANDNPD, x.ANDNPS,
 		x.PCMPEQB, x.PCMPEQW, x.PCMPEQD, x.PSHUFB:
 		d, isX := xmmOf(a)
-		if !isX || op == x.PSHUFB && !t.has(isaSSSE3) {
+		if !isX || op == x.PSHUFB && !t.has(x64.IsaSSSE3) {
 			return false
 		}
 		s, ok := t.v128(b, true)
@@ -350,7 +351,7 @@ func (t *xwtr) xsetFloat(k w.K, n, e int, l uint32) {
 // has says whether the guest has the feature: in a VEX instruction's lanes
 // it has all of them, as the interpreter runs those.
 func (t *xwtr) has(feature uint64) bool {
-	return t.lane != nil || t.cpu != nil && t.cpu.isa&feature != 0
+	return t.lane != nil || t.cpu != nil && t.cpu.ISA()&feature != 0
 }
 
 // precision pops an i32 that is 0 or 1 and adds it to MXCSR as PE.

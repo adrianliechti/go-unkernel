@@ -7,7 +7,7 @@ import (
 )
 
 // The floating point of AVX that is not an instruction of SSE on each lane
-// (vexSSE): the comparisons with all 32 predicates, the conversions that
+// (VEXSSE): the comparisons with all 32 predicates, the conversions that
 // change the width of the elements, and those to and from general
 // registers. Each reuses float.go's arithmetic of SSE, and the exceptions
 // of all elements are raised together.
@@ -81,7 +81,7 @@ func (c *CPU) vexCompare() bool {
 		return false
 	}
 	p := uint8(c.read(a[3], 1)) & 31
-	_, size, _ := vectorReg(a[0])
+	_, size, _ := VectorReg(a[0])
 	if scalar {
 		size = n
 	}
@@ -90,7 +90,7 @@ func (c *CPU) vexCompare() bool {
 		l, r := c.input(d[j:], n), c.input(s[j:], n)
 		holds, signaling := vexComparison(p, l, r)
 		status |= c.comparison(d[j:], s[j:], n, signaling)
-		setLane(d[j:], n, flag(holds, mask(n)))
+		setLane(d[j:], n, flag(holds, Mask(n)))
 	}
 	if c.raise(status) {
 		return true
@@ -109,7 +109,7 @@ func (c *CPU) vexConvert() bool {
 	if !ok {
 		return false
 	}
-	_, dsize, _ := vectorReg(a[0])
+	_, dsize, _ := VectorReg(a[0])
 	ssize := c.vexSize(a[1])
 	var out ymm
 	var status uint32
@@ -200,7 +200,7 @@ func (c *CPU) vexDot() bool {
 	if !ok {
 		return false
 	}
-	_, size, _ := vectorReg(a[0])
+	_, size, _ := VectorReg(a[0])
 	n := 4
 	if c.inst.Op == x.VDPPD {
 		n = 8
