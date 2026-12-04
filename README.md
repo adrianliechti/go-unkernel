@@ -136,6 +136,10 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 `SyncOrdered` only differs on macOS, where a full flush makes the drive empty its cache and is much slower. Other hosts treat it as `SyncFull`.
 
+A writable disk takes discards (TRIM) and write-zeroes. The space the guest frees goes back to the host where the host's file system can free part of a file: ext4, XFS, Btrfs and APFS can, and on Windows a sparse file can. The kernel's `/init` mounts the data disk with `discard`, so the blocks of a deleted file are freed at once, and `fstrim` frees what was deleted before. A data disk can therefore be far larger than what it holds.
+
+Each disk has a thread of its own for reads and writes of more than 64 KiB, for discards, and for whatever is queued behind them, and the guest goes on while it works: read-ahead and write-back overlap with the guest's code. A smaller request on an idle disk, which the guest usually waits on, is served at once.
+
 ## How it works
 
 | Layer | What Roomette does |

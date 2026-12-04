@@ -141,9 +141,8 @@ type hostTime struct {
 
 type machine struct {
 	mem      ram
-	disks    []Disk
-	unsynced []bool        // per disk: written since its last flush
-	diskTime [][3]hostTime // with ROOMETTE_NATIVE_STATS, per disk: reads, writes, flushes
+	disks    []*disk
+	blk      blockIO
 	net      *Network
 	irq      uint64 // where the kernel keeps the interrupts that the host raised
 	boot     time.Time
@@ -168,6 +167,8 @@ func (m *machine) device(name string, s []uint64) {
 		m.blockInfo(s)
 	case "wasm_driver_block_submit":
 		m.submit(s)
+	case "wasm_driver_block_reap":
+		s[0] = m.reap()
 	case "wasm_driver_net_init", "wasm_driver_net_send", "wasm_driver_net_rx_len", "wasm_driver_net_recv":
 		m.network(name, s)
 	case "wasm_dump_stacktrace":
@@ -177,7 +178,7 @@ func (m *machine) device(name string, s []uint64) {
 	case "wasm_driver_fb_init", "wasm_driver_input_init", "wasm_driver_sound_init", "wasm_driver_vsock_init", "wasm_driver_shm_init", "wasm_driver_virtio_init":
 		s[0] = ^uint64(18) // -ENODEV
 	default:
-		// Remaining imports query inactive devices or reap synchronous I/O.
+		// Remaining imports query inactive devices.
 		if len(s) > 0 {
 			s[0] = 0
 		}
@@ -213,9 +214,9 @@ func (m *machine) pending() bool {
 }
 
 // poll_oneoff is the kernel idle loop. A device interrupt wakes it even
-// when the requested clock timeout has not expired, and so does, with
-// idle, another CPU's interrupt for the one that is idle: what it notifies
-// the kernel's word of interrupts of.
+// when the requested clock timeout has not expired, a finished disk request
+// among them, and so does, with idle, another CPU's interrupt for the one
+// that is idle: what it notifies the kernel's word of interrupts of.
 func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, count uint64) uint32 {
 	if n == 0 {
 		return wasiInvalid
@@ -246,6 +247,9 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 			shortest, clock = delay, sub
 		}
 	}
+	if shortest > 0 && m.awaitBlock() {
+		return 0
+	}
 	var notify <-chan struct{}
 	if m.net != nil {
 		// Frames that the kernel has the interrupt for and did not look
@@ -272,6 +276,9 @@ func (m *machine) poll(ctx context.Context, idle listener, subs, events, n, coun
 			runtime.Goexit()
 		case <-notify:
 			m.raiseNetworkIRQ()
+			return 0
+		case <-m.blk.wake:
+			m.raiseBlockIRQ()
 			return 0
 		case <-wake:
 			return 0
