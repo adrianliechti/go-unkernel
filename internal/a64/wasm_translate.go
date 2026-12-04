@@ -1750,6 +1750,34 @@ func (t *wtr) system(inst uint32) bool {
 				c.Mem(w.I64Store, 0, 3, regTPIDR)
 			}
 			return true
+		case regFPCRSys, regFPSRSys:
+			at := uint32(regFPCR)
+			mask := uint32(fpsrMask)
+			if inst&0x1fffe0 == regFPCRSys {
+				// fpcrWritable: what MSR keeps.
+				mask = fpcrAHP | fpcrDN | fpcrFZ | fpcrRMode
+				if t.isa&isaFP16 != 0 {
+					mask |= fpcrFZ16
+				}
+				if t.isa&isaAFP != 0 {
+					mask |= fpcrFIZ | fpcrAH | fpcrNEP
+				}
+			} else {
+				at = regFPSR
+			}
+			if l != 0 {
+				c.LocalGet(lRegs)
+				c.Mem(w.I64Load32U, 0, 2, at)
+				t.sx(r)
+			} else {
+				c.LocalGet(lRegs)
+				t.gx(r)
+				c.Op(w.I32WrapI64)
+				c.I32Const(int32(mask))
+				c.Op(w.I32And)
+				c.Mem(w.I32Store, 0, 2, at)
+			}
+			return true
 		case regNZCVSys:
 			if l != 0 {
 				t.nzcv()

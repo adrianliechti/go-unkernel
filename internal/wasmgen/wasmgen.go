@@ -414,6 +414,7 @@ const (
 	F32Div      = 0x95
 	F32Min      = 0x96
 	F32Max      = 0x97
+	F32Copysign = 0x98
 	F64Delta    = 0x0e
 
 	F32ConvertI32S    = 0xb2

@@ -235,8 +235,13 @@ func (t *wtr) twoProduct(a, b, p, e uint32) {
 // fpScalar translates the scalar floating point that it takes, as scalarFP
 // decodes it.
 func (t *wtr) fpScalar(inst uint32) bool {
-	if inst>>29&1 != 0 || inst>>24&1 != 0 || inst>>21&1 == 0 {
-		return false // FMADD and the others of three sources; fixed point
+	switch {
+	case inst>>29&1 != 0:
+		return false
+	case inst>>24&1 != 0:
+		return t.fp3(inst)
+	case inst>>21&1 == 0:
+		return t.fpFixed(inst)
 	}
 	switch inst >> 10 & 3 {
 	case 1:
@@ -573,12 +578,28 @@ func (t *wtr) fp1(inst uint32) bool {
 		c.Op(w.F64PromoteF32)
 		c.LocalSet(r)
 		t.fput(wDouble, d, r)
-	case op >= 8 && op <= 15 && op != 12 && op != 13:
+	case op >= 8 && op <= 15 && op != 13:
 		t.fbegin()
 		a := t.fload(k, n)
 		t.isNaN(k, a)
 		t.bail()
 		r := t.ftmp(k)
+		if op == 12 { // FRINTA, in double
+			xd := a
+			if !k.dbl {
+				xd = t.ftmp(wDouble)
+				c.LocalGet(a)
+				c.Op(w.F64PromoteF32)
+				c.LocalSet(xd)
+			}
+			t.fround(xd, fmA)
+			if !k.dbl {
+				c.Op(w.F32DemoteF64)
+			}
+			c.LocalSet(r)
+			t.fput(k, d, r)
+			return true
+		}
 		c.LocalGet(a)
 		switch op {
 		case 9:
@@ -717,11 +738,17 @@ func (t *wtr) fpInt(inst uint32) bool {
 	c := &t.c
 	sf, rmode, op := inst>>31, inst>>19&3, inst>>16&7
 	k, ok := fkind(inst)
-	if !ok || op >= 4 || op >= 2 && rmode != 0 {
+	if !ok || op >= 6 || op >= 2 && rmode != 0 {
 		return false
 	}
 	d, n := rd(inst), rn(inst)
 	unsigned := op&1 != 0
+	if op >= 4 { // FCVTAS, FCVTAU
+		t.fbegin()
+		t.ftoInt(k, t.fload(k, n), 32<<sf, unsigned, fmA)
+		t.sx(d)
+		return true
+	}
 	u := uint32(0)
 	if unsigned {
 		u = 1
@@ -817,5 +844,64 @@ func (t *wtr) fpInt(inst uint32) bool {
 		t.inexact()
 	}
 	t.fput(k, d, r)
+	return true
+}
+
+// fpFixed translates SCVTF, UCVTF, FCVTZS and FCVTZU of fixed point: the
+// integer conversions and a scaling by a power of two, which is exact but
+// for what is tiny (fpFixed's rules).
+func (t *wtr) fpFixed(inst uint32) bool {
+	c := &t.c
+	sf, scale, op := inst>>31, inst>>10&63, inst>>16&31
+	k, ok := fkind(inst)
+	if !ok || sf == 0 && scale < 32 {
+		return false
+	}
+	fbits := int(64 - scale)
+	bits := 32 << sf
+	d, n := rd(inst), rn(inst)
+	switch op {
+	case 2, 3: // SCVTF, UCVTF: the integer, then divided
+		t.fbegin()
+		r := t.ftmp(k)
+		t.fromInt(k, func() {
+			t.gx(n)
+			if sf == 0 {
+				c.Op(w.I32WrapI64)
+			}
+		}, bits, op == 3, r)
+		c.LocalGet(r)
+		t.fconst(k, math.Ldexp(1, -fbits))
+		c.Op(k.op(w.F32Mul))
+		c.LocalTee(r)
+		c.Op(k.op(w.F32Abs))
+		if k.dbl {
+			c.F64Const(0x1p-1000)
+		} else {
+			c.F32Const(0x1p-120)
+		}
+		c.Op(k.cmp(w.F32Lt))
+		c.LocalGet(r)
+		t.fconst(k, 0)
+		c.Op(k.cmp(w.F32Ne), w.I32And)
+		t.bail()
+		t.fput(k, d, r)
+	case 24, 25: // FCVTZS, FCVTZU: multiplied, then the integer
+		t.fbegin()
+		x := t.fload(k, n)
+		xd := t.ftmp(wDouble)
+		c.LocalGet(x)
+		if !k.dbl {
+			c.Op(w.F64PromoteF32)
+		}
+		c.F64Const(math.Ldexp(1, fbits))
+		c.Op(w.F32Mul + w.F64Delta)
+		c.LocalSet(xd)
+		// Exact unless it overflows, which the range check sees.
+		t.ftoInt(wDouble, xd, bits, op == 25, fmZ)
+		t.sx(d)
+	default:
+		return false
+	}
 	return true
 }

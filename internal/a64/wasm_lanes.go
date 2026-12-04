@@ -1283,7 +1283,7 @@ func (t *wtr) vscalar(inst uint32) bool {
 	case inst>>24&1 != 0:
 		switch {
 		case inst>>10&1 == 0:
-			return t.vbyElem(inst, true)
+			return t.vbyElem(inst, true) || t.fpByElem(inst, true)
 		case inst>>23&1 != 0, inst>>19&15 == 0:
 			return false
 		}
@@ -1293,10 +1293,13 @@ func (t *wtr) vscalar(inst uint32) bool {
 		case 0:
 			return t.vdiff(inst, true)
 		case 1, 3:
-			return t.vsameLanes(inst, true)
+			return t.vsameLanes(inst, true) || t.fpSame(inst, true)
 		}
-		if inst>>17&15 == 0 {
-			return t.vmiscLanes(inst, true)
+		switch inst >> 17 & 15 {
+		case 0:
+			return t.vmiscLanes(inst, true) || t.fpMisc(inst, true)
+		case 8:
+			return t.fpPairScalar(inst)
 		}
 		return false
 	case inst>>10&1 != 0 && inst>>15&1 != 0:

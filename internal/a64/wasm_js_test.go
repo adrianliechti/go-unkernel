@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"runtime"
+	"strconv"
 	"syscall/js"
 	"testing"
 
@@ -324,7 +326,39 @@ func aluWord(r *rand.Rand) uint32 {
 func anyALUWord(r *rand.Rand) uint32 {
 	pick := func(ops ...uint32) uint32 { return ops[r.Intn(len(ops))] }
 	fr := func() uint32 { return uint32(r.Intn(8)) } // the registers of wtFloats
-	switch r.Intn(36) {
+	switch r.Intn(41) {
+	case 36: // FMADD, FMSUB, FNMADD, FNMSUB; fixed point; MRS, MSR of FPCR and FPSR
+		switch r.Intn(4) {
+		case 0:
+			return 0x1e000000 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<22 | pick(2, 3, 24, 25)<<16 | uint32(r.Intn(64))<<10 | fr()<<5 | r.Uint32()&31
+		case 1:
+			return []uint32{0xd53b4400, 0xd51b4400, 0xd53b4420, 0xd51b4420}[r.Intn(4)] | r.Uint32()&31
+		}
+		return 0x1f000000 | uint32(r.Intn(2))<<22 | uint32(r.Intn(2))<<21 | fr()<<16 | uint32(r.Intn(2))<<15 | fr()<<10 | fr()<<5 | r.Uint32()&31
+	case 37: // AdvSIMD three same of floating point, of vectors and scalars
+		w := 0x0e20c400 | uint32(r.Intn(2))<<30 | r.Uint32()&0x20c00000 | fr()<<16 | uint32(r.Intn(8))<<11 | fr()<<5 | r.Uint32()&31
+		if r.Intn(3) == 0 {
+			w |= 0x50000000
+		}
+		return w
+	case 38: // AdvSIMD two-register miscellaneous of floating point
+		w := 0x0e200800 | uint32(r.Intn(2))<<30 | r.Uint32()&0x20c00000 | pick(0x0c, 0x0d, 0x0e, 0x0f, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d)<<12 | fr()<<5 | r.Uint32()&31
+		if r.Intn(3) == 0 {
+			w |= 0x50000000
+		}
+		return w
+	case 39: // FMLA, FMLS, FMUL, FMULX by element, of vectors and scalars
+		w := 0x0f000000 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<29 | uint32(2+r.Intn(2))<<22 | r.Uint32()&0x00300800 |
+			fr()<<16 | pick(1, 5, 9)<<12 | fr()<<5 | r.Uint32()&31
+		if r.Intn(3) == 0 {
+			w |= 0x50000000
+		}
+		return w
+	case 40: // FADDP and its kin of a scalar; FMAXV and its kin
+		if r.Intn(2) == 0 {
+			return 0x6e300800 | uint32(r.Intn(2))<<23 | pick(0x0c, 0x0f)<<12 | fr()<<5 | r.Uint32()&31
+		}
+		return 0x7e300800 | r.Uint32()&0x00c00000 | pick(0x0c, 0x0d, 0x0f)<<12 | fr()<<5 | r.Uint32()&31
 	case 29: // AdvSIMD three same of integers, element by element; of scalars
 		if r.Intn(2) == 0 {
 			return 0x5e200400 | r.Uint32()&0x20df03ff | pick(0x01, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x10, 0x11, 0x16)<<11
@@ -381,10 +415,13 @@ func anyALUWord(r *rand.Rand) uint32 {
 		case 3:
 			return 0x1e201000 | ty | r.Uint32()&0x1fe01f
 		}
-		return 0x1e204000 | ty | pick(1, 2, 3, 4, 5, 8, 9, 10, 11, 14, 15)<<15 | fr()<<5 | r.Uint32()&31
+		return 0x1e204000 | ty | pick(1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 14, 15)<<15 | fr()<<5 | r.Uint32()&31
 	case 28: // FCVT[NPMZ][SU], SCVTF, UCVTF
 		w := 0x1e200000 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<22 | r.Uint32()&31
 		if r.Intn(2) == 0 {
+			if r.Intn(4) == 0 {
+				return w | uint32(4+r.Intn(2))<<16 | fr()<<5 // FCVTAS, FCVTAU
+			}
 			return w | uint32(r.Intn(4))<<19 | uint32(r.Intn(2))<<16 | fr()<<5
 		}
 		return w | uint32(2+r.Intn(2))<<16 | r.Uint32()&31<<5
@@ -571,15 +608,22 @@ func randomImage(r *rand.Rand, words []uint32) []byte {
 	// V0 to V7 have numbers of single or double precision, and now and
 	// then FPCR is not the default and FPSR has flags.
 	for v := range 8 {
-		at := wtRegs + regV + 16*v
-		x := wtFloats[r.Intn(len(wtFloats))]
-		if r.Intn(4) == 0 {
-			x = math.Ldexp(float64(r.Intn(1<<20)-1<<19), r.Intn(40)-20)
-		}
-		if r.Intn(2) == 0 {
-			le.PutUint64(m.ram[at:], math.Float64bits(x))
-		} else {
-			le.PutUint32(m.ram[at:], math.Float32bits(float32(x)))
+		single := r.Intn(2) == 0
+		for e := range 4 {
+			at := wtRegs + regV + 16*v + 4*e
+			x := wtFloats[r.Intn(len(wtFloats))]
+			switch r.Intn(4) {
+			case 0:
+				x = math.Ldexp(float64(r.Intn(1<<20)-1<<19), r.Intn(40)-20)
+			case 1: // all 53 bits
+				x = (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(60)-30)
+			}
+			switch {
+			case single:
+				le.PutUint32(m.ram[at:], math.Float32bits(float32(x)))
+			case e%2 == 0:
+				le.PutUint64(m.ram[at:], math.Float64bits(x))
+			}
 		}
 	}
 	if r.Intn(8) == 0 {
@@ -646,12 +690,16 @@ func TestWasmRandomMemory(t *testing.T) {
 // translation runs, but for the numbers whose exceptions it leaves to the
 // interpreter.
 func TestWasmRandomFloat(t *testing.T) {
-	r := rand.New(rand.NewSource(5))
+	seed := int64(5)
+	if v, err := strconv.ParseInt(os.Getenv("WT_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	r := rand.New(rand.NewSource(seed))
 	total, interpreted := wtTotal, wtInterpreted
 	for n := range 3000 {
 		var words []uint32
 		for len(words) < 30 {
-			if w := anyALUWord(r); w>>24&0x5f == 0x1e && legal(w) {
+			if w := anyALUWord(r); (w>>24&0x5e == 0x1e || w>>25&7 == 7 && w>>24&0x1f != 0x1e && r.Intn(2) == 0) && legal(w) {
 				words = append(words, w)
 			}
 		}
@@ -661,6 +709,71 @@ func TestWasmRandomFloat(t *testing.T) {
 		}
 	}
 	t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
+}
+
+// TestWasmFusedMultiplyAdd runs FMADD and its kin, of vectors too, on
+// sums that nearly cancel: c is minus the rounded product a*b, moved a few
+// units in the last place, where the fused sum shows what the product
+// rounded off.
+func TestWasmFusedMultiplyAdd(t *testing.T) {
+	r := rand.New(rand.NewSource(8))
+	total, interpreted := wtTotal, wtInterpreted
+	defer func() {
+		t.Logf("%d instructions, %d of them translated", wtTotal-total, wtTotal-total-(wtInterpreted-interpreted))
+	}()
+	words := []uint32{
+		0x1f420020, // fmadd d0, d1, d2, d0
+		0x1f428044, // fmsub d4, d2, d2, d0 (another)
+		0x1f22a0a5, // fnmadd s5, s5, s2, s8
+		0x1f02a0c6, // fmsub s6, s6, s2, s8
+		0x4e62cc27, // fmla v7.2d, v1.2d, v2.2d
+		0x4ea2cd28, // fmls v8.4s, v9.4s, v2.4s
+	}
+	for n := range 2000 {
+		image := randomImage(r, words)
+		set := func(v, e int, single bool, x float64) {
+			at := wtRegs + regV + 16*v
+			if single {
+				le.PutUint32(image[at+4*e:], math.Float32bits(float32(x)))
+			} else {
+				le.PutUint64(image[at+8*e:], math.Float64bits(x))
+			}
+		}
+		for e := range 4 {
+			single := e >= 2 || n%2 == 1
+			k := e
+			if !single {
+				k = e % 2
+			}
+			a := (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(40)-20)
+			b := (2*r.Float64() - 1) * math.Ldexp(1, r.Intn(40)-20)
+			if single {
+				a, b = float64(float32(a)), float64(float32(b))
+			}
+			p := a * b
+			if single {
+				p = float64(float32(a) * float32(b))
+			}
+			ulp := math.Abs(p) * 0x1p-52
+			if single {
+				ulp = math.Abs(p) * 0x1p-23
+			}
+			c := -p + float64(r.Intn(9)-4)*ulp
+			for _, v := range []int{1, 9} {
+				set(v, k, single, a)
+			}
+			set(2, k, single, b)
+			for _, v := range []int{0, 7, 8} {
+				set(v, k, single, c)
+			}
+			set(5, k, single, a)
+			set(6, k, single, a)
+		}
+		compare(t, fmt.Sprintf("program %d", n), image, wtBudget)
+		if t.Failed() {
+			return
+		}
+	}
 }
 
 // TestWasmRandomVector runs programs of AdvSIMD, of vectors and scalars,

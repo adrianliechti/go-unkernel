@@ -112,7 +112,7 @@ func (t *wtr) vint(inst uint32) bool {
 	case inst>>24&1 != 0:
 		switch {
 		case inst>>10&1 == 0:
-			return t.vbyElem(inst, false)
+			return t.vbyElem(inst, false) || t.fpByElem(inst, false)
 		case inst>>23&1 != 0 || inst>>19&15 == 0:
 			return false
 		}
@@ -122,13 +122,13 @@ func (t *wtr) vint(inst uint32) bool {
 		case 0:
 			return t.vdiff(inst, false)
 		case 1, 3:
-			return t.vsame(inst) || t.vsameLanes(inst, false)
+			return t.vsame(inst) || t.vsameLanes(inst, false) || t.fpSame(inst, false)
 		case 2:
 			switch inst >> 17 & 15 {
 			case 0:
-				return t.vmisc(inst) || t.vmiscLanes(inst, false)
+				return t.vmisc(inst) || t.vmiscLanes(inst, false) || t.fpMisc(inst, false)
 			case 8:
-				return t.vacross(inst)
+				return t.vacross(inst) || t.fpReduce(inst)
 			}
 		}
 		return false
