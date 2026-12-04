@@ -321,7 +321,96 @@ func (a *xasm) alu() {
 	if w == 1 {
 		op8 = 1
 	}
-	switch r.Intn(26) {
+	switch r.Intn(33) {
+	case 26: // ROL, ROR, RCL, RCR by 1, CL or a constant
+		ext := r.Intn(4)
+		switch r.Intn(3) {
+		case 0:
+			a.rr(w, []byte{0xd1 - op8}, ext, a.dst())
+		case 1:
+			a.rr(w, []byte{0xd3 - op8}, ext, a.dst())
+		default:
+			a.rr(w, []byte{0xc1 - op8}, ext, a.dst())
+			a.b = append(a.b, byte(r.Intn(70)))
+		}
+	case 27: // SHLD, SHRD by a constant or CL
+		if w == 1 {
+			w = 8
+		}
+		code := []byte{0xa4, 0xa5, 0xac, 0xad}[r.Intn(4)]
+		a.rr(w, []byte{0x0f, code}, a.any(), a.dst())
+		if code&1 == 0 {
+			a.b = append(a.b, byte(r.Intn(70)))
+		}
+	case 28: // POPCNT, LZCNT, TZCNT; CLC, STC, CMC, LAHF, SAHF
+		if r.Intn(3) == 0 {
+			a.b = append(a.b, []byte{0xf8, 0xf9, 0xf5, 0x9f, 0x9e}[r.Intn(5)])
+			break
+		}
+		if w == 1 {
+			w = 4
+		}
+		if w == 2 {
+			a.b = append(a.b, 0x66)
+			w = 4
+		}
+		a.b = append(a.b, 0xf3)
+		a.rr(w, []byte{0x0f, []byte{0xb8, 0xbd, 0xbc}[r.Intn(3)]}, a.dst(), a.any())
+	case 29: // BMI1, BMI2
+		d, v, m := a.dst()&7, r.Intn(8), r.Intn(8)
+		W := byte(r.Intn(2)) << 7
+		vex := func(mm, pp byte, code byte, reg, vreg, rm int) {
+			a.b = append(a.b, 0xc4, 0xe0|mm, W|byte(^vreg&15)<<3|pp, code, 0xc0|byte(reg)<<3|byte(rm))
+		}
+		switch r.Intn(6) {
+		case 0:
+			vex(2, 0, 0xf2, d, v, m) // ANDN
+		case 1:
+			vex(2, 0, 0xf3, 1+r.Intn(3), d, m) // BLSR, BLSMSK, BLSI
+		case 2:
+			vex(2, byte(r.Intn(4)), 0xf7, d, v, m) // BEXTR, SHLX, SARX, SHRX
+		case 3:
+			vex(2, []byte{0, 2, 3}[r.Intn(3)], 0xf5, d, v, m) // BZHI, PEXT, PDEP
+		case 4:
+			e := a.dst() & 7
+			vex(2, 3, 0xf6, d, e, m) // MULX
+		default:
+			a.b = append(a.b, 0xc4, 0xe3, W|0x7b, 0xf0, 0xc0|byte(d)<<3|byte(m), byte(r.Intn(256))) // RORX
+		}
+	case 30: // CRC32
+		if r.Intn(2) == 0 {
+			a.b = append(a.b, 0xf2)
+			a.rr([]int{4, 8}[r.Intn(2)], []byte{0x0f, 0x38, 0xf0}, a.dst(), a.any())
+		} else {
+			if w == 2 {
+				a.b = append(a.b, 0x66)
+			}
+			a.b = append(a.b, 0xf2)
+			ww := w
+			if ww < 4 {
+				ww = 4
+			}
+			a.rr(ww, []byte{0x0f, 0x38, 0xf1}, a.dst(), a.any())
+		}
+	case 31, 32: // the string instructions, with or without REP, after what aims them
+		d1, d2 := byte(r.Intn(256)), byte(r.Intn(256))
+		a.b = append(a.b, 0x48, 0x8d, 0x73, d1, 0x48, 0x8d, 0x7b, d2, 0xb9)
+		a.b = le.AppendUint32(a.b, uint32(r.Intn(40)))
+		if r.Intn(5) == 0 {
+			a.b = append(a.b, 0xfd) // STD
+		}
+		switch r.Intn(3) {
+		case 0:
+			a.b = append(a.b, 0xf3)
+		case 1:
+			a.b = append(a.b, 0xf2)
+		}
+		if r.Intn(2) == 0 {
+			a.b = append(a.b, 0x66)
+		} else if r.Intn(2) == 0 {
+			a.b = append(a.b, 0x48)
+		}
+		a.b = append(a.b, []byte{0xa4, 0xa5, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xa6, 0xa7}[r.Intn(10)], 0xfc) // and CLD
 	case 23, 24: // packed integers of SSE2; their shifts and shuffles by a constant
 		x1, x2 := r.Intn(16), r.Intn(16)
 		rex := func() {
@@ -544,7 +633,31 @@ func (a *xasm) mem() {
 		op8 = 1
 	}
 	seg := r.Intn(8) == 0
-	switch r.Intn(9) {
+	switch r.Intn(10) {
+	case 9: // MOVBE, CMPXCHG16B, SHLD, ROL of memory
+		switch r.Intn(4) {
+		case 0:
+			if w == 1 {
+				w = 4
+			}
+			a.rm(w, []byte{0x0f, 0x38, 0xf0 + byte(r.Intn(2))}, a.dst(), seg)
+		case 1:
+			a.rm(8, []byte{0x0f, 0xc7}, 1, seg)
+		case 2:
+			if w == 1 {
+				w = 8
+			}
+			a.rm(w, []byte{0x0f, 0xa5}, a.any(), seg)
+		default:
+			if r.Intn(2) == 0 {
+				a.rm(w, []byte{0xd3 - op8}, r.Intn(4), seg)
+			} else {
+				if w == 1 {
+					w = 4
+				}
+				a.rm(w, []byte{0x0f, 0xa3 + byte(r.Intn(4))*8}, 12, seg) // BT and its kin, by R12
+			}
+		}
 	case 8: // XCHG, XADD, CMPXCHG with memory, locked or not; DIV of memory
 		switch r.Intn(4) {
 		case 0:

@@ -1003,6 +1003,25 @@ func (t *xwtr) one() (ok, end bool) {
 		}), false
 	case x.DIV, x.IDIV:
 		return t.div(op, a, n), false
+	case x.ROL, x.ROR, x.RCL, x.RCR:
+		return t.rotShift(op, a, nil, b, n), false
+	case x.SHLD, x.SHRD:
+		return t.rotShift(op, a, b, i.Args[2], n), false
+	case x.POPCNT, x.LZCNT, x.TZCNT:
+		return t.bitCount(op, a, b, n), false
+	case x.MOVBE:
+		return t.movbe(a, b, n), false
+	case x.CLC, x.STC, x.CMC, x.CLD, x.STD, x.LAHF, x.SAHF:
+		return t.flagOp(op), false
+	case opANDN, opBEXTR, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX:
+		return t.bmi(op), false
+	case x.CRC32:
+		return t.crc32(a, b), false
+	case x.CMPXCHG16B:
+		return t.cmpxchg16b(a), false
+	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.LODSB, x.LODSW, x.LODSD, x.LODSQ,
+		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ:
+		return t.stringOp(op), false
 	case x.XADD:
 		return t.xadd(a, b, n), false
 	case x.CMPXCHG:

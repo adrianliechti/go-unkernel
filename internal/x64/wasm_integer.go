@@ -4,6 +4,7 @@ import (
 	w "github.com/adrianliechti/roomette/internal/wasmgen"
 	"github.com/adrianliechti/roomette/internal/wasmjit"
 	x "golang.org/x/arch/x86/x86asm"
+	"math/bits"
 )
 
 // More of the integer instructions for the translator to WebAssembly
@@ -171,6 +172,11 @@ func (t *xwtr) bswap(a x.Arg) bool {
 		return false
 	}
 	_, n, _ := regInfo(r)
+	if n == 2 { // undefined, but as the interpreter has it
+		t.readReg(r)
+		c.LocalSet(t.t0)
+		return t.writeReg(r, func() { t.byteSwap(t.t0, 2) })
+	}
 	if n != 4 && n != 8 {
 		return false
 	}
@@ -336,14 +342,17 @@ func (t *xwtr) mul1(op x.Op, a x.Arg, n int) bool {
 // with a constant bit: CF is the bit.
 func (t *xwtr) bitTest(op x.Op, a, b x.Arg, n int) bool {
 	c := &t.c
-	if _, mem := a.(x.Mem); mem {
-		if _, imm := b.(x.Imm); !imm {
-			return false
-		}
-	}
 	access := wasmjit.Modify
 	if op == x.BT {
 		access = wasmjit.Load
+	}
+	if m, mem := a.(x.Mem); mem {
+		if r, isReg := b.(x.Reg); isReg {
+			return t.bitTestMem(op, m, r, n, access)
+		}
+		if _, imm := b.(x.Imm); !imm {
+			return false
+		}
 	}
 	dst, ok := t.operand(a, n, access)
 	if !ok {
@@ -673,5 +682,65 @@ func (t *xwtr) cmpxchg(a, b x.Arg, n int) bool {
 	c.Else()
 	t.writeReg(acc(n), func() { c.LocalGet(t.fb) })
 	c.End()
+	return true
+}
+
+// bitTestMem translates BT, BTS, BTR and BTC of memory by a register: the
+// bit may be in an operand before or after the one the address names.
+func (t *xwtr) bitTestMem(op x.Op, m x.Mem, r x.Reg, n int, access int) bool {
+	c := &t.c
+	if _, rn, _ := regInfo(r); rn != n {
+		return false
+	}
+	t.materialize()
+	bit := t.t1
+	if !t.readReg(r) {
+		return false
+	}
+	t.sext(n)
+	c.LocalSet(bit)
+	if !t.address(m, true) {
+		return false
+	}
+	c.LocalGet(bit)
+	c.I64Const(int64(bits.TrailingZeros(uint(8 * n))))
+	c.Op(w.I64ShrS)
+	c.I64Const(int64(n))
+	c.Op(w.I64Mul, w.I64Add)
+	t.lookup(n, access)
+	c.LocalGet(bit)
+	c.I64Const(int64(8*n - 1))
+	c.Op(w.I64And)
+	c.LocalSet(bit)
+	t.loadH(n)
+	c.LocalSet(t.t0)
+	c.LocalGet(t.fl)
+	c.I64Const(bitsOf(^cf))
+	c.Op(w.I64And)
+	c.LocalGet(t.t0)
+	c.LocalGet(bit)
+	c.Op(w.I64ShrU)
+	c.I64Const(1)
+	c.Op(w.I64And, w.I64Or)
+	c.LocalSet(t.fl)
+	t.fdirty = true
+	if op == x.BT {
+		return true
+	}
+	t.storeH(n, func() {
+		c.LocalGet(t.t0)
+		c.I64Const(1)
+		c.LocalGet(bit)
+		c.Op(w.I64Shl)
+		switch op {
+		case x.BTS:
+			c.Op(w.I64Or)
+		case x.BTR:
+			c.I64Const(-1)
+			c.Op(w.I64Xor, w.I64And)
+		case x.BTC:
+			c.Op(w.I64Xor)
+		}
+	})
 	return true
 }

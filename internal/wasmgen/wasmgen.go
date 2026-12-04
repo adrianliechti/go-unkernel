@@ -479,6 +479,10 @@ const (
 // stack.
 func (c *Code) MemoryFill(mem uint32) { c.b = append(c.b, 0xfc); c.u32(11); c.u32(mem) }
 
+// MemoryCopy copies within or between memories: destination, source and
+// length are on the stack.
+func (c *Code) MemoryCopy(dst, src uint32) { c.b = append(c.b, 0xfc); c.u32(10); c.u32(dst); c.u32(src) }
+
 // MemorySize pushes the size of memory mem in pages.
 func (c *Code) MemorySize(mem uint32) { c.b = append(c.b, 0x3f); c.u32(mem) }
 
