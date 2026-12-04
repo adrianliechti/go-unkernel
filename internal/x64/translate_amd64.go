@@ -513,6 +513,11 @@ func (t *translator) same(p *parsed) {
 // field, unless that is part of the opcode, and rm for what the guest's
 // ModRM, SIB and displacement say.
 func (t *translator) encode(p *parsed, reg uint8, rm opnd) {
+	if p.lock && rm.mem && t.e.c.shared {
+		// With other CPUs on the guest's memory. With none, the
+		// instruction is one step as it is, and faster.
+		t.raw(0xf0)
+	}
 	if p.opsize {
 		t.raw(0x66)
 	}

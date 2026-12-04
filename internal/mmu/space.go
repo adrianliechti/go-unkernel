@@ -16,6 +16,7 @@ type Space struct {
 	Tables
 	tlb    [256]line
 	stored []func(ppn uint64, page []byte)
+	alone  func(f func())
 }
 
 // A line is a guest page that the page tables allow some accesses to.

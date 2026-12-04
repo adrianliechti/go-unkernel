@@ -2077,6 +2077,11 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 			return false, false
 		}
 	}
+	if t.e.c.shared && Atomic(i) {
+		// Among several CPUs it is the interpreter's, which has the
+		// host's atomic accesses for it.
+		return false, false
+	}
 	dst, src := i.Args[0], i.Args[1]
 	n := widthOf(i, dst)
 	switch i.Op {

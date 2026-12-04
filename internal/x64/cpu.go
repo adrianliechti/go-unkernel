@@ -9,6 +9,7 @@ package x64
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/adrianliechti/roomette/internal/mmu"
 	"unsafe"
 
 	x "golang.org/x/arch/x86/x86asm"
@@ -56,6 +57,10 @@ type Memory interface {
 type decoded struct {
 	raw  [15]byte
 	inst x.Inst
+	// atomic says that the processor runs the instruction as one step
+	// among several processors: it has the LOCK prefix, or exchanges a
+	// register with memory.
+	atomic bool
 }
 
 type CPU struct {
@@ -84,9 +89,110 @@ type CPU struct {
 	// What Watch names.
 	foreign func(page []byte) bool
 	noted   func(page []byte)
+	// shared says that the guest has other CPUs, which run on its memory
+	// at the same time (Share), and lock is what an atomic instruction
+	// that runs then reads and writes of memory.
+	shared bool
+	lock   locked
 }
 
-func New(ram []byte, mem Memory) *CPU { return &CPU{ram: ram, mem: mem, isa: SupportedISA} }
+// Share says that other CPUs of the guest run on its memory while this one
+// does: the instructions that a processor runs as one step among several
+// are then translated to the host's atomic ones, and run by the
+// interpreter in one step too. It is for a CPU without blocks yet.
+func (c *CPU) Share() { c.shared = true }
+
+// locked is the memory operand of an instruction that runs as one step
+// among the guest's CPUs. The interpreter runs the instruction on what the
+// operand has, keeps what it would store, and then stores that if the
+// operand still has the same: if not, it runs the instruction again.
+type locked struct {
+	on       bool
+	at       *byte // where the host has the operand: set by the instruction's first read
+	va       uint64
+	n        int
+	old, new uint64
+	wrote    bool
+	// apart says that the host has no atomic access for the operand: it is
+	// misaligned or in two pages. The instruction then runs while no other
+	// CPU of the guest does.
+	apart bool
+}
+
+// operand is transfer for the instruction that runs as one step: it says
+// whether it took care of the transfer, and then what transfer returns.
+func (c *CPU) operand(va uint64, buf []byte, write bool) (done, ok bool) {
+	l, n := &c.lock, len(buf)
+	switch {
+	case l.apart:
+		// Nothing is stored yet: the instruction runs again.
+		return write, true
+	case l.at == nil && !write:
+		// The instruction writes what it reads first, whatever it finds.
+		p := c.page(va, 1)
+		if p == nil {
+			return true, false
+		}
+		if p = p[va&4095:]; len(p) < n || !mmu.Aligned(&p[0], n) {
+			l.apart = true
+			return false, false
+		}
+		l.at, l.va, l.n, l.old = &p[0], va, n, mmu.Load(&p[0], n)
+	case l.at == nil || va != l.va || n != l.n:
+		return false, false
+	case write:
+		var b [8]byte
+		copy(b[:], buf)
+		l.new, l.wrote = le.Uint64(b[:]), true
+		return true, true
+	}
+	var b [8]byte
+	le.PutUint64(b[:], l.old)
+	copy(buf, b[:n])
+	return true, true
+}
+
+// stepAtomic is step for an instruction that the guest's other CPUs see
+// one step of.
+func (c *CPU) stepAtomic() bool {
+	alone := func() (ok bool) {
+		run := func() { ok = c.step() }
+		if a, has := c.mem.(interface{ Alone(func()) }); has {
+			a.Alone(run)
+		} else {
+			run()
+		}
+		return ok
+	}
+	if c.inst.Op == x.CMPXCHG16B {
+		return alone() // sixteen bytes, which it reads and writes where they are
+	}
+	gpr, flags := c.r.gpr, c.r.flags
+	for {
+		c.lock = locked{on: true}
+		ok := c.step()
+		l := c.lock
+		c.lock.on = false
+		switch {
+		case !ok || c.event != running:
+			return ok
+		case l.apart:
+			c.r.gpr, c.r.flags = gpr, flags
+			return alone()
+		case !l.wrote || mmu.CompareAndSwap(l.at, l.n, l.old, l.new):
+			return true
+		}
+		c.r.gpr, c.r.flags = gpr, flags
+	}
+}
+
+func New(ram []byte, mem Memory) *CPU {
+	return &CPU{ram: ram, mem: mem, isa: SupportedISA, shared: shareAll}
+}
+
+// shareAll makes every CPU one of several (Share): the tests set it, to
+// run all of them that way too.
+var shareAll bool
 
 // ISA is the mask of the guest's features, as SetISA left it.
 func (c *CPU) ISA() uint64 { return c.isa }
@@ -242,7 +348,11 @@ func (c *CPU) Run(cpu, frame uint64) uint64 {
 		}
 		c.inst = &d.inst
 		c.next = c.r.rip + uint64(d.inst.Len)
-		if (c.r.compat != 0 || !c.step()) && c.event == running {
+		step := c.step
+		if d.atomic && c.shared {
+			step = c.stepAtomic
+		}
+		if (c.r.compat != 0 || !step()) && c.event == running {
 			c.event, c.addr = illegal, c.r.rip
 			for i, b := range d.raw[:min(8, d.inst.Len)] {
 				c.detail |= uint64(b) << (8 * i)
@@ -334,8 +444,29 @@ func (c *CPU) fetch() *decoded {
 		}
 	}
 	d.inst = inst
+	d.atomic = Atomic(&inst)
 	copy(d.raw[:], data[:inst.Len])
 	return d
+}
+
+// Atomic reports whether the processor runs an instruction as one step
+// among several processors: one with the LOCK prefix, or one that exchanges
+// a register with memory.
+func Atomic(inst *x.Inst) bool {
+	for _, p := range inst.Prefix {
+		if p == 0 {
+			break
+		}
+		if byte(p) == 0xf0 && p&x.PrefixIgnored == 0 {
+			return true
+		}
+	}
+	if inst.Op == x.XCHG {
+		_, a := inst.Args[0].(x.Mem)
+		_, b := inst.Args[1].(x.Mem)
+		return a || b
+	}
+	return false
 }
 
 // DecodeBytes is decode for a translator, which decodes far more code than
@@ -501,6 +632,11 @@ func decodeChecked(b []byte) (inst x.Inst, err error) {
 
 // Preflight both pages before exposing any part of a store.
 func (c *CPU) transfer(va uint64, buf []byte, write bool) bool {
+	if c.lock.on {
+		if done, ok := c.operand(va, buf, write); done {
+			return ok
+		}
+	}
 	var access uint32
 	if write {
 		access = 1

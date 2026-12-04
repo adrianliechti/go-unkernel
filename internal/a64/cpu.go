@@ -46,6 +46,10 @@ type Interpreter struct {
 	// monitor is the exclusive monitor without an Engine: ExclKey of the
 	// last load exclusive, or noPage.
 	monitor uint64
+	seen    [2]uint64 // and what that load read
+	// shared says that the guest has other CPUs, which run on its memory
+	// at the same time (Share).
+	shared  bool
 	foreign func(page []byte) bool
 	// stop, if set, is asked at each branch taken whether Run should stop
 	// at its target.
@@ -62,8 +66,15 @@ type Interpreter struct {
 	acc   uint32 // and its access
 }
 
+// shareAll makes every interpreter and its engine one of several CPUs
+// (Share): the tests set it, to run all of them that way too.
+var shareAll bool
+
 func NewInterpreter(ram []byte, fast *Engine) *Interpreter {
 	s := &Interpreter{mem: mmu.NewSpace(ram), fast: fast, isa: SupportedISA, monitor: noPage}
+	if shareAll {
+		s.Share()
+	}
 	s.mem.OnStore(s.stored)
 	return s
 }
@@ -151,6 +162,23 @@ func (s *Interpreter) exclusive() *uint64 {
 		return &s.fast.st.pre[slotExcl]
 	}
 	return &s.monitor
+}
+
+// was is what the last load exclusive read, where the monitor is.
+func (s *Interpreter) was() *[2]uint64 {
+	if s.fast != nil {
+		return (*[2]uint64)(unsafe.Pointer(&s.fast.st.pre[slotExclWas]))
+	}
+	return &s.seen
+}
+
+// Share says that other CPUs of the guest run on its memory at the same
+// time as this one, whose translator is to know as well: see Engine.Share.
+func (s *Interpreter) Share() {
+	s.shared = true
+	if s.fast != nil {
+		s.fast.Share()
+	}
 }
 
 // Flush forgets the mappings in [start, end), or all of them if end is 0.

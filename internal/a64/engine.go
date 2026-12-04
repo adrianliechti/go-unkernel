@@ -52,18 +52,22 @@ var Available = sync.OnceValue(func() bool {
 // Slots of state.pre. Slot s is 8*(32-s) bytes below state.tlb, where
 // translated code has its pointer to the state.
 const (
-	slotBudget = 31 // instructions left, signed: while code runs, in a register
-	slotTPIDR  = 30
-	slotInfo   = 13 // which exit was taken
-	slotAux    = 21 // the guest pc an exit continues at
-	slotHostLR = 20
-	slotRegs   = 19 // host address of the task's struct kw_regs
-	slotResume = 18 // host address the entry stub jumps to
-	slotFPCR   = 17 // the host's FPCR while guest code runs
-	slotExcl   = 16 // the exclusive monitor: address and size, or all ones
-	slotFlags  = 15 // amd64: the guest's flags as LAHF and SETO leave them
-	slotIRQ    = 12 // host address of the pending-interrupt word (or a constant zero)
-	slotPage   = 14 // the guest address of the page whose code is running
+	slotBudget   = 31 // instructions left, signed: while code runs, in a register
+	slotTPIDR    = 30
+	slotInfo     = 13 // which exit was taken
+	slotAux      = 21 // the guest pc an exit continues at
+	slotHostLR   = 20
+	slotRegs     = 19 // host address of the task's struct kw_regs
+	slotResume   = 18 // host address the entry stub jumps to
+	slotFPCR     = 17 // the host's FPCR while guest code runs
+	slotExcl     = 16 // the exclusive monitor: address and size, or all ones
+	slotExclWas  = 10 // what the load exclusive read, and for a pair of 16 bytes
+	slotExclWas2 = 11 // the second half of it
+	slotFlags    = 15 // amd64: the guest's flags as LAHF and SETO leave them
+	slotSpare    = 9  // arm64: where a host register is while a store exclusive needs it
+	slotSpare2   = 8
+	slotIRQ      = 12 // host address of the pending-interrupt word (or a constant zero)
+	slotPage     = 14 // the guest address of the page whose code is running
 )
 
 func slotOff(slot int) int64 { return -8 * int64(32-slot) }
@@ -313,6 +317,9 @@ type Engine struct {
 	// noted hears of each page that the engine starts to keep code from,
 	// and said of each that the guest says has new code (Watch).
 	noted, said func(page []byte)
+	// shared says that other CPUs of the guest run on its memory at the
+	// same time (Share).
+	shared bool
 
 	Stats Stats
 	Timed bool // measure the durations of Stats, which itself takes time
@@ -329,6 +336,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e.shared = shareAll
 	e.Stats.Steps = map[uint32]uint64{}
 	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
@@ -514,6 +522,12 @@ func (e *Engine) shut(at uint64) {
 // them keeps code from takes no store of another's translated code that
 // the one does not hear of. Watch, Stored and Shut are what the engines'
 // owner connects them with, besides the function that SetForeign names.
+
+// Share says that other CPUs of the guest run on its memory while this
+// engine's code does: the guest's atomic instructions are then translated
+// to the host's, and what orders the guest's accesses to what orders the
+// host's. It is for an engine without blocks yet.
+func (e *Engine) Share() { e.shared = true }
 
 // Watch names the function that hears of each page which the engine starts
 // to keep code from, and the one that hears of each page which the guest
