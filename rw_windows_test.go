@@ -3,7 +3,6 @@ package roomette
 import (
 	"bytes"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -34,15 +33,10 @@ func TestPunchHoleSparse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sparse error
+	markSparse(f)
 	var info windows.ByHandleFileInformation
-	c.Control(func(fd uintptr) {
-		var returned uint32
-		set := byte(1) // FILE_SET_SPARSE_BUFFER
-		if sparse = windows.DeviceIoControl(windows.Handle(fd), windows.FSCTL_SET_SPARSE, (*byte)(unsafe.Pointer(&set)), 1, nil, 0, &returned, nil); sparse == nil {
-			sparse = windows.GetFileInformationByHandle(windows.Handle(fd), &info)
-		}
-	})
+	var sparse error
+	c.Control(func(fd uintptr) { sparse = windows.GetFileInformationByHandle(windows.Handle(fd), &info) })
 	if sparse != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_SPARSE_FILE == 0 {
 		t.Skipf("the file system keeps no sparse files: %v", sparse)
 	}

@@ -487,7 +487,13 @@ func (m *machine) reap() uint64 {
 	return f.at
 }
 
-// Seed writes the nonzero blocks in the kernel's compressed KWSPARS1 template.
+// Seed makes f the data disk of the kernel's compressed KWSPARS1 template:
+// what f held is gone, f is as long as the template's disk, or as it was if
+// that is longer, and only the template's nonzero blocks are written. f is
+// then a sparse file, which takes no space but for those blocks and what
+// the guest writes later, and gives back what the guest discards. On
+// Windows, where a file is sparse only once it is marked so, Seed marks it
+// where the file system has sparse files.
 func Seed(f *os.File, template []byte) error {
 	z, err := gzip.NewReader(bytes.NewReader(template))
 	if err != nil {
@@ -506,8 +512,22 @@ func Seed(f *os.File, template []byte) error {
 	if block < 512 || block > 1<<20 || block&(block-1) != 0 || n > 1<<20 {
 		return fmt.Errorf("invalid data disk geometry")
 	}
+	if size > math.MaxInt64 {
+		return fmt.Errorf("invalid data disk size %d", size)
+	}
 	indices := make([]uint64, n)
 	if err = binary.Read(z, binary.LittleEndian, indices); err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err = f.Truncate(0); err != nil {
+		return err
+	}
+	markSparse(f)
+	if err = f.Truncate(max(st.Size(), int64(size))); err != nil {
 		return err
 	}
 	b := make([]byte, block)

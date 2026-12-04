@@ -168,11 +168,8 @@ func dataDisk(dir string) (string, error) {
 		return "", err
 	}
 	return path, createFile(path, func(f *os.File) error {
-		// Windows allocates the full size unless the file is first marked
-		// sparse with FSCTL_SET_SPARSE.
-		if err := f.Truncate(4 << 30); err != nil {
-			return err
-		}
+		// Seed makes the file the template's 4 GiB disk, a sparse file
+		// on Windows too.
 		return roomette.Seed(f, template)
 	})
 }

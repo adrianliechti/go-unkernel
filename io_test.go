@@ -432,3 +432,48 @@ exec $B poweroff -f
 		}
 	}
 }
+
+// Seed makes a file the template's disk whatever the file held, and keeps
+// a file that was longer as long.
+func TestSeedReplacesFile(t *testing.T) {
+	template, err := DataDiskTemplate(Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(old []byte, size int64) *os.File {
+		f := tempDisk(t, old)
+		if size > 0 {
+			if err := f.Truncate(size); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := Seed(f, template); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	head := func(f *os.File) []byte {
+		b := make([]byte, 8<<20)
+		if _, err := f.ReadAt(b, 0); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	size := func(f *os.File) int64 {
+		st, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	empty, junk := seed(nil, 0), seed(bytes.Repeat([]byte{0xa5}, 8<<20), 0)
+	if size(empty) != 4<<30 || size(junk) != 4<<30 {
+		t.Fatalf("seeded disks of %d and %d bytes", size(empty), size(junk))
+	}
+	if !bytes.Equal(head(empty), head(junk)) {
+		t.Fatal("Seed left some of what the file held")
+	}
+	if long := seed(nil, 6<<30); size(long) != 6<<30 {
+		t.Fatalf("a file of 6 GiB is %d bytes after Seed", size(long))
+	}
+}

@@ -182,8 +182,12 @@ func disk(path string, size int64, template []byte) (roomette.Disk, error) {
 	if err != nil {
 		return roomette.Disk{}, err
 	}
-	if err = f.Truncate(size); err == nil && template != nil {
+	// Seed first, which makes the file sparse on Windows too.
+	if template != nil {
 		err = roomette.Seed(f, template)
+	}
+	if err == nil {
+		err = f.Truncate(size)
 	}
 	if err != nil {
 		f.Close()

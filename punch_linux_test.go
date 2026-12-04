@@ -88,3 +88,23 @@ func TestGuestTrimFreesHostSpace(t *testing.T) {
 		}
 	}
 }
+
+// A seeded data disk takes the space of the template's blocks, not of
+// what the file held.
+func TestSeedIsSparse(t *testing.T) {
+	template, err := DataDiskTemplate(Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := tempDisk(t, bytes.Repeat([]byte{1}, 64<<20))
+	if err := Seed(f, template); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	if allocated := st.Blocks * 512; allocated > 8<<20 {
+		t.Fatalf("a seeded disk takes %d MiB", allocated>>20)
+	}
+}

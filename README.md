@@ -124,7 +124,7 @@ The network stack logs through logrus at info level. Call `logrus.SetLevel(logru
 
 The Debian example uses the `debian.erofs` image that [mola](https://github.com/adrianliechti/mola) builds ([examples/debian/main.go](examples/debian/main.go)). It downloads the image from mola's main branch on first use and attaches it read-only as the first disk.
 
-The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` writes it to a sparse file of at least 4 GiB. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
+The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskTemplate(kernel)` extracts it, and `Seed` makes a file that disk: a sparse file of 4 GiB, or as long as the file was if that is longer, which on Windows `Seed` marks sparse. With that disk attached, changes to the Debian root survive a reboot. Only one guest may use a data disk at a time.
 
 `Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote survives the guest and the process in every mode.
 
@@ -136,7 +136,7 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 `SyncOrdered` only differs on macOS, where a full flush makes the drive empty its cache and is much slower. Other hosts treat it as `SyncFull`.
 
-A writable disk takes discards (TRIM) and write-zeroes. The space the guest frees goes back to the host where the host's file system can free part of a file: ext4, XFS, Btrfs and APFS can, and on Windows a sparse file can. The kernel's `/init` mounts the data disk with `discard`, so the blocks of a deleted file are freed at once, and `fstrim` frees what was deleted before. A data disk can therefore be far larger than what it holds.
+A writable disk takes discards (TRIM) and write-zeroes. The space the guest frees goes back to the host where the host's file system can free part of a file: ext4, XFS, Btrfs and APFS can, and on Windows NTFS and ReFS can for a sparse file, as `Seed` makes a data disk. The kernel's `/init` mounts the data disk with `discard`, so the blocks of a deleted file are freed at once, and `fstrim` frees what was deleted before. A data disk can therefore be far larger than what it holds.
 
 Each disk has a thread of its own for reads and writes of more than 64 KiB and for discards, and the guest goes on while it works: read-ahead and write-back overlap with the guest's code. A smaller read or write, or a flush, which the guest usually waits on, is served at once on the guest CPU that asks for it; with several CPUs, each submits its own requests. A request reaches the host's file in one call where the host has vectored I/O (Linux and macOS), and on Windows in one positioned `ReadFile` or `WriteFile` a segment, without the lock and seeks of `os.File.ReadAt`. A flush writes the data and what it takes to find it again, but not the file's times: `fdatasync` on Linux, `NtFlushBuffersFileEx` on Windows where the file system takes it.
 
