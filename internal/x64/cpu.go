@@ -100,7 +100,7 @@ const frameBytes = 992
 // gives back what it did not use, and to before the instruction at a pc
 // that stop accepts. If the CPU's memory is a copy of the kernel's, touch
 // makes parts of it current (mmu.Mirror's Touch).
-func (c *CPU) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, touch func(off, n uint64, write bool)) int {
+func (c *CPU) Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, touch func(off, n uint64, write bool)) int {
 	if touch != nil {
 		touch(uint64(cpu), 64, true)
 		touch(uint64(regs), frameBytes, true)
@@ -172,12 +172,12 @@ func (c *CPU) SetISA(mask uint64) uint64 {
 	return c.isa
 }
 
-func (c *CPU) frame(at uint32) *registers {
-	b := c.ram[uint64(at):][:unsafe.Sizeof(registers{})]
+func (c *CPU) frame(at uint64) *registers {
+	b := c.ram[at:][:unsafe.Sizeof(registers{})]
 	return (*registers)(unsafe.Pointer(&b[0]))
 }
 
-func (c *CPU) Run(cpu, frame uint32) uint64 {
+func (c *CPU) Run(cpu, frame uint64) uint64 {
 	b := c.ram[uint64(cpu):][:64]
 	c.r = c.frame(frame)
 	base, pgd := le.Uint64(b), le.Uint64(b[8:])

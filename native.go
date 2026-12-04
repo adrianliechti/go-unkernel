@@ -75,12 +75,12 @@ func (n *native) close() {
 	}
 }
 
-func (n *native) runX64(cpu, regs uint32) uint64 {
+func (n *native) runX64(cpu, regs uint64) uint64 {
 	if !n.timed {
 		return n.x86.Run(cpu, regs)
 	}
 	start := time.Now()
-	b := n.ram[uint64(cpu)+24:]
+	b := n.ram[cpu+24:]
 	budget := binary.LittleEndian.Uint64(b)
 	before := n.x86.NativeInstructions
 	ev := n.x86.Run(cpu, regs)
@@ -125,12 +125,12 @@ func (n *native) setISA(mask uint64) uint64 {
 	return mask
 }
 
-func (n *native) run(cpu, regs uint32) uint64 {
+func (n *native) run(cpu, regs uint64) uint64 {
 	if n.timed {
 		start := time.Now()
 		defer func() { n.guest += time.Since(start) }()
 	}
-	c := n.ram[uint64(cpu):][:64]
+	c := n.ram[cpu:][:64]
 	budget := func() uint64 { return binary.LittleEndian.Uint64(c[24:]) }
 	irq := binary.LittleEndian.Uint64(c[16:])
 	for {

@@ -60,11 +60,12 @@ RUN --network=none sh datadisk.sh
 
 FROM tools AS bundle
 WORKDIR /build
-COPY --from=kernel /build/vmlinux.wasm .
+COPY --from=kernel /build/vmlinux.wasm /build/vmlinux32.wasm ./
 COPY --from=boot /build/base.cpio .
 COPY --from=disk /build/datadisk.gz .
 COPY bundle.mjs verify.mjs ./
-RUN --network=none node bundle.mjs && node verify.mjs roomette.wasm
+RUN --network=none node bundle.mjs vmlinux.wasm roomette.wasm && node verify.mjs roomette.wasm 64 && \
+    node bundle.mjs vmlinux32.wasm roomette32.wasm && node verify.mjs roomette32.wasm 32
 
 FROM scratch AS artifact
-COPY --from=bundle /build/roomette.wasm /
+COPY --from=bundle /build/roomette.wasm /build/roomette32.wasm /

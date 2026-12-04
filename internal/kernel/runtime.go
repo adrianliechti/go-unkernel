@@ -25,8 +25,9 @@ type HostFunc func(t *Task, args []uint64) bool
 type Options struct {
 	// Memory is the module's memory, at least as large as the module
 	// asks for and a whole number of pages. Compiled code does not check
-	// its accesses: the 8 GiB from the start of Memory on must be the
-	// instance's, so that a wrong one faults.
+	// its accesses: as much address space from the start of Memory on as
+	// Module.Reserve says must be the instance's, so that a wrong one
+	// faults.
 	Memory []byte
 	// Import returns the host's function for an import, or nil.
 	Import func(module, name string, ft FuncType) HostFunc
@@ -102,6 +103,9 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, errors.New("kernel: a module with shared memory")
 	}
 	mode := modeOf(m, uint64(len(o.Memory)))
+	if uint64(len(o.Memory)) > m.MaxMemory() {
+		return nil, errors.New("kernel: memory larger than the module addresses")
+	}
 	if mode.wide && uint64(cap(o.Memory)) < mode.reserve() {
 		return nil, fmt.Errorf("kernel: memory of %d bytes needs %d bytes of reserved address range", len(o.Memory), mode.reserve())
 	}

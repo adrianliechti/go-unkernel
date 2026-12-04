@@ -75,7 +75,7 @@ func (s *Interpreter) ISA() uint64 { return s.isa }
 // does not take: it stops before the instruction at a pc that stop accepts,
 // and the monitor of the exclusives is the translator's, which the
 // interpreter takes and gives back.
-func (s *Interpreter) Interpret(cpu, regs uint32, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
+func (s *Interpreter) Interpret(cpu, regs, limit uint64, stop func(pc uint64) bool, monitor *uint64) int {
 	s.monitor, s.stop = *monitor, stop
 	ev := s.Run(cpu, regs, limit)
 	*monitor, s.stop = s.monitor, nil
@@ -189,7 +189,7 @@ const (
 // struct kw_cpu is at cpu, until an event, or until it has retired limit
 // instructions (or the budget, if that is less). It keeps the budget and the
 // count, fills in the event and returns its kind.
-func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
+func (s *Interpreter) Run(cpu, frame, limit uint64) int {
 	ram := s.mem.RAM
 	if m := s.mem.Mirror; m != nil {
 		m.Touch(uint64(cpu), 64, true)

@@ -1,11 +1,11 @@
 # Building Roomette's Linux kernel
 
-`task roomette:build` builds `bundle/roomette.wasm` using Docker BuildKit. The build context is this directory. It contains the kernel port, boot sources and recipes. The existing Wasm, the Debian example disk and a separate unkernel checkout are outside that context.
+`task roomette:build` builds `bundle/roomette.wasm` and `bundle/roomette32.wasm` using Docker BuildKit. Both are the same kernel. The first keeps its 64-bit addresses, and the Go host gives it up to 16 GiB of memory, the most its module declares. The second has them lowered to 32 bits for the browser, where a WebAssembly engine checks every access to a memory with 64-bit addresses; it reaches 4 GiB. The build context is this directory. It contains the kernel port, boot sources and recipes. The existing Wasm, the Debian example disk and a separate unkernel checkout are outside that context.
 
 | Input | Where Roomette maintains it |
 | --- | --- |
 | Linux stable 7.3.7, based on `c75c928bb4af01748aa107d9fb254e7ac79c49a9` | The [Dockerfile](Dockerfile) fetches the pristine commit from kernel.org. [The Linux patch series](patches/linux/series) adds the Wasm architecture port, scheduling and memory changes, and guest devices. [roomette_defconfig](roomette_defconfig) selects the drivers. |
-| LLVM 22.1.8 | The [three linker patches](patches/llvm) provide the linker-script features used by Linux. Clang targets Wasm for the kernel and AArch64 for the boot utility. Binaryen 133 lowers the kernel's memory and table indices to 32 bits. |
+| LLVM 22.1.8 | The [three linker patches](patches/llvm) provide the linker-script features used by Linux. Clang targets Wasm for the kernel and AArch64 for the boot utility. Binaryen 133 optimizes the kernel and, for `roomette32.wasm`, lowers its memory and table indices to 32 bits. |
 | Guest CPU | [The ABI header](include/kw_emu.h) defines the kernel register and event frames. [The C adapter](cpu.c) calls the Go host. Linux Kbuild names the archive input `KWEMU`. Roomette links `libcpu.a` there. |
 | Boot filesystem and writable disk | [The initramfs recipe](guest/initramfs.sh) installs BusyBox, the ARM64 `kwbox` utility, and [the boot scripts](guest/base). [The disk recipe](datadisk.sh) creates a checked, reproducible ext4 template. [The bundle writer](bundle.mjs) appends both to the linked Wasm. |
 
@@ -22,7 +22,7 @@ docker buildx build --no-cache-filter linker,kernel,boot,disk,bundle \
   --output type=local,dest=./out tools/kernel
 ```
 
-Run `go test -count=1 ./...` against the embedded result. For application checks, set [Timmy](https://github.com/adrianliechti/timmy)'s `ROOMETTE_KERNEL` to the absolute path to the freshly built `roomette.wasm`. The release checks cover guest boot, disk reads and writes, networking, PostgreSQL accepting connections, and single-node Elasticsearch returning green cluster health on arm64 and amd64 hosts.
+Run `go test -count=1 ./...` against the embedded result. For application checks, set [Timmy](https://github.com/adrianliechti/timmy)'s `ROOMETTE_KERNEL` to the absolute path to the freshly built `roomette.wasm`. `ROOMETTE_FILL_MEMORY=1 go test -run TestGuestMemoryAbove4GiB .` fills 5 GiB of a 6 GiB guest, which takes that much host memory. The release checks cover guest boot, disk reads and writes, networking, PostgreSQL accepting connections, and single-node Elasticsearch returning green cluster health on arm64 and amd64 hosts.
 
 ## Port history
 

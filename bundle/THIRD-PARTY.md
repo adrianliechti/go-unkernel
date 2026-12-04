@@ -10,7 +10,7 @@ The host's own code is MIT, the AArch64 interpreter and the x86-64 segment descr
 
 - **Go modules** keep their own licenses: [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock) and [gVisor](https://github.com/google/gvisor) (Apache-2.0), the `golang.org/x` modules (BSD-3-Clause), [logrus](https://github.com/sirupsen/logrus) (MIT) and the rest listed in [go.mod](../go.mod).
 
-## The kernel bundle (`roomette.wasm`)
+## The kernel bundles (`roomette.wasm`, `roomette32.wasm`)
 
 The GPL parts below are under [GPL version 2](LICENSE), or a later version where their header allows it.
 

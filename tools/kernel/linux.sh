@@ -46,4 +46,9 @@ awk '
 "${kbuild[@]}" -j"$(nproc)" vmlinux
 # Kbuild extracts .modinfo from the linked Wasm before it strips the image.
 grep -qx 'kernel/fs/ext4/ext4.ko' "$out/modules.builtin"
-/opt/binaryen/bin/wasm-opt "$out/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o /build/vmlinux.wasm
+# The kernel addresses its memory and its table with 64 bits. The Go host
+# compiles it as it is. A WebAssembly engine checks every access to such a
+# memory, so the browser's kernel has the addresses lowered to 32 bits, and
+# with them at most 4 GiB of memory. Either lowering alone lowers both.
+/opt/binaryen/bin/wasm-opt "$out/vmlinux" -g -O2 -o /build/vmlinux.wasm
+/opt/binaryen/bin/wasm-opt "$out/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o /build/vmlinux32.wasm

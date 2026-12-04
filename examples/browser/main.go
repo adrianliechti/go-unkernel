@@ -38,10 +38,10 @@ var web embed.FS
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "address to serve the page at")
-	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, roomette.MaxMemory>>20))
+	memory := flag.Int64("memory", 0, fmt.Sprintf("guest memory in MiB, from %d to %d, for a page address without ?mem= (0: the page's 256)", roomette.MinMemory>>20, roomette.Max32Memory>>20))
 	flag.Parse()
-	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > roomette.MaxMemory>>20) {
-		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, roomette.MaxMemory>>20)
+	if *memory != 0 && (*memory < roomette.MinMemory>>20 || *memory > roomette.Max32Memory>>20) {
+		log.Fatalf("memory of %d MiB: it must be from %d to %d", *memory, roomette.MinMemory>>20, roomette.Max32Memory>>20)
 	}
 	files, err := build()
 	if err != nil {
@@ -101,5 +101,5 @@ func build() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle}, nil
+	return map[string][]byte{"cpu.wasm": cpu, "wasm_exec.js": loader, "roomette.wasm": roomette.Bundle32}, nil
 }

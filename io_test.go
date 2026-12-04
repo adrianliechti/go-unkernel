@@ -127,7 +127,7 @@ func TestPollClockAtAddressZero(t *testing.T) {
 	m.mem.WriteUint64Le(48, 5678)
 	const event, count = 96, 128
 	for _, tc := range []struct {
-		n    uint32
+		n    uint64
 		want uint64
 	}{{2, 5678}, {1, 1234}} {
 		if tc.n == 1 {

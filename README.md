@@ -58,12 +58,12 @@ hello from Linux 7.3.7+ aarch64
 
 | Field | Purpose |
 | --- | --- |
-| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. |
+| `Kernel` | The kernel to boot. `Bundle` is the embedded release, and `KernelBytes(path)` loads another build. `Bundle32` is the same kernel with 32-bit addresses, which a browser's WebAssembly engine runs faster; it reaches 4 GiB of memory. |
 | `InitFiles` | Executable files added to the initramfs. A name ending in `/` creates a directory. |
 | `Console` | Receives the guest console: the kernel log and whatever PID 1 prints. |
 | `Disks` | Files attached as block devices `/dev/wda`, `/dev/wdb` and so on. |
 | `Network` | An optional private network from `NewNetwork`. |
-| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 4 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
+| `Memory` | The guest's memory in bytes, a multiple of 64 KiB from 64 MiB to 16 GiB. 0 means 3 GiB. Only the pages the guest touches take host memory. |
 
 There are three places to hook into the boot:
 
@@ -165,7 +165,7 @@ tools/cpu           the CPUs' conformance suite
 `Run` compiles the kernel module to host machine code when it starts, in one pass over each function and on all the host's cores, and every run gets its own kernel instance.
 
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
-- Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of an 8 GiB address-space reservation. The kernel addresses it with 32 bits, which limits it to 4 GiB. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.
+- Guest memory (`Config.Memory`, 3 GiB unless set) is at the start of a larger address-space reservation, and loads and stores are unchecked: no address compiled code can form leaves the reservation. The kernel's addresses are 64 bits wide. Up to 4 GiB of memory, an access uses the low 32 bits of its address and the reservation is 8 GiB, as for a kernel with 32-bit addresses. Above that, an access masks its address to the next power of two, and the reservation is that much and 4 GiB more, for the constant an access adds. The price: an out-of-bounds kernel access crashes the process with a Go fatal error, or above 4 GiB may read or write elsewhere in the guest's memory, rather than making `Run` return an error.
 - Every Linux task has its own native stack, and all of them run on one goroutine: a task switch is a stack switch.
 - The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 
@@ -233,11 +233,11 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 
 ```sh
 go test ./...            # boots real guests
-task roomette:build      # rebuild bundle/roomette.wasm from source
+task roomette:build      # rebuild bundle/roomette.wasm and roomette32.wasm from source
 task cpu:test            # compare both guest CPUs with hardware references
 ```
 
-The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundle. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
+The kernel build requires Docker with BuildKit. It fetches pinned Linux and LLVM revisions and boot tools from their original projects, applies Roomette's patches, and compiles Linux, the initramfs and the ext4 disk template with networking disabled. Clang cross-compiles the ARM64 boot utilities against musl. The build verifies the finished Wasm before replacing the embedded bundles: `roomette.wasm` for the Go host, and `roomette32.wasm`, the same kernel with its addresses lowered to 32 bits, for the browser. Go builds and tests use the checked-in artifact. [Kernel sources and build](tools/kernel)
 
 The translators to WebAssembly are tested in Node against the interpreters (the environment is cleared because Go's WebAssembly loader limits its size):
 

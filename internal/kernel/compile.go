@@ -153,6 +153,26 @@ func (mode memMode) reserve() uint64 {
 	return 8 << 30
 }
 
+// Reserve is how much address space a memory of size bytes needs from its
+// start on, as the capacity of Options.Memory: the code is compiled without
+// a check on its accesses, and none of them leaves that much.
+func (m *Module) Reserve(size uint64) uint64 { return modeOf(m, size).reserve() }
+
+// MaxMemory is the most memory in bytes that the module can have.
+func (m *Module) MaxMemory() uint64 {
+	if len(m.Mems) != 1 {
+		return 0
+	}
+	limit := uint64(1) << 32
+	if m.Mems[0].Is64 {
+		limit = 1 << 48
+	}
+	if m.Mems[0].HasMax && m.Mems[0].Max < limit/pageSize {
+		limit = m.Mems[0].Max * pageSize
+	}
+	return limit
+}
+
 type compiler struct {
 	machine
 	m       *Module

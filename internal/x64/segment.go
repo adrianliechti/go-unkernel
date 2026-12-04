@@ -66,7 +66,7 @@ type descriptor struct {
 
 // LoadSegment loads segment register seg of the frame at frame with
 // selector, for the kernel: it returns 0 or the exception, as loadSegment.
-func (c *CPU) LoadSegment(frame, seg, selector uint32) uint64 {
+func (c *CPU) LoadSegment(frame uint64, seg, selector uint32) uint64 {
 	return loadSegment(c.frame(frame), seg, uint16(selector))
 }
 

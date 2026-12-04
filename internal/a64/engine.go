@@ -761,7 +761,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 // keeps struct kw_cpu's budget and count. fresh says that the kernel ran
 // since the last call. If the guest made a system call instead, event is
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
-func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
+func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	st := e.st
 	regs := e.RAM[regsAt:][:RegV+32*16]
 	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {

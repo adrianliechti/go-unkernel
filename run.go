@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -22,12 +21,6 @@ import (
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
-
-// The guest's memory (Config.Memory, at most 4 GiB) is at the start of
-// 8 GiB of address space. The kernel's code is compiled without a check on
-// its accesses: an address is 32 bits and so is the constant added to it,
-// so none leaves the 8 GiB, and one past the memory faults.
-const guestReserve = 8 << 30
 
 // The part of WASI that the kernel uses: its command line, its console, a
 // source of random numbers and one file, the initramfs, in the directory
@@ -42,35 +35,38 @@ type wasi struct {
 }
 
 // call runs one function with its arguments in s and returns the errno.
+// What WASI has of addresses and sizes is 32 bits wide: a kernel with more
+// memory than that keeps what it passes below 4 GiB.
 func (w *wasi) call(name string, s []uint64) uint32 {
 	arg := func(i int) uint32 { return uint32(s[i]) }
+	at := func(i int) uint64 { return uint64(arg(i)) }
 	switch name {
 	case "args_sizes_get":
 		size := 0
 		for _, a := range w.args {
 			size += len(a) + 1
 		}
-		if !w.mem.WriteUint32Le(arg(0), uint32(len(w.args))) || !w.mem.WriteUint32Le(arg(1), uint32(size)) {
+		if !w.mem.WriteUint32Le(at(0), uint32(len(w.args))) || !w.mem.WriteUint32Le(at(1), uint32(size)) {
 			return wasiFault
 		}
 	case "args_get":
-		at := arg(1)
+		next := arg(1)
 		for i, a := range w.args {
-			if !w.mem.WriteUint32Le(arg(0)+4*uint32(i), at) || !w.mem.Write(at, append([]byte(a), 0)) {
+			if !w.mem.WriteUint32Le(at(0)+4*uint64(i), next) || !w.mem.Write(uint64(next), append([]byte(a), 0)) {
 				return wasiFault
 			}
-			at += uint32(len(a)) + 1
+			next += uint32(len(a)) + 1
 		}
 	case "fd_prestat_get":
 		if arg(0) != 3 {
 			return wasiBadFile
 		}
 		// A directory whose name has one byte.
-		if !w.mem.Write(arg(1), []byte{0, 0, 0, 0, 1, 0, 0, 0}) {
+		if !w.mem.Write(at(1), []byte{0, 0, 0, 0, 1, 0, 0, 0}) {
 			return wasiFault
 		}
 	case "path_open":
-		path, ok := w.mem.Read(arg(2), arg(3))
+		path, ok := w.mem.Read(at(2), at(3))
 		switch {
 		case !ok:
 			return wasiFault
@@ -78,7 +74,7 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 			return wasiNoEntry
 		}
 		fd := w.next
-		if !w.mem.WriteUint32Le(arg(8), fd) {
+		if !w.mem.WriteUint32Le(at(8), fd) {
 			return wasiFault
 		}
 		w.next++
@@ -97,7 +93,7 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 		} else {
 			stat[16] = 2 // a character device
 		}
-		if !w.mem.Write(arg(1), stat[:]) {
+		if !w.mem.Write(at(1), stat[:]) {
 			return wasiFault
 		}
 	case "fd_read", "fd_write":
@@ -107,14 +103,14 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 		if write && fd != 1 && fd != 2 || !write && fd != 0 && !file {
 			return wasiBadFile
 		}
-		vec, ok := w.mem.records(arg(1), arg(2), 8)
-		result, valid := w.mem.Read(arg(3), 4)
+		vec, ok := w.mem.records(at(1), at(2), 8)
+		result, valid := w.mem.Read(at(3), 4)
 		if !ok || !valid {
 			return wasiFault
 		}
 		var total uint32
 		for len(vec) > 0 {
-			buf, ok := w.mem.Read(binary.LittleEndian.Uint32(vec), binary.LittleEndian.Uint32(vec[4:]))
+			buf, ok := w.mem.Read(uint64(binary.LittleEndian.Uint32(vec)), uint64(binary.LittleEndian.Uint32(vec[4:])))
 			vec = vec[8:]
 			if !ok {
 				if total == 0 {
@@ -145,7 +141,7 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 		}
 		binary.LittleEndian.PutUint32(result, total)
 	case "random_get":
-		buf, ok := w.mem.Read(arg(0), arg(1))
+		buf, ok := w.mem.Read(at(0), at(1))
 		if !ok {
 			return wasiFault
 		}
@@ -177,6 +173,9 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
+	if limit := mod.MaxMemory(); uint64(size) > limit {
+		return fmt.Errorf("roomette: memory of %d MiB: this kernel reaches %d MiB", size>>20, limit>>20)
+	}
 	if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
 		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == kernel.KindFunc
 	}) {
@@ -190,7 +189,11 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	reserved, err := host.Reserve(guestReserve)
+	// The guest's memory is at the start of more address space than it
+	// has: the kernel's code is compiled without a check on its accesses,
+	// and the space is what none of them leaves. One past the memory
+	// faults.
+	reserved, err := host.Reserve(mod.Reserve(uint64(size)))
 	if err != nil {
 		return fmt.Errorf("guest memory: %w", err)
 	}
@@ -323,15 +326,15 @@ func Run(parent context.Context, c Config) error {
 				mt.call(func() {
 					switch name {
 					case "cpu_run":
-						s[0] = uint64(g.Run(uint32(s[0]), uint32(s[1])))
+						s[0] = uint64(g.Run(s[0], s[1]))
 					case "cpu_x64_run":
-						s[0] = uint64(g.RunX64(uint32(s[0]), uint32(s[1])))
+						s[0] = uint64(g.RunX64(s[0], s[1]))
 					case "cpu_x64_isa_supported":
 						s[0] = g.X64ISA()
 					case "cpu_x64_set_isa":
 						s[0] = g.SetX64ISA(s[1])
 					case "cpu_x64_load_segment":
-						s[0] = g.LoadSegment(uint32(s[0]), uint32(s[1]), uint32(s[2]))
+						s[0] = g.LoadSegment(s[0], uint32(s[1]), uint32(s[2]))
 					case "cpu_flush":
 						g.Flush(s[1], s[2])
 					case "cpu_clear":
@@ -345,15 +348,15 @@ func Run(parent context.Context, c Config) error {
 		if module == "roomette" {
 			switch name {
 			case "cpu_run":
-				return adapt(ft, func(s []uint64) { s[0] = tier.run(uint32(s[0]), uint32(s[1])) })
+				return adapt(ft, func(s []uint64) { s[0] = tier.run(s[0], s[1]) })
 			case "cpu_x64_run":
-				return adapt(ft, func(s []uint64) { s[0] = tier.runX64(uint32(s[0]), uint32(s[1])) })
+				return adapt(ft, func(s []uint64) { s[0] = tier.runX64(s[0], s[1]) })
 			case "cpu_x64_isa_supported":
 				return adapt(ft, func(s []uint64) { s[0] = x64.SupportedISA })
 			case "cpu_x64_set_isa":
 				return adapt(ft, func(s []uint64) { s[0] = tier.x86.SetISA(s[1]) })
 			case "cpu_x64_load_segment":
-				return adapt(ft, func(s []uint64) { s[0] = tier.x86.LoadSegment(uint32(s[0]), uint32(s[1]), uint32(s[2])) })
+				return adapt(ft, func(s []uint64) { s[0] = tier.x86.LoadSegment(s[0], uint32(s[1]), uint32(s[2])) })
 			case "cpu_flush":
 				return adapt(ft, func(s []uint64) { tier.flush(s[1], s[2]) })
 			case "cpu_clear":
@@ -372,7 +375,7 @@ func Run(parent context.Context, c Config) error {
 		switch name {
 		case "poll_oneoff":
 			return adapt(ft, func(s []uint64) {
-				s[0] = uint64(m.poll(ctx, uint32(s[0]), uint32(s[1]), uint32(s[2]), uint32(s[3])))
+				s[0] = uint64(m.poll(ctx, s[0], s[1], s[2], s[3]))
 			})
 		case "sched_yield":
 			return adapt(ft, func(s []uint64) {
@@ -412,7 +415,7 @@ func Run(parent context.Context, c Config) error {
 					return
 				}
 				s[0] = 0
-				if !mem.WriteUint64Le(uint32(s[2]), uint64(ns)) {
+				if !mem.WriteUint64Le(s[2], uint64(ns)) {
 					s[0] = wasiFault
 				}
 			})
@@ -426,10 +429,10 @@ func Run(parent context.Context, c Config) error {
 	hooks := map[string]kernel.HookFunc{}
 	if e, ok := mod.Exports[crcExport]; ok && e.Kind == kernel.KindFunc && int(e.Index) >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[e.Index]]) {
 		hooks[crcExport] = kernel.HookFunc{CanReturn: true, Arg: 2, AtLeast: crcHostBytes, Func: func(_ *kernel.Task, a []uint64) bool {
-			if a[2] < crcHostBytes || a[1] > math.MaxUint32 || a[2] > math.MaxUint32 {
+			if a[2] < crcHostBytes {
 				return false
 			}
-			data, ok := mem.Read(uint32(a[1]), uint32(a[2]))
+			data, ok := mem.Read(a[1], a[2])
 			if !ok {
 				return false
 			}
@@ -460,7 +463,7 @@ func Run(parent context.Context, c Config) error {
 	if v, err := inst.NewTask().Call(version); err != nil || (v != 4 && v != 6) {
 		return fmt.Errorf("unsupported guest CPU ABI %d (%v)", uint32(v), err)
 	}
-	m.irq = uint32(irq)
+	m.irq = irq
 	first := inst.NewTask()
 	if err := first.Go(start); err != nil {
 		return err

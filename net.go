@@ -177,11 +177,11 @@ func (m *machine) network(name string, s []uint64) {
 	}
 	switch name {
 	case "wasm_driver_net_init":
-		m.mem.Write(uint32(s[0]), []byte{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee})
+		m.mem.Write(s[0], []byte{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee})
 		s[0] = 0
 	case "wasm_driver_net_send":
 		n.up.Store(true)
-		frame, ok := m.mem.Read(uint32(s[0]), uint32(s[1]))
+		frame, ok := m.mem.Read(s[0], s[1])
 		if !ok || len(frame) > 65535 {
 			s[0] = 0
 			return
@@ -199,7 +199,7 @@ func (m *machine) network(name string, s []uint64) {
 		frame := n.peek()
 		n.next = nil
 		if s[0] != 0 {
-			m.mem.Write(uint32(s[0]), frame[:min(uint64(len(frame)), s[1])])
+			m.mem.Write(s[0], frame[:min(uint64(len(frame)), s[1])])
 		}
 		s[0] = uint64(len(frame))
 	}

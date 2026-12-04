@@ -1,4 +1,5 @@
-// Append the boot files to the freshly linked kernel as Wasm custom sections.
+// Append the boot files to the freshly linked kernel as Wasm custom sections:
+// node bundle.mjs vmlinux.wasm roomette.wasm
 import { readFileSync, writeFileSync } from "node:fs";
 
 function uleb(value) {
@@ -11,7 +12,7 @@ function uleb(value) {
     return Buffer.from(bytes);
 }
 
-const kernel = readFileSync("vmlinux.wasm");
+const kernel = readFileSync(process.argv[2]);
 const module = new WebAssembly.Module(kernel);
 const parts = [kernel];
 const files = [
@@ -28,4 +29,4 @@ for (const [name, data] of files) {
     const length = uleb(label.length);
     parts.push(Buffer.from([0]), uleb(length.length + label.length + data.length), length, label, data);
 }
-writeFileSync("roomette.wasm", Buffer.concat(parts));
+writeFileSync(process.argv[3], Buffer.concat(parts));
