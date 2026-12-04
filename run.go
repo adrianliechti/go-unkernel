@@ -487,14 +487,6 @@ func Run(parent context.Context, c Config) error {
 	return err
 }
 
-// hostTime is how often the kernel called one function of the host and how
-// long that took in all.
-type hostTime struct {
-	calls int
-	bytes uint64
-	d     time.Duration
-}
-
 func reportHostTime(spent map[string]*hostTime, disks [][3]hostTime) {
 	for i, d := range disks {
 		fmt.Fprintf(os.Stderr, "native: disk %d: %.3f s in %d reads of %d KiB, %.3f s in %d writes of %d KiB, %.3f s in %d flushes\n", i,

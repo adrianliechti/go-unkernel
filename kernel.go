@@ -88,6 +88,14 @@ func (r ram) WriteUint64Le(offset uint32, v uint64) bool {
 	return true
 }
 
+// hostTime is how often the kernel called one function of the host and how
+// long that took in all.
+type hostTime struct {
+	calls int
+	bytes uint64
+	d     time.Duration
+}
+
 type machine struct {
 	mem      ram
 	disks    []Disk
