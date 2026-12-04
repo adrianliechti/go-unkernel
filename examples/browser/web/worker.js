@@ -74,7 +74,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1 }) {
+async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true, hot = 0, spec = -1, options = {} }) {
   // The guest CPU first: its main registers globalThis.roometteCPU.
   const go = new Go();
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
@@ -86,7 +86,7 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
   const pages = (memoryMiB << 20) >> 16;
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
-  const translator = cpu.attach(memory, jit, hot, spec);
+  const translator = cpu.attach(memory, jit, hot, spec, options);
   // Whether the runtimes were flushed since the guest CPU last ran.
   let flushedSince = false;
   const takeFlushed = () => {

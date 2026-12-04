@@ -60,6 +60,8 @@ worker.postMessage({
   jit: params.get("jit") === "0" ? false : params.get("jit") || true,
   hot: Number(params.get("hot") || 0),
   spec: Number(params.get("spec") ?? -1),
+  // Switches of the translators, for measuring: ?loops=0, ?follow=0, ?chain=0.
+  options: Object.fromEntries(["loops", "follow", "chain"].filter((k) => params.has(k)).map((k) => [k, params.get(k) !== "0"])),
 });
 
 // For scripts that drive the page: roomette.send("ls\r"), roomette.text(),

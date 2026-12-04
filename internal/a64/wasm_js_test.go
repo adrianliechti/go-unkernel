@@ -452,6 +452,46 @@ func TestWasmRandomMemory(t *testing.T) {
 	t.Logf("%d instructions, %d of them translated", wtTotal, wtTotal-wtInterpreted)
 }
 
+// TestWasmRandomLoops runs loops of random instructions, which the
+// translator makes loops of WebAssembly: x28 counts the times round.
+func TestWasmRandomLoops(t *testing.T) {
+	r := rand.New(rand.NewSource(4))
+	counter := func(w uint32) bool { // whether w may write x28
+		return w&31 == 28 || w&0x3a000000 == 0x28000000 && w>>10&31 == 28
+	}
+	for n := range 1500 {
+		words := []uint32{0xd2800000 | uint32(1+r.Intn(20))<<5 | 28} // mov x28, #k
+		body := 2 + r.Intn(12)
+		for k := 0; k < body; k++ {
+			var w uint32
+			for {
+				switch {
+				case k < body-1 && r.Intn(8) == 0:
+					w = branchWord(r)
+				case r.Intn(3) == 0:
+					w = memWord(r)
+				default:
+					w = aluWord(r)
+				}
+				if !counter(w) {
+					break
+				}
+			}
+			words = append(words, w)
+		}
+		// subs x28, x28, #1; b.ne to the first of the body
+		words = append(words, 0xf1000780|28<<5|28, 0x54000001|uint32(-(body+1))&0x7ffff<<5)
+		budget := uint64(wtBudget)
+		if n%3 == 0 {
+			budget = uint64(1 + r.Intn(40))
+		}
+		compare(t, fmt.Sprintf("loop %d %08x", n, words), randomImage(r, words), budget)
+		if t.Failed() {
+			return
+		}
+	}
+}
+
 // loop is a program that sums i*i for i below x0 (in x1), with a call, a
 // load and a store on the way, and makes the system call.
 var wtLoop = []uint32{
@@ -645,4 +685,38 @@ func TestWasmExclusive(t *testing.T) {
 	if v := le.Uint32(g.memory()[m.phys(wtData+0x800):]); v != 10 {
 		t.Errorf("counted to %d, want 10", v)
 	}
+}
+
+// wtTight sums the numbers below x0 in a loop of four instructions.
+var wtTight = []uint32{
+	0xd2800001, // mov x1, #0
+	0xd2800002, // mov x2, #0
+	0x8b020021, // loop: add x1, x1, x2
+	0x91000442, // add x2, x2, #1
+	0xeb00005f, // cmp x2, x0
+	0x54ffffa3, // b.lo loop
+	0xd4000001, // svc #0
+}
+
+func BenchmarkWasmTightLoop(b *testing.B) {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, wtTight)
+	m.setReg(0, 10_000_000)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	b.Run("blocks", func(b *testing.B) {
+		wasmLoops = false
+		defer func() { wasmLoops = true }()
+		for range b.N {
+			newJSGuest(b, m.ram).run(wtBudget)
+		}
+	})
+	b.Run("loops", func(b *testing.B) {
+		for range b.N {
+			g := newJSGuest(b, m.ram)
+			g.run(wtBudget)
+			if v := g.memory(); le.Uint64(v[wtRegs+8:]) != 49999995000000 {
+				b.Fatalf("x1 = %d", le.Uint64(v[wtRegs+8:]))
+			}
+		}
+	})
 }

@@ -813,7 +813,8 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	}
 
 	f.Block(w.Void)
-	f.Loop(w.Void)
+	// A pending interrupt, which nothing can raise while the guest runs:
+	// the host is single-threaded.
 	f.LocalGet(irq)
 	f.If(w.Void)
 	f.LocalGet(irq)
@@ -821,9 +822,10 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.If(w.Void)
 	f.I32Const(evInterrupt)
 	f.LocalSet(r)
-	f.Br(3)
+	f.Br(2)
 	f.End()
 	f.End()
+	f.Loop(w.Void)
 	f.I32Const(0)
 	f.Mem(w.I64Load, 1, 3, wjBudget)
 	f.I64Const(0)
@@ -847,11 +849,16 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.Mem(w.I64Load, 1, 3, wjJC)
 	f.LocalGet(pc)
 	f.Op(w.I64Ne)
+	// An empty place is all ones, which is no pc that code can run at.
 	if align == 4 {
 		f.LocalGet(pc)
 		f.Op(w.I32WrapI64)
 		f.I32Const(3)
 		f.Op(w.I32And, w.I32Or)
+	} else {
+		f.LocalGet(pc)
+		f.I64Const(48)
+		f.Op(w.I64ShrU, w.I32WrapI64, w.I32Or)
 	}
 	f.If(w.Void)
 	// Not in the jump cache: the block may still be known, at a page
@@ -990,6 +997,18 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 	f.LocalTee(r)
 	f.Op(w.I32Eqz)
 	f.BrIf(0)
+	// No budget left is the budget's event, as before any block.
+	f.LocalGet(r)
+	f.I32Const(wbShort)
+	f.Op(w.I32Eq)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjBudget)
+	f.Op(w.I64Eqz, w.I32And)
+	f.If(w.Void)
+	f.I32Const(evBudget)
+	f.LocalSet(r)
+	f.Br(2)
+	f.End()
 	// A page fault that fill found is the event; otherwise wbSyscall is
 	// the event, wbHost runStep and wbShort runShort.
 	f.LocalGet(r)
@@ -1249,6 +1268,61 @@ func rtProtect(on bool, fTLBClear uint32) *rfn {
 	f.End()
 	return f
 }
+
+// Chain emits the end of a block's function: if the local code is
+// ResultContinue and the jump cache has a block at the pc in the local pc,
+// a tail call of that block; otherwise code. regs is the function's first
+// parameter, e an i32 local that it uses, and align the guest's (ISA).
+func Chain(c *w.Code, regs, pc, code, e uint32, align uint64) {
+	if !Chaining {
+		c.LocalGet(code)
+		return
+	}
+	c.LocalGet(code)
+	c.Op(w.I32Eqz)
+	c.If(w.Void)
+	c.LocalGet(pc)
+	c.Op(w.I32WrapI64)
+	c.I32Const(2)
+	c.Op(w.I32ShrU)
+	c.I32Const(wjJCN - 1)
+	c.Op(w.I32And)
+	c.I32Const(4)
+	c.Op(w.I32Shl)
+	c.LocalTee(e)
+	c.Mem(w.I64Load, 1, 3, wjJC)
+	c.LocalGet(pc)
+	c.Op(w.I64Eq)
+	if align == 4 {
+		c.LocalGet(pc)
+		c.Op(w.I32WrapI64)
+		c.I32Const(3)
+		c.Op(w.I32And, w.I32Eqz, w.I32And)
+	} else {
+		c.LocalGet(pc)
+		c.I64Const(48)
+		c.Op(w.I64ShrU, w.I64Eqz, w.I32And)
+	}
+	c.If(w.Void)
+	c.LocalGet(regs)
+	c.LocalGet(pc)
+	c.I64Const(-4096)
+	c.Op(w.I64And)
+	c.LocalGet(e)
+	c.Mem(w.I32Load, 1, 2, wjJC+8)
+	c.ReturnCallIndirect(blockType)
+	c.End()
+	c.End()
+	c.LocalGet(code)
+}
+
+// Chaining has blocks call the next one themselves (Chain): a switch, for
+// measuring.
+var Chaining = true
+
+// blockType is the index of the type of blocks' functions in their
+// modules (Module).
+const blockType = 0
 
 // How an access that Lookup emits uses memory: a load, a store, or both,
 // of which a fault is the interpreter's to report (it reads first).

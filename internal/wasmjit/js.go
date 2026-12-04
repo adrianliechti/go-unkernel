@@ -59,7 +59,7 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 	env := map[string]any{"memory": memory, "jit": mem, "table": table}
 	rt := wa.Get("Instance").New(wa.Get("Module").New(bytesToJS(Runtime(isa.PC(), isa.Guard(), isa.Align()))), map[string]any{"env": env}).Get("exports")
 	imports := js.ValueOf(map[string]any{
-		"env": map[string]any{"memory": memory, "jit": mem},
+		"env": map[string]any{"memory": memory, "jit": mem, "table": table},
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
 	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}

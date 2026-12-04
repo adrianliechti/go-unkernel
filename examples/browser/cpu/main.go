@@ -131,6 +131,13 @@ func main() {
 				h.jit, h.x86 = nil, nil
 				return nil
 			}
+			if len(args) > 4 && args[4].Type() == js.TypeObject {
+				o := args[4]
+				on := func(name string) bool { v := o.Get(name); return v.IsUndefined() || v.Truthy() }
+				a64.SetWasmOptions(on("loops"), on("follow"))
+				x64.SetWasmOptions(on("loops"), on("follow"))
+				wasmjit.Chaining = on("chain")
+			}
 			for _, j := range h.jits() {
 				j.Timed = args[1].String() == "timed"
 				if len(args) > 3 {

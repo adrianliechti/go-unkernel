@@ -69,12 +69,30 @@ type wtr struct {
 	refunds []wrefund
 	isa     uint64
 	targets []uint64 // offsets in the page that the block branches to
+
+	// A block that branches back to its start is a loop of WebAssembly,
+	// which keeps the registers and the flags in locals from one time
+	// round to the next: selfLoop says that the block is one, loop that
+	// it is being translated as one. used are the registers it reads,
+	// which a loop loads before it starts, and n the places of its
+	// length in the code of the loop's start.
+	selfLoop, loop bool
+	used           uint32
+	nAt            []int
+
+	// addr has where in the page each instruction of the block is, and the
+	// one after the last: a branch ahead in the page that is always taken
+	// goes on at its target (follow), in the same block.
+	addr   []int64
+	follow int64 // where the next instruction is, if not after this one
+	n      int   // the instructions of the block, for its last code
+	end    int64 // the end of the bytes that the block was made from
 }
 
 type wrefund struct{ at, done int }
 
 func newWtr(page []byte, off uint64, isa uint64, fill uint32) *wtr {
-	t := &wtr{page: page, off: off, isa: isa, fill: fill}
+	t := &wtr{page: page, off: off, isa: isa, fill: fill, addr: []int64{int64(off)}, follow: -1}
 	t.c.Grow(4096)
 	t.locals = make([]byte, 0, 64)
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
@@ -105,14 +123,15 @@ type wsnap struct {
 	targets int
 	refunds int
 	fkinds  uint8
+	used    uint32
 }
 
 func (t *wtr) save() wsnap {
-	return wsnap{t.x, t.dirty, t.fk, t.fw, t.fdirty, t.c.Len(), t.c.Depth(), len(t.targets), len(t.refunds), t.fkinds}
+	return wsnap{t.x, t.dirty, t.fk, t.fw, t.fdirty, t.c.Len(), t.c.Depth(), len(t.targets), len(t.refunds), t.fkinds, t.used}
 }
 
 func (t *wtr) restore(s wsnap) {
-	t.x, t.dirty, t.fk, t.fw, t.fdirty, t.fkinds = s.x, s.dirty, s.fk, s.fw, s.fdirty, s.fkinds
+	t.x, t.dirty, t.fk, t.fw, t.fdirty, t.fkinds, t.used = s.x, s.dirty, s.fk, s.fw, s.fdirty, s.fkinds, s.used
 	t.c.Truncate(s.code, s.depth)
 	t.targets = t.targets[:s.targets]
 	t.refunds = t.refunds[:s.refunds]
@@ -128,6 +147,15 @@ func regOff(n int) uint32 {
 // get pushes guest register n (31: SP), loading it the first time.
 func (t *wtr) get(n int) {
 	c := &t.c
+	if t.loop {
+		// The block's start loads it.
+		if t.x[n] == 0 {
+			t.x[n] = t.local(w.I64) + 1
+		}
+		t.used |= 1 << n
+		c.LocalGet(t.x[n] - 1)
+		return
+	}
 	if t.x[n] == 0 {
 		l := t.local(w.I64)
 		t.x[n] = l + 1
@@ -189,8 +217,23 @@ func (t *wtr) trunc(sf uint32) {
 
 func (t *wtr) pushPC(k int, d int64) {
 	t.c.LocalGet(lPage)
-	t.c.I64Const(int64(t.off) + 4*int64(k) + d)
+	t.c.I64Const(t.addr[k] + d)
 	t.c.Op(w.I64Add)
+}
+
+// here is where in the page the instruction being translated is.
+func (t *wtr) here() int64 { return t.addr[t.i] }
+
+// goOn has the block go on at the target of a branch d bytes ahead that
+// is always taken, if that is ahead in the same page and not too far: it
+// reports whether it does.
+func (t *wtr) goOn(d int64) bool {
+	to := t.here() + d
+	if !wasmFollow || d <= 0 || to >= 4096 || t.i+1 >= wjMaxBlock {
+		return false
+	}
+	t.follow = to
+	return true
 }
 
 // Exits.
@@ -278,20 +321,26 @@ func (t *wtr) tail() {
 	c.LocalGet(lRegs)
 	c.LocalGet(t.xpc)
 	c.Mem(w.I64Store, 0, 3, regPC)
+	// The budget: a loop charged it at its start, each time round; a
+	// block that is not one charges what ran of it here.
 	c.I32Const(0)
 	c.I32Const(0)
 	c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
 	c.LocalGet(t.xrefund)
+	if !t.loop {
+		c.I64Const(-int64(t.n))
+		c.Op(w.I64Add)
+	}
 	c.Op(w.I64Add)
 	c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
-	c.LocalGet(t.xcode)
+	wasmjit.Chain(c, lRegs, t.xpc, t.xcode, t.e, 4)
 }
 
 func (t *wtr) exitAt(k int, code int32) { t.exit(k, func() { t.pushPC(k, 0) }, code) }
 
 // target notes a branch to d bytes from the instruction.
 func (t *wtr) target(d int64) {
-	at := int64(t.off) + 4*int64(t.i) + d
+	at := t.here() + d
 	if at >= 0 && at < 4096 {
 		t.targets = append(t.targets, uint64(at))
 	}
@@ -299,11 +348,40 @@ func (t *wtr) target(d int64) {
 
 // side leaves the block for the branch d bytes ahead if the i32 on the
 // stack is not zero.
-func (t *wtr) side(d int64) {
+func (t *wtr) side(d int64) (ok, end bool) {
 	t.c.If(w.Void)
-	t.exit(t.i+1, func() { t.pushPC(t.i, d) }, wbContinue)
+	if !t.again(d) {
+		t.exit(t.i+1, func() { t.pushPC(t.i, d) }, wbContinue)
+	}
 	t.c.End()
 	t.target(d)
+	if t.here()+d == int64(t.off) {
+		// A branch back to the start ends the block, which is then a
+		// loop of WebAssembly: one time round is the block.
+		t.exitEnd(func() { t.pushPC(t.i, 4) }, wbContinue)
+		t.target(4)
+		return true, true
+	}
+	return true, false
+}
+
+// again branches to the block's start, for a branch d bytes ahead that
+// goes there, if the block is translated as a loop.
+func (t *wtr) again(d int64) bool {
+	if t.here()+d != int64(t.off) {
+		return false
+	}
+	t.selfLoop = true
+	if !t.loop {
+		return false
+	}
+	// The loop starts with the flags in nz.
+	if t.fk != fkLocal {
+		t.nzcv()
+		t.c.LocalSet(t.nz)
+	}
+	t.c.Br(uint32(t.c.Depth() - 2))
+	return true
 }
 
 // Flags.
@@ -664,24 +742,48 @@ func (t *wtr) carry() {
 // Its code is in the block that exits leave.
 func (t *wtr) body() int {
 	t.c.Block(w.Void)
-	k := 0
-	for ; ; k++ {
-		at := t.off + 4*uint64(k)
+	if t.loop {
+		// Each time round, the budget for all of the block first. The
+		// flags are in nz, and written back wherever the block leaves.
+		t.fk, t.fdirty = fkLocal, true
+		c := &t.c
+		c.Loop(w.Void)
+		c.I32Const(0)
+		c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
+		c.LocalTee(t.t0)
+		t.nAt = append(t.nAt, c.I64ConstFixed(0))
+		c.Op(w.I64LtS)
+		c.If(w.Void)
+		t.exitEnd(func() { t.pushPC(0, 0) }, wbShort)
+		c.End()
+		c.I32Const(0)
+		c.LocalGet(t.t0)
+		t.nAt = append(t.nAt, c.I64ConstFixed(0))
+		c.Op(w.I64Sub)
+		c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
+	}
+	at := int64(t.off)
+	for k := 0; ; k++ {
+		t.addr = append(t.addr[:k], at)
 		if at >= 4096 || k == wjMaxBlock {
 			t.exitEnd(func() { t.pushPC(k, 0) }, wbContinue)
 			return k
 		}
 		inst := binary.LittleEndian.Uint32(t.page[at:])
 		s := t.save()
-		t.i = k
+		t.i, t.follow = k, -1
 		ok, end := t.one(inst)
 		if !ok {
 			t.restore(s)
 			t.exitEnd(func() { t.pushPC(k, 0) }, wbHost)
 			return k
 		}
+		t.end = max(t.end, at+4)
 		if end {
 			return k + 1
+		}
+		if at += 4; t.follow >= 0 {
+			at = t.follow
 		}
 	}
 }
@@ -1452,6 +1554,11 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 			t.pushPC(t.i, 4)
 			t.sx(30)
 			t.target(4) // where the call returns
+		} else if t.again(d) {
+			return true, true
+		}
+		if t.goOn(d) {
+			return true, false
 		}
 		t.exitEnd(func() { t.pushPC(t.i, d) }, wbContinue)
 		t.target(d)
@@ -1464,8 +1571,7 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		if inst>>24&1 != 0 {
 			c.Op(w.I32Eqz)
 		}
-		t.side(d)
-		return true, false
+		return t.side(d)
 	case inst&0x7e000000 == 0x36000000: // TBZ, TBNZ
 		d := int64(sextend(uint64(inst>>5&0x3fff)<<2, 16))
 		b := inst>>31<<5 | inst>>19&31
@@ -1477,18 +1583,22 @@ func (t *wtr) branchSys(inst uint32) (ok, end bool) {
 		if inst>>24&1 == 0 {
 			c.Op(w.I32Eqz)
 		}
-		t.side(d)
-		return true, false
+		return t.side(d)
 	case inst&0xff000010 == 0x54000000: // B.cond
 		d := int64(sextend(uint64(inst>>5&0x7ffff)<<2, 21))
 		if inst&15 >= 14 {
+			if t.again(d) {
+				return true, true
+			}
+			if t.goOn(d) {
+				return true, false
+			}
 			t.exitEnd(func() { t.pushPC(t.i, d) }, wbContinue)
 			t.target(d)
 			return true, true
 		}
 		t.cond(inst & 15)
-		t.side(d)
-		return true, false
+		return t.side(d)
 	case inst&0xffe0001f == 0xd4000001: // SVC
 		t.exitEnd(func() { t.pushPC(t.i, 4) }, wbSyscall)
 		t.target(4)
@@ -1844,40 +1954,63 @@ func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f wasmjit.
 	if n == 0 {
 		return f, 0, nil
 	}
+	if t.selfLoop && wasmLoops {
+		// Again, as a loop.
+		t = newWtr(page, off, isa, fill)
+		t.loop = true
+		if t.body() != n {
+			panic("a64: a block translates to another length as a loop")
+		}
+		for _, at := range t.nAt {
+			t.c.PatchFixed(at, int64(n))
+		}
+		t.c.End()
+	}
 	for _, r := range t.refunds {
 		t.c.PatchFixed(r.at, int64(n-r.done))
 	}
 	t.c.End()
+	t.n = n
 	t.tail()
 	t.c.End()
-	// The budget first: the block runs whole, or the host runs what is
-	// left of it. Then the registers that the block changes.
 	c := new(w.Code)
 	c.Grow(64 + 8*32 + t.c.Len())
-	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
-	c.LocalTee(t.t0)
-	c.I64Const(int64(n))
-	c.Op(w.I64LtS)
-	c.If(w.Void)
-	c.I32Const(wbShort)
-	c.Return()
-	c.End()
-	c.I32Const(0)
-	c.LocalGet(t.t0)
-	c.I64Const(int64(n))
-	c.Op(w.I64Sub)
-	c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
+	if !t.loop {
+		// The budget first: the block runs whole, or the host runs what
+		// is left of it.
+		c.I32Const(0)
+		c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
+		c.I64Const(int64(n))
+		c.Op(w.I64LtS)
+		c.If(w.Void)
+		c.I32Const(wbShort)
+		c.Return()
+		c.End()
+	} else {
+		c.LocalGet(lRegs)
+		c.Mem(w.I32Load, 0, 2, regNZCV)
+		c.LocalSet(t.nz)
+	}
+	// The registers that the block changes, and in a loop those it reads.
 	for r := range 32 {
-		if t.dirty&(1<<r) != 0 {
+		if (t.dirty|t.used)&(1<<r) != 0 {
 			c.LocalGet(lRegs)
 			c.Mem(w.I64Load, 0, 3, regOff(r))
 			c.LocalSet(t.x[r] - 1)
 		}
 	}
 	c.Append(&t.c)
-	return wasmjit.Func{Locals: t.locals, Code: c}, n, t.targets
+	return wasmjit.Func{Locals: t.locals, Code: c, Span: int(t.end) - int(off)}, n, t.targets
 }
+
+// wasmLoops has blocks that branch back to their start translated as
+// loops, and wasmFollow blocks go on at the target of a branch ahead in
+// their page: switches, for the tests and for measuring (SetWasmOptions).
+var wasmLoops, wasmFollow = true, true
+
+// SetWasmOptions turns the translator's loops and its following branches
+// on or off.
+func SetWasmOptions(loops, follow bool) { wasmLoops, wasmFollow = loops, follow }
 
 // wasmTranslates says whether the translator takes the instruction at
 // offset off of page.

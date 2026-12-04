@@ -65,6 +65,20 @@ type xwtr struct {
 	targets []uint64
 	refunds []xrefund
 	inst    x.Inst
+
+	// As in the AArch64 translator: a block that branches back to its
+	// start is a loop of WebAssembly (selfLoop), translated as one (loop)
+	// with the registers it reads (used) loaded first, and n's places in
+	// the loop's start (nAt).
+	selfLoop, loop bool
+	used           uint16
+	nAt            []int
+	n              int // the instructions of the block, for its last code
+
+	// A jump ahead in the page goes on at its target (follow), in the same
+	// block; end is the end of the bytes that the block was made from.
+	follow int64
+	end    uint64
 }
 
 type xrefund struct{ at, done int }
@@ -95,14 +109,15 @@ type xsnap struct {
 	code, depth      int
 	targets, refunds int
 	fkinds           uint32
+	used             uint16
 }
 
 func (t *xwtr) save() xsnap {
-	return xsnap{t.g, t.dirty, t.fk, t.fn, t.fdirty, t.c.Len(), t.c.Depth(), len(t.targets), len(t.refunds), t.fkinds}
+	return xsnap{t.g, t.dirty, t.fk, t.fn, t.fdirty, t.c.Len(), t.c.Depth(), len(t.targets), len(t.refunds), t.fkinds, t.used}
 }
 
 func (t *xwtr) restore(s xsnap) {
-	t.g, t.dirty, t.fk, t.fn, t.fdirty, t.fkinds = s.g, s.dirty, s.fk, s.fn, s.fdirty, s.fkinds
+	t.g, t.dirty, t.fk, t.fn, t.fdirty, t.fkinds, t.used = s.g, s.dirty, s.fk, s.fn, s.fdirty, s.fkinds, s.used
 	t.c.Truncate(s.code, s.depth)
 	t.targets, t.refunds = t.targets[:s.targets], t.refunds[:s.refunds]
 }
@@ -111,6 +126,15 @@ func (t *xwtr) restore(s xsnap) {
 
 func (t *xwtr) get(i int) {
 	c := &t.c
+	if t.loop {
+		// The block's start loads it.
+		if t.g[i] == 0 {
+			t.g[i] = t.local(w.I64) + 1
+		}
+		t.used |= 1 << i
+		c.LocalGet(t.g[i] - 1)
+		return
+	}
 	if t.g[i] == 0 {
 		l := t.local(w.I64)
 		t.g[i] = l + 1
@@ -525,13 +549,19 @@ func (t *xwtr) tail() {
 	c.LocalGet(xlRegs)
 	c.LocalGet(t.xpc)
 	c.Mem(w.I64Store, 0, 3, xrRIP)
+	// The budget: a loop charged it at its start, each time round; a
+	// block that is not one charges what ran of it here.
 	c.I32Const(0)
 	c.I32Const(0)
 	c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
 	c.LocalGet(t.xrefund)
+	if !t.loop {
+		c.I64Const(-int64(t.n))
+		c.Op(w.I64Add)
+	}
 	c.Op(w.I64Add)
 	c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
-	c.LocalGet(t.xcode)
+	wasmjit.Chain(c, xlRegs, t.xpc, t.xcode, t.e, 1)
 }
 
 // target notes a branch to offset at of the page.
@@ -675,12 +705,53 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 // Instructions.
 
 // body translates the block's instructions and returns how many it has.
+// again branches to the block's start, for a branch to offset to that goes
+// there, if the block is translated as a loop.
+func (t *xwtr) again(to int64) bool {
+	if to != int64(t.off) {
+		return false
+	}
+	t.selfLoop = true
+	if !t.loop {
+		return false
+	}
+	// The loop starts with the flags in fl.
+	if t.fk != xfLocal {
+		t.flags()
+		t.c.LocalSet(t.fl)
+	}
+	t.c.Br(uint32(t.c.Depth() - 2))
+	return true
+}
+
 func (t *xwtr) body() int {
 	t.c.Block(w.Void)
+	if t.loop {
+		// Each time round, the budget for all of the block first. The
+		// flags are in fl, and written back wherever the block leaves.
+		t.fk, t.fdirty = xfLocal, true
+		c := &t.c
+		c.Loop(w.Void)
+		c.I32Const(0)
+		c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
+		c.LocalTee(t.t0)
+		t.nAt = append(t.nAt, c.I64ConstFixed(0))
+		c.Op(w.I64LtS)
+		c.If(w.Void)
+		start := t.off
+		t.k = 0
+		t.exitEnd(func() { t.pushPC(start) }, wasmjit.ResultShort)
+		c.End()
+		c.I32Const(0)
+		c.LocalGet(t.t0)
+		t.nAt = append(t.nAt, c.I64ConstFixed(0))
+		c.Op(w.I64Sub)
+		c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
+	}
 	at := t.off
-	t.at = append(t.at[:0], at)
 	for k := 0; ; k++ {
 		t.k = k
+		t.at = append(t.at[:k], at)
 		if at >= 4096 || k == xMaxBlock {
 			t.exitEnd(func() { t.pushPC(at) }, wasmjit.ResultContinue)
 			return k
@@ -692,6 +763,7 @@ func (t *xwtr) body() int {
 		}
 		s := t.save()
 		end := false
+		t.follow = -1
 		if ok {
 			ok, end = t.one()
 		}
@@ -701,10 +773,13 @@ func (t *xwtr) body() int {
 			t.exitEnd(func() { t.pushPC(here) }, wasmjit.ResultHost)
 			return k
 		}
+		t.end = max(t.end, at+uint64(inst.Len))
 		if end {
 			return k + 1
 		}
-		at += uint64(inst.Len)
+		if at += uint64(inst.Len); t.follow >= 0 {
+			at = uint64(t.follow)
+		}
 	}
 }
 
@@ -1006,6 +1081,17 @@ func (t *xwtr) one() (ok, end bool) {
 		t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
 		return true, true
 	case x.JMP:
+		if rel, ok := a.(x.Rel); ok {
+			to := int64(t.next()) + int64(rel)
+			if t.again(to) {
+				return true, true
+			}
+			// Ahead in the page: the block goes on there.
+			if wasmFollow && to > int64(t.at[t.k]) && to < 4096 && t.k+1 < xMaxBlock {
+				t.follow = to
+				return true, false
+			}
+		}
 		if !t.branchTarget(a) {
 			return false, false
 		}
@@ -1064,10 +1150,20 @@ func (t *xwtr) one() (ok, end bool) {
 		to := int64(t.next()) + int64(rel)
 		t.cond(cc)
 		c.If(w.Void)
-		t.exit(t.k+1, func() { t.pushPC(uint64(to)) }, wasmjit.ResultContinue)
+		if !t.again(to) {
+			t.exit(t.k+1, func() { t.pushPC(uint64(to)) }, wasmjit.ResultContinue)
+		}
 		c.End()
 		if to >= 0 {
 			t.target(uint64(to))
+		}
+		if to == int64(t.off) {
+			// A branch back to the start ends the block, which is then a
+			// loop of WebAssembly.
+			next := t.next()
+			t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultContinue)
+			t.target(next)
+			return true, true
 		}
 		return true, false
 	}
@@ -1313,35 +1409,58 @@ func translateWasm(cpu *CPU, page []byte, off uint64) (f wasmjit.Func, n int, ta
 	if n == 0 {
 		return f, 0, nil
 	}
+	if t.selfLoop && wasmLoops {
+		t = newXwtr(cpu, page, off)
+		t.loop = true
+		if t.body() != n {
+			panic("x64: a block translates to another length as a loop")
+		}
+		for _, at := range t.nAt {
+			t.c.PatchFixed(at, int64(n))
+		}
+		t.c.End()
+	}
 	for _, r := range t.refunds {
 		t.c.PatchFixed(r.at, int64(n-r.done))
 	}
 	t.c.End()
+	t.n = n
 	t.tail()
 	t.c.End()
 	c := new(w.Code)
 	c.Grow(64 + 8*16 + t.c.Len())
-	c.I32Const(0)
-	c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
-	c.LocalTee(t.t0)
-	c.I64Const(int64(n))
-	c.Op(w.I64LtS)
-	c.If(w.Void)
-	c.I32Const(wasmjit.ResultShort)
-	c.Return()
-	c.End()
-	c.I32Const(0)
-	c.LocalGet(t.t0)
-	c.I64Const(int64(n))
-	c.Op(w.I64Sub)
-	c.Mem(w.I64Store, 1, 3, wasmjit.BudgetAt)
+	if !t.loop {
+		c.I32Const(0)
+		c.Mem(w.I64Load, 1, 3, wasmjit.BudgetAt)
+		c.I64Const(int64(n))
+		c.Op(w.I64LtS)
+		c.If(w.Void)
+		c.I32Const(wasmjit.ResultShort)
+		c.Return()
+		c.End()
+	} else {
+		c.LocalGet(xlRegs)
+		c.Mem(w.I64Load, 0, 3, xrFlags)
+		c.I64Const(int64(xArith))
+		c.Op(w.I64And)
+		c.LocalSet(t.fl)
+	}
 	for r := range 16 {
-		if t.dirty&(1<<r) != 0 {
+		if (t.dirty|t.used)&(1<<r) != 0 {
 			c.LocalGet(xlRegs)
 			c.Mem(w.I64Load, 0, 3, uint32(8*r))
 			c.LocalSet(t.g[r] - 1)
 		}
 	}
 	c.Append(&t.c)
-	return wasmjit.Func{Locals: t.locals, Code: c}, n, t.targets
+	return wasmjit.Func{Locals: t.locals, Code: c, Span: int(t.end - off)}, n, t.targets
 }
+
+// wasmLoops has blocks that branch back to their start translated as
+// loops, and wasmFollow blocks go on at the target of a branch ahead in
+// their page: switches, for the tests and for measuring (SetWasmOptions).
+var wasmLoops, wasmFollow = true, true
+
+// SetWasmOptions turns the translator's loops and its following branches
+// on or off.
+func SetWasmOptions(loops, follow bool) { wasmLoops, wasmFollow = loops, follow }

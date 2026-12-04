@@ -26,6 +26,7 @@ var le = binary.LittleEndian
 type Func struct {
 	Locals []byte // after the two parameters
 	Code   *w.Code
+	Span   int // the bytes of the page from the block's start that it was made from
 }
 
 // An ISA is what the JIT needs of a guest architecture.
@@ -138,6 +139,7 @@ type wpage struct {
 }
 
 type wblock struct {
+	span  int // the bytes from the block's start that it was made from
 	n     int // instructions translated: zero if not even the first
 	steps int // for none: how many the interpreter runs
 	idx   int // the function's index in the table
@@ -474,8 +476,8 @@ func (j *JIT) revalidate(pg *wpage, hp uint64, now []byte) {
 	j.Stats.Changed++
 	for off, b := range pg.blocks {
 		from := int(off)
-		to := min(from+4*max(b.n, b.steps, 1), 4096)
-		if j.isa.Align() == 1 { // the instructions' lengths vary
+		to := min(from+max(b.span, 4*b.steps, 4), 4096)
+		if j.isa.Align() == 1 && b.n == 0 { // the instructions' lengths vary
 			to = 4096
 		}
 		if !bytes.Equal(now[from:to], pg.was[from:to]) {
@@ -508,7 +510,7 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 			continue
 		}
 		f, n, targets := j.isa.Translate(pg.was, off)
-		b := &wblock{n: n}
+		b := &wblock{n: n, span: f.Span}
 		pg.blocks[uint16(off)] = b
 		if n == 0 {
 			b.steps = j.untranslated(pg.was, off)
@@ -579,14 +581,15 @@ func (j *JIT) untranslated(page []byte, off uint64) int {
 }
 
 // Module makes a module of blocks' functions, exported as b0, b1, ...: it
-// imports the kernel's memory as memory 0, the runtime's as memory 1, and
-// the runtime's fill as function 0.
+// imports the kernel's memory as memory 0, the runtime's as memory 1, the
+// table of blocks, and the runtime's fill as function 0.
 func Module(funcs []Func) []byte {
 	var m w.Module
-	tBlock := m.Type([]byte{w.I32, w.I64}, []byte{w.I32})
+	tBlock := m.Type([]byte{w.I32, w.I64}, []byte{w.I32}) // blockType
 	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
 	m.ImportMemory("env", "memory", 0)
 	m.ImportMemory("env", "jit", Pages)
+	m.ImportTable("env", "table", 0)
 	m.ImportFunc("rt", "fill", tFill)
 	for k, f := range funcs {
 		m.Export("b"+strconv.Itoa(k), w.KindFunc, m.Func(tBlock, f.Locals, f.Code))

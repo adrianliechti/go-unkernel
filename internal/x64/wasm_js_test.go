@@ -240,15 +240,16 @@ var x86Regs = [16]string{"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
 
 // An encoder of the instructions that the tests use.
 type xasm struct {
-	b []byte
-	r *rand.Rand
+	b     []byte
+	r     *rand.Rand
+	avoid int // a register that dst does not give either, if not zero
 }
 
 // dst is a register that a program may change: not RSP, RBX (the data
 // pointer) or R12 (an index).
 func (a *xasm) dst() int {
 	for {
-		if v := a.r.Intn(16); v != 4 && v != 3 && v != 12 {
+		if v := a.r.Intn(16); v != 4 && v != 3 && v != 12 && (a.avoid == 0 || v != a.avoid) {
 			return v
 		}
 	}
@@ -438,8 +439,13 @@ func (a *xasm) mem() {
 	}
 }
 
-// branch is a forward jump over the next instruction, which is a NOP.
+// branch is a forward jump over the next instruction, which is a NOP:
+// conditional, or not.
 func (a *xasm) branch() {
+	if a.r.Intn(4) == 0 {
+		a.b = append(a.b, 0xeb, 1, 0x90)
+		return
+	}
 	a.b = append(a.b, 0x70+byte(a.r.Intn(16)), 1, 0x90)
 }
 
@@ -491,6 +497,39 @@ func TestWasmRandomX86(t *testing.T) {
 		}
 	}
 	t.Logf("%d instructions, %d of them translated", xtTotal, xtTotal-xtInterpreted)
+}
+
+// TestWasmRandomLoopsX86 runs loops of random instructions, which the
+// translator makes loops of WebAssembly: R13 counts the times round.
+func TestWasmRandomLoopsX86(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	for n := range 1500 {
+		a := &xasm{r: r, avoid: 13}
+		a.b = append(a.b, 0x41, 0xbd)
+		a.b = le.AppendUint32(a.b, uint32(1+r.Intn(20))) // mov r13d, k
+		start := len(a.b)
+		body := 2 + r.Intn(10)
+		for k := range body {
+			switch {
+			case k < body-1 && r.Intn(8) == 0:
+				a.branch()
+			case r.Intn(3) == 0:
+				a.mem()
+			default:
+				a.alu()
+			}
+		}
+		a.b = append(a.b, 0x49, 0xff, 0xcd, 0x0f, 0x85) // dec r13; jnz
+		a.b = le.AppendUint32(a.b, uint32(start-len(a.b)-4))
+		slice := uint64(xtBudget)
+		if n%3 == 0 {
+			slice = uint64(1 + r.Intn(40))
+		}
+		xcompare(t, fmt.Sprintf("loop %d % x", n, a.b), xRandomImage(r, a.b), slice)
+		if t.Failed() {
+			return
+		}
+	}
 }
 
 // xtLoop sums i*i for i below rdi into rax, with a call, a push and a pop

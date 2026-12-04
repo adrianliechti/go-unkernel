@@ -288,6 +288,14 @@ func (c *Code) BrTable(t []uint32, def uint32) {
 // table 0.
 func (c *Code) CallIndirect(typ uint32) { c.b = append(c.b, 0x11); c.u32(typ); c.b = append(c.b, 0) }
 
+// ReturnCallIndirect is CallIndirect as a tail call: the function returns
+// what the one it calls returns.
+func (c *Code) ReturnCallIndirect(typ uint32) {
+	c.b = append(c.b, 0x13)
+	c.u32(typ)
+	c.b = append(c.b, 0)
+}
+
 // Memory instructions: op is the opcode, mem the memory, align the log2
 // of the alignment that the access usually has, and off the offset.
 func (c *Code) Mem(op byte, mem uint32, align uint32, off uint32) {
