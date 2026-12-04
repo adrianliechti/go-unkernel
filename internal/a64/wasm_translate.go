@@ -1,0 +1,1933 @@
+package a64
+
+import (
+	"encoding/binary"
+
+	w "github.com/adrianliechti/roomette/internal/wasmgen"
+)
+
+// The translator to WebAssembly makes a function of each block of guest
+// code: func(regs i32, page i64) i32. regs is where struct kw_regs is in
+// the kernel's memory (memory 0), page the guest address of the block's
+// page. The function returns wbContinue with the next pc in kw_regs, wbHost
+// for the host to run the instruction at that pc, wbSyscall after an SVC,
+// or wbShort, at its start, if the budget is less than it has. It reaches guest memory through the table of the runtime's memory
+// (memory 1, wasm_runtime.go), and asks the runtime's fill to look at the
+// page tables when the table does not have a page.
+//
+// A function keeps the guest registers that it uses in locals, and writes
+// those it changed back where it leaves. The flags of the last instruction
+// that set them are kept as its operands, and become NZCV only where
+// something needs them as such: a condition after a compare is a compare.
+
+// Results of a block's function.
+const (
+	wbContinue = 0
+	wbHost     = 1
+	wbSyscall  = 2
+	wbShort    = 3
+)
+
+// wjMaxBlock is the most instructions in a block.
+const wjMaxBlock = 64
+
+// How the translator has the flags.
+const (
+	fkMem   = iota // in kw_regs
+	fkLocal        // as NZCV in the local nz
+	fkSub          // those of fa - fb, of fw bits
+	fkAdd          // those of fa + fb
+	fkLogic        // those of the result fr: N and Z, C and V clear
+)
+
+// Parameters of a block's function.
+const (
+	lRegs = 0
+	lPage = 1
+)
+
+type wtr struct {
+	c      w.Code
+	locals []byte
+	x      [32]uint32 // 1 + the local of a guest register (31 is SP), 0 if none
+	dirty  uint32
+	fk     uint8
+	fw     uint32
+	fdirty bool // fkLocal: nz differs from kw_regs
+
+	fa, fb, fr, fs, va, base, t0, t1, t2, t3 uint32 // i64
+	nz, fz, ft, e, h, h2, u0                 uint32 // i32
+	// What an exit leaves for the block's last code (exit): the pc, the
+	// result, the budget to give back and how the flags are (flagKind).
+	xpc, xcode, xrefund, xfk uint32
+	fkinds                   uint8 // the flag kinds of the exits
+
+	page []byte // the page's code
+	off  uint64 // where in the page the block starts
+	i    int    // the instruction being translated, counted from the block's first
+	fill uint32
+	// The exits that leave the block before its end: the constants that
+	// give back the budget of the instructions they did not run, and how
+	// many they ran.
+	refunds []wrefund
+	isa     uint64
+	targets []uint64 // offsets in the page that the block branches to
+}
+
+type wrefund struct{ at, done int }
+
+func newWtr(page []byte, off uint64, isa uint64, fill uint32) *wtr {
+	t := &wtr{page: page, off: off, isa: isa, fill: fill}
+	t.c.Grow(4096)
+	t.locals = make([]byte, 0, 64)
+	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fs, &t.va, &t.base, &t.t0, &t.t1, &t.t2, &t.t3} {
+		*l = t.local(w.I64)
+	}
+	for _, l := range []*uint32{&t.nz, &t.fz, &t.ft, &t.e, &t.h, &t.h2, &t.u0} {
+		*l = t.local(w.I32)
+	}
+	t.xpc, t.xcode, t.xrefund, t.xfk = t.local(w.I64), t.local(w.I32), t.local(w.I64), t.local(w.I32)
+	return t
+}
+
+func (t *wtr) local(ty byte) uint32 {
+	t.locals = append(t.locals, ty)
+	return 2 + uint32(len(t.locals)) - 1
+}
+
+// A snapshot is what the translator knew before an instruction, to forget
+// what it began of one that it then could not translate.
+type wsnap struct {
+	x       [32]uint32
+	dirty   uint32
+	fk      uint8
+	fw      uint32
+	fdirty  bool
+	code    int
+	depth   int
+	targets int
+	refunds int
+	fkinds  uint8
+}
+
+func (t *wtr) save() wsnap {
+	return wsnap{t.x, t.dirty, t.fk, t.fw, t.fdirty, t.c.Len(), t.c.Depth(), len(t.targets), len(t.refunds), t.fkinds}
+}
+
+func (t *wtr) restore(s wsnap) {
+	t.x, t.dirty, t.fk, t.fw, t.fdirty, t.fkinds = s.x, s.dirty, s.fk, s.fw, s.fdirty, s.fkinds
+	t.c.Truncate(s.code, s.depth)
+	t.targets = t.targets[:s.targets]
+	t.refunds = t.refunds[:s.refunds]
+}
+
+func regOff(n int) uint32 {
+	if n == 31 {
+		return regSP
+	}
+	return uint32(8 * n)
+}
+
+// get pushes guest register n (31: SP), loading it the first time.
+func (t *wtr) get(n int) {
+	c := &t.c
+	if t.x[n] == 0 {
+		l := t.local(w.I64)
+		t.x[n] = l + 1
+		c.LocalGet(lRegs)
+		c.Mem(w.I64Load, 0, 3, regOff(n))
+		c.LocalTee(l)
+		return
+	}
+	c.LocalGet(t.x[n] - 1)
+}
+
+// set pops a value into guest register n (31: SP).
+func (t *wtr) set(n int) {
+	if t.x[n] == 0 {
+		t.x[n] = t.local(w.I64) + 1
+	}
+	t.c.LocalSet(t.x[n] - 1)
+	t.dirty |= 1 << n
+}
+
+// gx pushes X register r, with 31 the zero register; gsp with 31 SP.
+func (t *wtr) gx(r uint32) {
+	if r == 31 {
+		t.c.I64Const(0)
+		return
+	}
+	t.get(int(r))
+}
+
+func (t *wtr) gsp(r uint32) { t.get(int(r)) }
+
+// gw pushes W register r as an i32.
+func (t *wtr) gw(r uint32) {
+	if r == 31 {
+		t.c.I32Const(0)
+		return
+	}
+	t.get(int(r))
+	t.c.Op(w.I32WrapI64)
+}
+
+// sx pops into X register r, with 31 the zero register; ssp with 31 SP.
+func (t *wtr) sx(r uint32) {
+	if r == 31 {
+		t.c.Drop()
+		return
+	}
+	t.set(int(r))
+}
+
+func (t *wtr) ssp(r uint32) { t.set(int(r)) }
+
+// trunc makes the i64 on the stack a W value if sf is 0.
+func (t *wtr) trunc(sf uint32) {
+	if sf == 0 {
+		t.c.Op(w.I32WrapI64, w.I64ExtendI32U)
+	}
+}
+
+func (t *wtr) pushPC(k int, d int64) {
+	t.c.LocalGet(lPage)
+	t.c.I64Const(int64(t.off) + 4*int64(k) + d)
+	t.c.Op(w.I64Add)
+}
+
+// Exits.
+//
+// The block's code is in a block that every exit branches out of, to the
+// block's last code, which writes back the registers that the block
+// changes and the flags as the exit left them. The registers that the block
+// changes anywhere are loaded at its start, so that an exit before the
+// change writes back what was there.
+
+// flagKind says how an exit leaves the flags: 0 as they are in kw_regs,
+// 1 in nz, and from 2 on lazily as fk and fw say.
+func (t *wtr) flagKind() uint8 {
+	switch {
+	case t.fk == fkMem || t.fk == fkLocal && !t.fdirty:
+		return 0
+	case t.fk == fkLocal:
+		return 1
+	}
+	k := 2 * (t.fk - fkSub + 1)
+	if t.fw == 32 {
+		k++
+	}
+	return k
+}
+
+// leave sets what the exit leaves and branches to the block's last code.
+func (t *wtr) leave(pc func(), code int32, refund func()) {
+	c := &t.c
+	pc()
+	c.LocalSet(t.xpc)
+	c.I32Const(code)
+	c.LocalSet(t.xcode)
+	refund()
+	c.LocalSet(t.xrefund)
+	k := t.flagKind()
+	t.fkinds |= 1 << k
+	c.I32Const(int32(k))
+	c.LocalSet(t.xfk)
+	if c.Depth() < 1 {
+		panic("a64: an exit outside the block's code")
+	}
+	c.Br(uint32(c.Depth() - 1))
+}
+
+// exit leaves the block before its end, with done of its instructions
+// run, at the pc that pc pushes, with result code.
+func (t *wtr) exit(done int, pc func(), code int32) {
+	t.leave(pc, code, func() { t.refunds = append(t.refunds, wrefund{t.c.I64ConstFixed(0), done}) })
+}
+
+// exitEnd leaves the block at its end.
+func (t *wtr) exitEnd(pc func(), code int32) { t.leave(pc, code, func() { t.c.I64Const(0) }) }
+
+// tail is the block's last code, where every exit goes.
+func (t *wtr) tail() {
+	c := &t.c
+	for n := range 32 {
+		if t.dirty&(1<<n) != 0 {
+			c.LocalGet(lRegs)
+			c.LocalGet(t.x[n] - 1)
+			c.Mem(w.I64Store, 0, 3, regOff(n))
+		}
+	}
+	for k := uint8(1); k < 8; k++ {
+		if t.fkinds&(1<<k) == 0 {
+			continue
+		}
+		c.LocalGet(t.xfk)
+		c.I32Const(int32(k))
+		c.Op(w.I32Eq)
+		c.If(w.Void)
+		c.LocalGet(lRegs)
+		t.fk, t.fw = fkLocal, 64
+		if k >= 2 {
+			t.fk = uint8(fkSub + (k-2)/2)
+			if k&1 != 0 {
+				t.fw = 32
+			}
+		}
+		t.nzcv()
+		c.Mem(w.I32Store, 0, 2, regNZCV)
+		c.End()
+	}
+	c.LocalGet(lRegs)
+	c.LocalGet(t.xpc)
+	c.Mem(w.I64Store, 0, 3, regPC)
+	c.I32Const(0)
+	c.I32Const(0)
+	c.Mem(w.I64Load, 1, 3, wjBudget)
+	c.LocalGet(t.xrefund)
+	c.Op(w.I64Add)
+	c.Mem(w.I64Store, 1, 3, wjBudget)
+	c.LocalGet(t.xcode)
+}
+
+func (t *wtr) exitAt(k int, code int32) { t.exit(k, func() { t.pushPC(k, 0) }, code) }
+
+// target notes a branch to d bytes from the instruction.
+func (t *wtr) target(d int64) {
+	at := int64(t.off) + 4*int64(t.i) + d
+	if at >= 0 && at < 4096 {
+		t.targets = append(t.targets, uint64(at))
+	}
+}
+
+// side leaves the block for the branch d bytes ahead if the i32 on the
+// stack is not zero.
+func (t *wtr) side(d int64) {
+	t.c.If(w.Void)
+	t.exit(t.i+1, func() { t.pushPC(t.i, d) }, wbContinue)
+	t.c.End()
+	t.target(d)
+}
+
+// Flags.
+
+// nzcv pushes the flags as kw_regs has them, without changing how the
+// translator has them.
+func (t *wtr) nzcv() {
+	c := &t.c
+	switch t.fk {
+	case fkMem:
+		c.LocalGet(lRegs)
+		c.Mem(w.I32Load, 0, 2, regNZCV)
+	case fkLocal:
+		c.LocalGet(t.nz)
+	case fkLogic:
+		if t.fw == 64 {
+			c.LocalGet(t.fr)
+			c.I64Const(63)
+			c.Op(w.I64ShrU, w.I32WrapI64)
+			c.I32Const(31)
+			c.Op(w.I32Shl)
+			c.LocalGet(t.fr)
+			c.Op(w.I64Eqz)
+		} else {
+			c.LocalGet(t.fr)
+			c.Op(w.I32WrapI64)
+			c.I32Const(-1 << 31)
+			c.Op(w.I32And)
+			c.LocalGet(t.fr)
+			c.Op(w.I64Eqz)
+		}
+		c.I32Const(30)
+		c.Op(w.I32Shl, w.I32Or)
+	default:
+		t.arith(t.fk == fkSub)
+	}
+}
+
+// arith pushes NZCV of fa - fb (sub) or fa + fb, of fw bits.
+func (t *wtr) arith(sub bool) {
+	c := &t.c
+	if t.fw == 64 {
+		c.LocalGet(t.fa)
+		c.LocalGet(t.fb)
+		if sub {
+			c.Op(w.I64Sub)
+		} else {
+			c.Op(w.I64Add)
+		}
+		c.LocalSet(t.fs)
+		// N
+		c.LocalGet(t.fs)
+		c.I64Const(63)
+		c.Op(w.I64ShrU, w.I32WrapI64)
+		c.I32Const(31)
+		c.Op(w.I32Shl)
+		// Z
+		c.LocalGet(t.fs)
+		c.Op(w.I64Eqz)
+		c.I32Const(30)
+		c.Op(w.I32Shl, w.I32Or)
+		// C
+		if sub {
+			c.LocalGet(t.fa)
+			c.LocalGet(t.fb)
+			c.Op(w.I64GeU)
+		} else {
+			c.LocalGet(t.fs)
+			c.LocalGet(t.fa)
+			c.Op(w.I64LtU)
+		}
+		c.I32Const(29)
+		c.Op(w.I32Shl, w.I32Or)
+		// V: sub (a^b)&(a^r), add (a^r)&(b^r)
+		c.LocalGet(t.fa)
+		if sub {
+			c.LocalGet(t.fb)
+		} else {
+			c.LocalGet(t.fs)
+		}
+		c.Op(w.I64Xor)
+		if sub {
+			c.LocalGet(t.fa)
+		} else {
+			c.LocalGet(t.fb)
+		}
+		c.LocalGet(t.fs)
+		c.Op(w.I64Xor, w.I64And)
+		c.I64Const(63)
+		c.Op(w.I64ShrU, w.I32WrapI64)
+		c.I32Const(28)
+		c.Op(w.I32Shl, w.I32Or)
+		return
+	}
+	// 32 bits: the operands are zero-extended in fa and fb.
+	c.LocalGet(t.fa)
+	c.Op(w.I32WrapI64)
+	c.LocalGet(t.fb)
+	c.Op(w.I32WrapI64)
+	if sub {
+		c.Op(w.I32Sub)
+	} else {
+		c.Op(w.I32Add)
+	}
+	c.LocalTee(t.ft)
+	c.I32Const(-1 << 31)
+	c.Op(w.I32And)
+	c.LocalGet(t.ft)
+	c.Op(w.I32Eqz)
+	c.I32Const(30)
+	c.Op(w.I32Shl, w.I32Or)
+	if sub {
+		c.LocalGet(t.fa)
+		c.LocalGet(t.fb)
+		c.Op(w.I64GeU)
+	} else {
+		c.LocalGet(t.ft)
+		c.LocalGet(t.fa)
+		c.Op(w.I32WrapI64)
+		c.Op(w.I32LtU)
+	}
+	c.I32Const(29)
+	c.Op(w.I32Shl, w.I32Or)
+	// V: sub (a^b)&(a^r), add (a^r)&(b^r)
+	c.LocalGet(t.fa)
+	c.Op(w.I32WrapI64)
+	if sub {
+		c.LocalGet(t.fb)
+		c.Op(w.I32WrapI64)
+	} else {
+		c.LocalGet(t.ft)
+	}
+	c.Op(w.I32Xor)
+	if sub {
+		c.LocalGet(t.fa)
+		c.Op(w.I32WrapI64)
+	} else {
+		c.LocalGet(t.fb)
+		c.Op(w.I32WrapI64)
+	}
+	c.LocalGet(t.ft)
+	c.Op(w.I32Xor, w.I32And)
+	c.I32Const(-1 << 31)
+	c.Op(w.I32And)
+	c.I32Const(3)
+	c.Op(w.I32ShrU, w.I32Or)
+}
+
+// materialize makes the translator have the flags in nz.
+func (t *wtr) materialize() {
+	switch t.fk {
+	case fkLocal:
+		return
+	case fkMem:
+		t.nzcv()
+		t.c.LocalSet(t.nz)
+		t.fk, t.fdirty = fkLocal, false
+	default:
+		t.nzcv()
+		t.c.LocalSet(t.nz)
+		t.fk, t.fdirty = fkLocal, true
+	}
+}
+
+// setFlags pops NZCV into the flags.
+func (t *wtr) setFlags() {
+	t.c.LocalSet(t.nz)
+	t.fk, t.fdirty = fkLocal, true
+}
+
+// cond pushes an i32 that is not zero if condition cc holds.
+func (t *wtr) cond(cc uint32) {
+	c := &t.c
+	if cc >= 14 {
+		c.I32Const(1)
+		return
+	}
+	w64 := t.fw == 64
+	ops := func(a, b uint32) {
+		c.LocalGet(a)
+		if !w64 {
+			c.Op(w.I32WrapI64)
+		}
+		c.LocalGet(b)
+		if !w64 {
+			c.Op(w.I32WrapI64)
+		}
+	}
+	pick := func(op64, op32 byte) {
+		if w64 {
+			c.Op(op64)
+		} else {
+			c.Op(op32)
+		}
+	}
+	// sign pushes whether the value that v pushes is negative.
+	sign := func(v func()) {
+		v()
+		if w64 {
+			c.I64Const(0)
+			c.Op(w.I64LtS)
+		} else {
+			c.I32Const(0)
+			c.Op(w.I32LtS)
+		}
+	}
+	switch t.fk {
+	case fkSub:
+		cmp := [14][2]byte{
+			{w.I64Eq, w.I32Eq}, {w.I64Ne, w.I32Ne},
+			{w.I64GeU, w.I32GeU}, {w.I64LtU, w.I32LtU},
+			{}, {}, {}, {},
+			{w.I64GtU, w.I32GtU}, {w.I64LeU, w.I32LeU},
+			{w.I64GeS, w.I32GeS}, {w.I64LtS, w.I32LtS},
+			{w.I64GtS, w.I32GtS}, {w.I64LeS, w.I32LeS},
+		}
+		switch cc {
+		case 4, 5: // MI, PL
+			sign(func() { ops(t.fa, t.fb); pick(w.I64Sub, w.I32Sub) })
+			if cc == 5 {
+				c.Op(w.I32Eqz)
+			}
+			return
+		case 6, 7:
+		default:
+			ops(t.fa, t.fb)
+			pick(cmp[cc][0], cmp[cc][1])
+			return
+		}
+	case fkAdd:
+		switch cc {
+		case 0, 1: // EQ, NE
+			ops(t.fa, t.fb)
+			pick(w.I64Add, w.I32Add)
+			pick(w.I64Eqz, w.I32Eqz)
+			if cc == 1 {
+				c.Op(w.I32Eqz)
+			}
+			return
+		case 4, 5:
+			sign(func() { ops(t.fa, t.fb); pick(w.I64Add, w.I32Add) })
+			if cc == 5 {
+				c.Op(w.I32Eqz)
+			}
+			return
+		}
+	case fkLogic:
+		r := func() {
+			c.LocalGet(t.fr)
+			if !w64 {
+				c.Op(w.I32WrapI64)
+			}
+		}
+		zero := func() {
+			if w64 {
+				c.I64Const(0)
+			} else {
+				c.I32Const(0)
+			}
+		}
+		switch cc {
+		case 0, 1:
+			c.LocalGet(t.fr)
+			c.Op(w.I64Eqz)
+			if cc == 1 {
+				c.Op(w.I32Eqz)
+			}
+		case 2, 6, 8: // CS, VS, HI
+			c.I32Const(0)
+		case 3, 7, 9: // CC, VC, LS
+			c.I32Const(1)
+		case 4, 11: // MI, LT
+			r()
+			zero()
+			pick(w.I64LtS, w.I32LtS)
+		case 5, 10: // PL, GE
+			r()
+			zero()
+			pick(w.I64GeS, w.I32GeS)
+		case 12: // GT
+			r()
+			zero()
+			pick(w.I64GtS, w.I32GtS)
+		case 13: // LE
+			r()
+			zero()
+			pick(w.I64LeS, w.I32LeS)
+		}
+		return
+	}
+	// From NZCV.
+	if t.fk == fkLocal || t.fk == fkMem {
+		t.materialize()
+		t.flagCond(t.nz, cc)
+		return
+	}
+	t.nzcv()
+	c.LocalSet(t.fz)
+	t.flagCond(t.fz, cc)
+}
+
+// flagCond pushes whether cc holds for the NZCV in local f.
+func (t *wtr) flagCond(f uint32, cc uint32) {
+	c := &t.c
+	bitAt := func(n int32) {
+		c.LocalGet(f)
+		c.I32Const(n)
+		c.Op(w.I32ShrU)
+		c.I32Const(1)
+		c.Op(w.I32And)
+	}
+	nv := func() { // N ^ V, in bit 0
+		c.LocalGet(f)
+		c.I32Const(31)
+		c.Op(w.I32ShrU)
+		c.LocalGet(f)
+		c.I32Const(28)
+		c.Op(w.I32ShrU, w.I32Xor)
+		c.I32Const(1)
+		c.Op(w.I32And)
+	}
+	switch cc >> 1 {
+	case 0:
+		bitAt(30)
+	case 1:
+		bitAt(29)
+	case 2:
+		bitAt(31)
+	case 3:
+		bitAt(28)
+	case 4: // C and not Z
+		c.LocalGet(f)
+		c.I32Const(0x60000000)
+		c.Op(w.I32And)
+		c.I32Const(0x20000000)
+		c.Op(w.I32Eq)
+	case 5: // N == V
+		nv()
+		c.Op(w.I32Eqz)
+	case 6: // not Z and N == V
+		nv()
+		bitAt(30)
+		c.Op(w.I32Or, w.I32Eqz)
+	}
+	if cc&1 != 0 {
+		c.Op(w.I32Eqz)
+	}
+}
+
+// carry pushes C as an i64 of 0 or 1.
+func (t *wtr) carry() {
+	t.cond(2)
+	t.c.I32Const(0)
+	t.c.Op(w.I32Ne, w.I64ExtendI32U)
+}
+
+// body translates the block's instructions and returns how many it has.
+// Its code is in the block that exits leave.
+func (t *wtr) body() int {
+	t.c.Block(w.Void)
+	k := 0
+	for ; ; k++ {
+		at := t.off + 4*uint64(k)
+		if at >= 4096 || k == wjMaxBlock {
+			t.exitEnd(func() { t.pushPC(k, 0) }, wbContinue)
+			return k
+		}
+		inst := binary.LittleEndian.Uint32(t.page[at:])
+		s := t.save()
+		t.i = k
+		ok, end := t.one(inst)
+		if !ok {
+			t.restore(s)
+			t.exitEnd(func() { t.pushPC(k, 0) }, wbHost)
+			return k
+		}
+		if end {
+			return k + 1
+		}
+	}
+}
+
+// one translates an instruction. ok is false if it cannot, and end says that
+// the instruction ends the block.
+func (t *wtr) one(inst uint32) (ok, end bool) {
+	switch op0 := inst >> 25 & 15; {
+	case op0&14 == 8:
+		return t.dpImm(inst), false
+	case op0&14 == 10:
+		return t.branchSys(inst)
+	case op0&5 == 4:
+		return t.mem(inst), false
+	case op0&7 == 5:
+		return t.dpReg(inst), false
+	case op0&7 == 7:
+		return t.simd(inst), false
+	}
+	return false, false
+}
+
+func (t *wtr) addSub(inst, sf uint32, x, y func(), sp bool) {
+	c := &t.c
+	sub, setf := inst>>30&1 != 0, inst>>29&1 != 0
+	op := byte(w.I64Add)
+	if sub {
+		op = w.I64Sub
+	}
+	if setf {
+		x()
+		t.trunc(sf)
+		c.LocalSet(t.fa)
+		y()
+		t.trunc(sf)
+		c.LocalSet(t.fb)
+		c.LocalGet(t.fa)
+		c.LocalGet(t.fb)
+		c.Op(op)
+		t.trunc(sf)
+		t.sx(rd(inst))
+		t.fk, t.fw = fkAdd, 32<<sf
+		if sub {
+			t.fk = fkSub
+		}
+		return
+	}
+	x()
+	y()
+	c.Op(op)
+	t.trunc(sf)
+	if sp {
+		t.ssp(rd(inst))
+	} else {
+		t.sx(rd(inst))
+	}
+}
+
+func (t *wtr) logical(inst, sf uint32, x, y func(), sp bool) {
+	c := &t.c
+	opc := inst >> 29 & 3
+	x()
+	y()
+	c.Op([4]byte{w.I64And, w.I64Or, w.I64Xor, w.I64And}[opc])
+	t.trunc(sf)
+	switch {
+	case opc == 3:
+		c.LocalTee(t.fr)
+		t.sx(rd(inst))
+		t.fk, t.fw = fkLogic, 32<<sf
+	case sp:
+		t.ssp(rd(inst))
+	default:
+		t.sx(rd(inst))
+	}
+}
+
+// rotr pushes local l rotated right by n in a register of sf's width.
+func (t *wtr) rotr(l uint32, n, sf uint32) {
+	c := &t.c
+	c.LocalGet(l)
+	if n%width(sf) == 0 {
+		return
+	}
+	if sf == 1 {
+		c.I64Const(int64(n))
+		c.Op(w.I64Rotr)
+		return
+	}
+	c.Op(w.I32WrapI64)
+	c.I32Const(int32(n))
+	c.Op(w.I32Rotr, w.I64ExtendI32U)
+}
+
+func (t *wtr) dpImm(inst uint32) bool {
+	c := &t.c
+	sf := inst >> 31
+	wd := width(sf)
+	switch inst >> 23 & 7 {
+	case 0, 1: // ADR, ADRP
+		imm := int64(sextend(uint64(inst>>5&0x7ffff<<2|inst>>29&3), 21))
+		if sf == 0 {
+			t.pushPC(t.i, imm)
+		} else {
+			c.LocalGet(lPage)
+			c.I64Const(imm << 12)
+			c.Op(w.I64Add)
+		}
+		t.sx(rd(inst))
+	case 2: // ADD, SUB (immediate)
+		imm := int64(inst >> 10 & 0xfff)
+		if inst>>22&1 != 0 {
+			imm <<= 12
+		}
+		t.addSub(inst, sf, func() { t.gsp(rn(inst)) }, func() { c.I64Const(imm) }, true)
+	case 4: // logical (immediate)
+		if sf == 0 && inst>>22&1 != 0 {
+			return false
+		}
+		imm, _, ok := decodeBitMasks(inst>>22&1, inst>>10&63, inst>>16&63, true, wd)
+		if !ok {
+			return false
+		}
+		t.logical(inst, sf, func() { t.gx(rn(inst)) }, func() { c.I64Const(int64(imm)) }, true)
+	case 5: // MOVN, MOVZ, MOVK
+		opc, hw := inst>>29&3, inst>>21&3
+		if opc == 1 || sf == 0 && hw >= 2 {
+			return false
+		}
+		shift := 16 * hw
+		imm := uint64(inst>>5&0xffff) << shift
+		switch opc {
+		case 0:
+			c.I64Const(int64(^imm & ones(wd)))
+		case 2:
+			c.I64Const(int64(imm))
+		case 3:
+			t.gx(rd(inst))
+			c.I64Const(int64(^(uint64(0xffff) << shift)))
+			c.Op(w.I64And)
+			c.I64Const(int64(imm))
+			c.Op(w.I64Or)
+			t.trunc(sf)
+		}
+		t.sx(rd(inst))
+	case 6: // SBFM, BFM, UBFM
+		opc, n, immr, imms := inst>>29&3, inst>>22&1, inst>>16&63, inst>>10&63
+		if opc == 3 || n != sf || sf == 0 && (immr|imms)&32 != 0 {
+			return false
+		}
+		wmask, tmask, ok := decodeBitMasks(n, imms, immr, false, wd)
+		if !ok {
+			return false
+		}
+		t.gx(rn(inst))
+		t.trunc(sf)
+		c.LocalSet(t.t0)
+		t.rotr(t.t0, immr, sf)
+		c.I64Const(int64(wmask))
+		c.Op(w.I64And)
+		c.LocalSet(t.t1) // bot
+		switch opc {
+		case 0: // SBFM
+			c.I64Const(0)
+			c.LocalGet(t.t0)
+			c.I64Const(int64(imms))
+			c.Op(w.I64ShrU)
+			c.I64Const(1)
+			c.Op(w.I64And, w.I64Sub)
+			c.I64Const(int64(ones(wd) &^ tmask))
+			c.Op(w.I64And)
+			c.LocalGet(t.t1)
+			c.I64Const(int64(tmask))
+			c.Op(w.I64And, w.I64Or)
+		case 1: // BFM
+			t.gx(rd(inst))
+			t.trunc(sf)
+			c.LocalSet(t.t2)
+			c.LocalGet(t.t2)
+			c.I64Const(int64(ones(wd) &^ wmask))
+			c.Op(w.I64And)
+			c.LocalGet(t.t1)
+			c.Op(w.I64Or)
+			c.LocalSet(t.t1)
+			c.LocalGet(t.t2)
+			c.I64Const(int64(ones(wd) &^ tmask))
+			c.Op(w.I64And)
+			c.LocalGet(t.t1)
+			c.I64Const(int64(tmask))
+			c.Op(w.I64And, w.I64Or)
+		case 2: // UBFM
+			c.LocalGet(t.t1)
+			c.I64Const(int64(tmask))
+			c.Op(w.I64And)
+		}
+		t.sx(rd(inst))
+	case 7: // EXTR
+		if inst>>29&3 != 0 || inst>>21&1 != 0 || inst>>22&1 != sf || sf == 0 && inst>>15&1 != 0 {
+			return false
+		}
+		lsb := inst >> 10 & 63
+		switch {
+		case lsb == 0:
+			t.gx(rm(inst))
+			t.trunc(sf)
+		case sf == 1:
+			t.gx(rm(inst))
+			c.I64Const(int64(lsb))
+			c.Op(w.I64ShrU)
+			t.gx(rn(inst))
+			c.I64Const(int64(64 - lsb))
+			c.Op(w.I64Shl, w.I64Or)
+		default:
+			t.gw(rm(inst))
+			c.I32Const(int32(lsb))
+			c.Op(w.I32ShrU)
+			t.gw(rn(inst))
+			c.I32Const(int32(32 - lsb))
+			c.Op(w.I32Shl, w.I32Or, w.I64ExtendI32U)
+		}
+		t.sx(rd(inst))
+	default:
+		return false
+	}
+	return true
+}
+
+// shifted pushes register r shifted as shift says by amount, in sf's width.
+func (t *wtr) shifted(r, shift, amount, sf uint32) {
+	c := &t.c
+	t.gx(r)
+	t.trunc(sf)
+	if amount == 0 {
+		return
+	}
+	switch shift {
+	case 0:
+		c.I64Const(int64(amount))
+		c.Op(w.I64Shl)
+		t.trunc(sf)
+	case 1:
+		c.I64Const(int64(amount))
+		c.Op(w.I64ShrU)
+	case 2:
+		if sf == 1 {
+			c.I64Const(int64(amount))
+			c.Op(w.I64ShrS)
+		} else {
+			c.Op(w.I32WrapI64)
+			c.I32Const(int32(amount))
+			c.Op(w.I32ShrS, w.I64ExtendI32U)
+		}
+	case 3:
+		if sf == 1 {
+			c.I64Const(int64(amount))
+			c.Op(w.I64Rotr)
+		} else {
+			c.Op(w.I32WrapI64)
+			c.I32Const(int32(amount))
+			c.Op(w.I32Rotr, w.I64ExtendI32U)
+		}
+	}
+}
+
+// extended pushes register r extended as option says and shifted left.
+func (t *wtr) extended(r, option, shift uint32) {
+	c := &t.c
+	t.gx(r)
+	switch size := 8 << (option & 3); {
+	case size == 64:
+	case option&4 != 0:
+		c.Op([3]byte{w.I64Extend8S, w.I64Extend16S, w.I64Extend32S}[option&3])
+	default:
+		c.I64Const(int64(ones(uint32(size))))
+		c.Op(w.I64And)
+	}
+	if shift != 0 {
+		c.I64Const(int64(shift))
+		c.Op(w.I64Shl)
+	}
+}
+
+func (t *wtr) dpReg(inst uint32) bool {
+	c := &t.c
+	sf := inst >> 31
+	wd := width(sf)
+	if inst>>28&1 == 0 {
+		switch {
+		case inst>>24&1 == 0: // logical (shifted register)
+			amount := inst >> 10 & 63
+			if sf == 0 && amount >= 32 {
+				return false
+			}
+			y := func() {
+				t.shifted(rm(inst), inst>>22&3, amount, sf)
+				if inst>>21&1 != 0 {
+					c.I64Const(int64(ones(wd)))
+					c.Op(w.I64Xor)
+				}
+			}
+			t.logical(inst, sf, func() { t.gx(rn(inst)) }, y, false)
+		case inst>>21&1 == 0: // add, sub (shifted register)
+			shift, amount := inst>>22&3, inst>>10&63
+			if shift == 3 || sf == 0 && amount >= 32 {
+				return false
+			}
+			t.addSub(inst, sf, func() { t.gx(rn(inst)) }, func() { t.shifted(rm(inst), shift, amount, sf) }, false)
+		default: // add, sub (extended register)
+			amount := inst >> 10 & 7
+			if inst>>22&3 != 0 || amount > 4 {
+				return false
+			}
+			t.addSub(inst, sf, func() { t.gsp(rn(inst)) }, func() { t.extended(rm(inst), inst>>13&7, amount) }, true)
+		}
+		return true
+	}
+	switch op2 := inst >> 21 & 15; {
+	case op2 == 0: // ADC, ADCS, SBC, SBCS
+		if inst>>10&63 != 0 {
+			return false
+		}
+		t.gx(rn(inst))
+		t.trunc(sf)
+		c.LocalSet(t.t0)
+		t.gx(rm(inst))
+		if inst>>30&1 != 0 {
+			c.I64Const(int64(ones(wd)))
+			c.Op(w.I64Xor)
+		}
+		t.trunc(sf)
+		c.LocalSet(t.t1)
+		t.carry()
+		c.LocalSet(t.t2)
+		if inst>>29&1 == 0 {
+			c.LocalGet(t.t0)
+			c.LocalGet(t.t1)
+			c.Op(w.I64Add)
+			c.LocalGet(t.t2)
+			c.Op(w.I64Add)
+			t.trunc(sf)
+			t.sx(rd(inst))
+			return true
+		}
+		t.adcs(sf)
+		c.LocalGet(t.fs)
+		t.sx(rd(inst))
+	case op2 == 2: // CCMN, CCMP
+		if inst>>10&1 != 0 || inst>>4&1 != 0 || inst>>29&1 == 0 {
+			return false
+		}
+		t.cond(inst >> 12 & 15)
+		c.LocalSet(t.u0)
+		t.gx(rn(inst))
+		t.trunc(sf)
+		c.LocalSet(t.fa)
+		if inst>>11&1 != 0 {
+			c.I64Const(int64(inst >> 16 & 31))
+		} else {
+			t.gx(rm(inst))
+			t.trunc(sf)
+		}
+		c.LocalSet(t.fb)
+		t.fw = wd
+		t.arith(inst>>30&1 != 0)
+		c.I32Const(int32((inst & 15) << 28))
+		c.LocalGet(t.u0)
+		c.Select()
+		t.setFlags()
+	case op2 == 4: // CSEL, CSINC, CSINV, CSNEG
+		op := inst >> 10 & 3
+		if inst>>29&1 != 0 || op > 1 {
+			return false
+		}
+		t.gx(rn(inst))
+		t.gx(rm(inst))
+		if inst>>30&1 != 0 {
+			c.I64Const(-1)
+			c.Op(w.I64Xor)
+		}
+		if op != 0 {
+			c.I64Const(1)
+			c.Op(w.I64Add)
+		}
+		t.cond(inst >> 12 & 15)
+		c.Select()
+		t.trunc(sf)
+		t.sx(rd(inst))
+	case op2 == 6 && inst>>30&1 == 0:
+		if inst>>29&1 != 0 {
+			return false
+		}
+		return t.twoSource(inst, sf)
+	case op2 == 6:
+		if inst>>29&1 != 0 || inst>>16&31 != 0 {
+			return false
+		}
+		return t.oneSource(inst, sf)
+	case op2&8 != 0:
+		return t.threeSource(inst, sf)
+	default:
+		return false
+	}
+	return true
+}
+
+// adcs computes t0 + t1 + t2 (the carry) into fs and sets the flags.
+func (t *wtr) adcs(sf uint32) {
+	c := &t.c
+	if sf == 1 {
+		c.LocalGet(t.t0)
+		c.LocalGet(t.t1)
+		c.Op(w.I64Add)
+		c.LocalTee(t.t3)
+		c.LocalGet(t.t2)
+		c.Op(w.I64Add)
+		c.LocalSet(t.fs)
+		// N, Z
+		c.LocalGet(t.fs)
+		c.I64Const(63)
+		c.Op(w.I64ShrU, w.I32WrapI64)
+		c.I32Const(31)
+		c.Op(w.I32Shl)
+		c.LocalGet(t.fs)
+		c.Op(w.I64Eqz)
+		c.I32Const(30)
+		c.Op(w.I32Shl, w.I32Or)
+		// C
+		c.LocalGet(t.t3)
+		c.LocalGet(t.t0)
+		c.Op(w.I64LtU)
+		c.LocalGet(t.fs)
+		c.LocalGet(t.t3)
+		c.Op(w.I64LtU, w.I32Or)
+		c.I32Const(29)
+		c.Op(w.I32Shl, w.I32Or)
+		// V
+		c.LocalGet(t.t0)
+		c.LocalGet(t.fs)
+		c.Op(w.I64Xor)
+		c.LocalGet(t.t1)
+		c.LocalGet(t.fs)
+		c.Op(w.I64Xor, w.I64And)
+		c.I64Const(63)
+		c.Op(w.I64ShrU, w.I32WrapI64)
+		c.I32Const(28)
+		c.Op(w.I32Shl, w.I32Or)
+		t.setFlags()
+		return
+	}
+	c.LocalGet(t.t0)
+	c.LocalGet(t.t1)
+	c.Op(w.I64Add)
+	c.LocalGet(t.t2)
+	c.Op(w.I64Add)
+	c.LocalTee(t.t3)
+	c.Op(w.I32WrapI64, w.I64ExtendI32U)
+	c.LocalSet(t.fs)
+	c.LocalGet(t.fs)
+	c.Op(w.I32WrapI64)
+	c.I32Const(-1 << 31)
+	c.Op(w.I32And)
+	c.LocalGet(t.fs)
+	c.Op(w.I64Eqz)
+	c.I32Const(30)
+	c.Op(w.I32Shl, w.I32Or)
+	c.LocalGet(t.t3)
+	c.I64Const(32)
+	c.Op(w.I64ShrU, w.I32WrapI64)
+	c.I32Const(29)
+	c.Op(w.I32Shl, w.I32Or)
+	c.LocalGet(t.t0)
+	c.LocalGet(t.fs)
+	c.Op(w.I64Xor)
+	c.LocalGet(t.t1)
+	c.LocalGet(t.fs)
+	c.Op(w.I64Xor, w.I64And, w.I32WrapI64)
+	c.I32Const(-1 << 31)
+	c.Op(w.I32And)
+	c.I32Const(3)
+	c.Op(w.I32ShrU, w.I32Or)
+	t.setFlags()
+}
+
+func (t *wtr) twoSource(inst, sf uint32) bool {
+	c := &t.c
+	switch op := inst >> 10 & 63; op {
+	case 2, 3: // UDIV, SDIV
+		t.gx(rn(inst))
+		t.trunc(sf)
+		c.LocalSet(t.t0)
+		t.gx(rm(inst))
+		t.trunc(sf)
+		c.LocalSet(t.t1)
+		c.LocalGet(t.t1)
+		c.Op(w.I64Eqz)
+		c.If(w.I64)
+		c.I64Const(0)
+		c.Else()
+		if op == 2 {
+			c.LocalGet(t.t0)
+			c.LocalGet(t.t1)
+			c.Op(w.I64DivU)
+		} else {
+			c.LocalGet(t.t1)
+			if sf == 0 {
+				c.I64Const(0xffffffff)
+			} else {
+				c.I64Const(-1)
+			}
+			c.Op(w.I64Eq)
+			c.If(w.I64)
+			c.I64Const(0)
+			c.LocalGet(t.t0)
+			c.Op(w.I64Sub)
+			c.Else()
+			if sf == 1 {
+				c.LocalGet(t.t0)
+				c.LocalGet(t.t1)
+				c.Op(w.I64DivS)
+			} else {
+				c.LocalGet(t.t0)
+				c.Op(w.I32WrapI64)
+				c.LocalGet(t.t1)
+				c.Op(w.I32WrapI64, w.I32DivS, w.I64ExtendI32U)
+			}
+			c.End()
+		}
+		c.End()
+		t.trunc(sf)
+		t.sx(rd(inst))
+	case 8, 9, 10, 11: // LSLV, LSRV, ASRV, RORV
+		if sf == 1 {
+			t.gx(rn(inst))
+			t.gx(rm(inst))
+			c.Op([4]byte{w.I64Shl, w.I64ShrU, w.I64ShrS, w.I64Rotr}[op&3])
+		} else {
+			t.gw(rn(inst))
+			t.gw(rm(inst))
+			c.Op([4]byte{w.I32Shl, w.I32ShrU, w.I32ShrS, w.I32Rotr}[op&3], w.I64ExtendI32U)
+		}
+		t.sx(rd(inst))
+	default:
+		return false
+	}
+	return true
+}
+
+// swap pushes ((l >> s) & m) | ((l & m) << s), and stores it in l.
+func (t *wtr) swap(l uint32, s int64, m uint64, sf uint32) {
+	c := &t.c
+	if sf == 1 {
+		c.LocalGet(l)
+		c.I64Const(s)
+		c.Op(w.I64ShrU)
+		c.I64Const(int64(m))
+		c.Op(w.I64And)
+		c.LocalGet(l)
+		c.I64Const(int64(m))
+		c.Op(w.I64And)
+		c.I64Const(s)
+		c.Op(w.I64Shl, w.I64Or)
+	} else {
+		c.LocalGet(l)
+		c.I32Const(int32(s))
+		c.Op(w.I32ShrU)
+		c.I32Const(int32(uint32(m)))
+		c.Op(w.I32And)
+		c.LocalGet(l)
+		c.I32Const(int32(uint32(m)))
+		c.Op(w.I32And)
+		c.I32Const(int32(s))
+		c.Op(w.I32Shl, w.I32Or)
+	}
+	c.LocalSet(l)
+}
+
+func (t *wtr) oneSource(inst, sf uint32) bool {
+	c := &t.c
+	op := inst >> 10 & 63
+	if op > 5 || op == 3 && sf == 0 {
+		return false
+	}
+	// The value in t0 (64 bits) or ft (32 bits).
+	l := t.t0
+	if sf == 1 {
+		t.gx(rn(inst))
+	} else {
+		t.gw(rn(inst))
+		l = t.ft
+	}
+	c.LocalSet(l)
+	done := func() {
+		c.LocalGet(l)
+		if sf == 0 {
+			c.Op(w.I64ExtendI32U)
+		}
+		t.sx(rd(inst))
+	}
+	bytes := func(sf uint32) { // reverses the bytes of l
+		if sf == 1 {
+			t.swap(l, 8, 0x00ff00ff00ff00ff, 1)
+			t.swap(l, 16, 0x0000ffff0000ffff, 1)
+			c.LocalGet(l)
+			c.I64Const(32)
+			c.Op(w.I64Rotr)
+		} else {
+			t.swap(l, 8, 0x00ff00ff, 0)
+			c.LocalGet(l)
+			c.I32Const(16)
+			c.Op(w.I32Rotr)
+		}
+		c.LocalSet(l)
+	}
+	switch {
+	case op == 0: // RBIT
+		if sf == 1 {
+			t.swap(l, 1, 0x5555555555555555, 1)
+			t.swap(l, 2, 0x3333333333333333, 1)
+			t.swap(l, 4, 0x0f0f0f0f0f0f0f0f, 1)
+		} else {
+			t.swap(l, 1, 0x55555555, 0)
+			t.swap(l, 2, 0x33333333, 0)
+			t.swap(l, 4, 0x0f0f0f0f, 0)
+		}
+		bytes(sf)
+	case op == 1: // REV16
+		if sf == 1 {
+			t.swap(l, 8, 0x00ff00ff00ff00ff, 1)
+		} else {
+			t.swap(l, 8, 0x00ff00ff, 0)
+		}
+	case op == 2 && sf == 1: // REV32
+		t.swap(l, 8, 0x00ff00ff00ff00ff, 1)
+		t.swap(l, 16, 0x0000ffff0000ffff, 1)
+	case op == 2 || op == 3: // REV
+		bytes(sf)
+	case op == 4: // CLZ
+		c.LocalGet(l)
+		if sf == 1 {
+			c.Op(w.I64Clz)
+		} else {
+			c.Op(w.I32Clz)
+		}
+		c.LocalSet(l)
+	case op == 5: // CLS
+		c.LocalGet(l)
+		c.LocalGet(l)
+		if sf == 1 {
+			c.I64Const(63)
+			c.Op(w.I64ShrS, w.I64Xor, w.I64Clz)
+			c.I64Const(1)
+			c.Op(w.I64Sub)
+		} else {
+			c.I32Const(31)
+			c.Op(w.I32ShrS, w.I32Xor, w.I32Clz)
+			c.I32Const(1)
+			c.Op(w.I32Sub)
+		}
+		c.LocalSet(l)
+	}
+	done()
+	return true
+}
+
+func (t *wtr) threeSource(inst, sf uint32) bool {
+	c := &t.c
+	op54, op31, o0 := inst>>29&3, inst>>21&7, inst>>15&1
+	if op54 != 0 || sf == 0 && op31 != 0 {
+		return false
+	}
+	switch op31 {
+	case 0: // MADD, MSUB
+		if sf == 1 {
+			t.gx(ra(inst))
+			t.gx(rn(inst))
+			t.gx(rm(inst))
+			c.Op(w.I64Mul)
+			c.Op([2]byte{w.I64Add, w.I64Sub}[o0])
+		} else {
+			t.gw(ra(inst))
+			t.gw(rn(inst))
+			t.gw(rm(inst))
+			c.Op(w.I32Mul)
+			c.Op([2]byte{w.I32Add, w.I32Sub}[o0], w.I64ExtendI32U)
+		}
+		t.sx(rd(inst))
+	case 1, 5: // SMADDL, SMSUBL, UMADDL, UMSUBL
+		ext := byte(w.I64ExtendI32S)
+		if op31 == 5 {
+			ext = w.I64ExtendI32U
+		}
+		t.gx(ra(inst))
+		t.gw(rn(inst))
+		c.Op(ext)
+		t.gw(rm(inst))
+		c.Op(ext, w.I64Mul)
+		c.Op([2]byte{w.I64Add, w.I64Sub}[o0])
+		t.sx(rd(inst))
+	case 2, 6: // SMULH, UMULH
+		if o0 != 0 {
+			return false
+		}
+		const m = 0xffffffff
+		t.gx(rn(inst))
+		c.LocalSet(t.t0)
+		t.gx(rm(inst))
+		c.LocalSet(t.t1)
+		half := func(l uint32, hi bool) {
+			c.LocalGet(l)
+			if hi {
+				c.I64Const(32)
+				c.Op(w.I64ShrU)
+			} else {
+				c.I64Const(m)
+				c.Op(w.I64And)
+			}
+		}
+		// t2 = x1*y0 + (x0*y0 >> 32)
+		half(t.t0, true)
+		half(t.t1, false)
+		c.Op(w.I64Mul)
+		half(t.t0, false)
+		half(t.t1, false)
+		c.Op(w.I64Mul)
+		c.I64Const(32)
+		c.Op(w.I64ShrU, w.I64Add)
+		c.LocalSet(t.t2)
+		// t3 = x0*y1 + (t2 & m)
+		half(t.t0, false)
+		half(t.t1, true)
+		c.Op(w.I64Mul)
+		half(t.t2, false)
+		c.Op(w.I64Add)
+		c.LocalSet(t.t3)
+		// x1*y1 + (t2 >> 32) + (t3 >> 32)
+		half(t.t0, true)
+		half(t.t1, true)
+		c.Op(w.I64Mul)
+		half(t.t2, true)
+		c.Op(w.I64Add)
+		half(t.t3, true)
+		c.Op(w.I64Add)
+		if op31 == 2 {
+			c.LocalGet(t.t0)
+			c.I64Const(63)
+			c.Op(w.I64ShrS)
+			c.LocalGet(t.t1)
+			c.Op(w.I64And, w.I64Sub)
+			c.LocalGet(t.t1)
+			c.I64Const(63)
+			c.Op(w.I64ShrS)
+			c.LocalGet(t.t0)
+			c.Op(w.I64And, w.I64Sub)
+		}
+		t.sx(rd(inst))
+	default:
+		return false
+	}
+	return true
+}
+
+func (t *wtr) branchSys(inst uint32) (ok, end bool) {
+	c := &t.c
+	switch {
+	case inst&0x7c000000 == 0x14000000: // B, BL
+		d := int64(sextend(uint64(inst&0x3ffffff)<<2, 28))
+		if inst>>31 != 0 {
+			t.pushPC(t.i, 4)
+			t.sx(30)
+			t.target(4) // where the call returns
+		}
+		t.exitEnd(func() { t.pushPC(t.i, d) }, wbContinue)
+		t.target(d)
+		return true, true
+	case inst&0x7e000000 == 0x34000000: // CBZ, CBNZ
+		d := int64(sextend(uint64(inst>>5&0x7ffff)<<2, 21))
+		t.gx(rd(inst))
+		t.trunc(inst >> 31)
+		c.Op(w.I64Eqz)
+		if inst>>24&1 != 0 {
+			c.Op(w.I32Eqz)
+		}
+		t.side(d)
+		return true, false
+	case inst&0x7e000000 == 0x36000000: // TBZ, TBNZ
+		d := int64(sextend(uint64(inst>>5&0x3fff)<<2, 16))
+		b := inst>>31<<5 | inst>>19&31
+		t.gx(rd(inst))
+		c.I64Const(int64(b))
+		c.Op(w.I64ShrU)
+		c.I64Const(1)
+		c.Op(w.I64And, w.I32WrapI64)
+		if inst>>24&1 == 0 {
+			c.Op(w.I32Eqz)
+		}
+		t.side(d)
+		return true, false
+	case inst&0xff000010 == 0x54000000: // B.cond
+		d := int64(sextend(uint64(inst>>5&0x7ffff)<<2, 21))
+		if inst&15 >= 14 {
+			t.exitEnd(func() { t.pushPC(t.i, d) }, wbContinue)
+			t.target(d)
+			return true, true
+		}
+		t.cond(inst & 15)
+		t.side(d)
+		return true, false
+	case inst&0xffe0001f == 0xd4000001: // SVC
+		t.exitEnd(func() { t.pushPC(t.i, 4) }, wbSyscall)
+		t.target(4)
+		return true, true
+	case inst&0xffc00000 == 0xd5000000:
+		return t.system(inst), false
+	case inst&0xfe000000 == 0xd6000000: // BR, BLR, RET
+		opc, op2, op3, op4 := inst>>21&15, inst>>16&31, inst>>10&63, inst&31
+		if op2 != 31 || op3 != 0 || op4 != 0 || opc > 2 {
+			return false, false
+		}
+		t.gx(rn(inst))
+		c.LocalSet(t.t0)
+		if opc == 1 {
+			t.pushPC(t.i, 4)
+			t.sx(30)
+			t.target(4)
+		}
+		t.exitEnd(func() { c.LocalGet(t.t0) }, wbContinue)
+		return true, true
+	}
+	return false, false
+}
+
+func (t *wtr) system(inst uint32) bool {
+	c := &t.c
+	l, op0, op1, crn, op2, r := inst>>21&1, inst>>19&3, inst>>16&7, inst>>12&15, inst>>5&7, rd(inst)
+	switch {
+	case op0 == 0 && l == 0 && crn == 2 && op1 == 3 && r == 31: // hints
+		return !(t.isa&isaPAuth != 0 && pacHint(inst))
+	case op0 == 0 && l == 0 && crn == 3 && op1 == 3 && r == 31: // barriers
+		return op2 == 4 || op2 == 5 || op2 == 6
+	case inst&0xffffffe0 == 0xd50b7420: // DC ZVA: 64 bytes of zeros
+		t.gx(r)
+		c.I64Const(-64)
+		c.Op(w.I64And)
+		c.LocalSet(t.va)
+		t.host(64, true)
+		c.I32Const(0)
+		c.I32Const(64)
+		c.MemoryFill(0)
+		return true
+	case op0 >= 2 && l != 0 && constSysreg(inst&0x1fffe0) >= 0:
+		c.I64Const(constSysreg(inst & 0x1fffe0))
+		t.sx(r)
+		return true
+	case op0 >= 2:
+		switch inst & 0x1fffe0 {
+		case regTPIDR0:
+			if l != 0 {
+				c.LocalGet(lRegs)
+				c.Mem(w.I64Load, 0, 3, regTPIDR)
+				t.sx(r)
+			} else {
+				c.LocalGet(lRegs)
+				t.gx(r)
+				c.Mem(w.I64Store, 0, 3, regTPIDR)
+			}
+			return true
+		case regNZCVSys:
+			if l != 0 {
+				t.nzcv()
+				c.Op(w.I64ExtendI32U)
+				t.sx(r)
+			} else {
+				t.gx(r)
+				c.Op(w.I32WrapI64)
+				c.I32Const(-1 << 28)
+				c.Op(w.I32And)
+				t.setFlags()
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// constSysreg is the value of a system register that reads as a constant
+// (readSysreg), or -1.
+func constSysreg(reg uint32) int64 {
+	switch reg {
+	case regCTR:
+		return 0x8444c004
+	case regDCZID:
+		return 4
+	case regCNTFRQ:
+		return 1_000_000_000
+	case regTPIDRRO, regREVIDR:
+		return 0
+	}
+	return -1
+}
+
+// host leaves the address in the kernel's memory of size bytes at the
+// guest address in va on the stack, or leaves the block for the host to run
+// the instruction if the table and the page tables do not give one.
+func (t *wtr) host(size int, write bool) {
+	c := &t.c
+	c.LocalGet(t.va)
+	c.I64Const(12)
+	c.Op(w.I64ShrU, w.I32WrapI64)
+	c.I32Const(wjTLBN - 1)
+	c.Op(w.I32And)
+	c.I32Const(5)
+	c.Op(w.I32Shl)
+	c.LocalTee(t.e)
+	tag := uint32(wjTLB)
+	if write {
+		tag += 8
+	}
+	c.Mem(w.I64Load, 1, 3, tag)
+	c.LocalGet(t.va)
+	if size > 1 {
+		c.I64Const(int64(size - 1))
+		c.Op(w.I64Add)
+	}
+	c.I64Const(-4096)
+	c.Op(w.I64And, w.I64Ne)
+	c.If(w.Void)
+	c.LocalGet(t.va)
+	c.I32Const(int32(size))
+	if write {
+		c.I32Const(1)
+	} else {
+		c.I32Const(0)
+	}
+	c.Call(t.fill)
+	c.Op(w.I32Eqz)
+	c.If(w.Void)
+	t.exitAt(t.i, wbHost)
+	c.End()
+	c.End()
+	c.LocalGet(t.va)
+	c.Op(w.I32WrapI64)
+	c.LocalGet(t.e)
+	c.Mem(w.I32Load, 1, 2, wjTLB+16)
+	c.Op(w.I32Add)
+}
+
+// Loads of a register: how the value is extended.
+const (
+	extZero = iota
+	extSign64
+	extSign32
+)
+
+func (t *wtr) mem(inst uint32) bool {
+	c := &t.c
+	if inst&0x3f000000 == 0x08000000 {
+		return t.exclusive(inst)
+	}
+	m, ok := decodeMem(inst)
+	if !ok {
+		return false
+	}
+	if m.prefetch {
+		return true
+	}
+	ext := extZero
+	if !m.vec && !m.store {
+		switch m.kind {
+		case mSingle:
+			switch inst >> 22 & 3 {
+			case 2:
+				ext = extSign64
+			case 3:
+				ext = extSign32
+			}
+		case mPair:
+			if inst>>30 == 1 {
+				ext = extSign64
+			}
+		case mLiteral:
+			if inst>>30 == 2 {
+				ext = extSign64
+			}
+		}
+	}
+	el := int(m.elem)
+	if el != 1 && el != 2 && el != 4 && el != 8 && el != 16 || !m.vec && el == 16 {
+		return false
+	}
+	// The address.
+	if m.kind == mLiteral {
+		t.pushPC(t.i, m.lit)
+	} else {
+		t.gsp(uint32(m.base))
+		c.LocalTee(t.base)
+		switch {
+		case m.regoff:
+			t.extended(uint32(m.rm), uint32(m.option), uint32(m.shift))
+			c.Op(w.I64Add)
+		case m.disp != 0:
+			c.I64Const(m.disp)
+			c.Op(w.I64Add)
+		}
+	}
+	c.LocalSet(t.va)
+	// A pair is two accesses, which may be on two pages: both are looked
+	// up before either is made.
+	regs := []uint32{uint32(m.rt)}
+	if m.kind == mPair {
+		regs = append(regs, uint32(m.rt2))
+		t.host(el, m.store)
+		c.LocalSet(t.h)
+		c.LocalGet(t.va)
+		c.I64Const(int64(el))
+		c.Op(w.I64Add)
+		c.LocalSet(t.va)
+		t.host(el, m.store)
+		c.LocalSet(t.h2)
+	} else {
+		t.host(int(m.total), m.store)
+		c.LocalSet(t.h)
+	}
+	for k, r := range regs {
+		at := uint32(0)
+		if k == 1 {
+			// The second of a pair, at h2.
+			c.LocalGet(t.h2)
+			c.LocalSet(t.h)
+		}
+		vreg := uint32(regV) + 16*r
+		switch {
+		case m.store && m.vec && el == 16:
+			for half := uint32(0); half < 16; half += 8 {
+				c.LocalGet(t.h)
+				c.LocalGet(lRegs)
+				c.Mem(w.I64Load, 0, 3, vreg+half)
+				c.Mem(w.I64Store, 0, 0, at+half)
+			}
+		case m.store && m.vec:
+			c.LocalGet(t.h)
+			c.LocalGet(lRegs)
+			c.Mem(w.I64Load, 0, 3, vreg)
+			c.Mem(storeOp(el), 0, 0, at)
+		case m.store:
+			c.LocalGet(t.h)
+			t.gx(r)
+			c.Mem(storeOp(el), 0, 0, at)
+		case m.vec && el == 16:
+			for half := uint32(0); half < 16; half += 8 {
+				c.LocalGet(lRegs)
+				c.LocalGet(t.h)
+				c.Mem(w.I64Load, 0, 0, at+half)
+				c.Mem(w.I64Store, 0, 3, vreg+half)
+			}
+		case m.vec:
+			c.LocalGet(lRegs)
+			c.LocalGet(t.h)
+			c.Mem(loadOp(el, extZero), 0, 0, at)
+			c.Mem(w.I64Store, 0, 3, vreg)
+			c.LocalGet(lRegs)
+			c.I64Const(0)
+			c.Mem(w.I64Store, 0, 3, vreg+8)
+		default:
+			c.LocalGet(t.h)
+			c.Mem(loadOp(el, ext), 0, 0, at)
+			if ext == extSign32 {
+				c.Op(w.I64ExtendI32U)
+			}
+			c.LocalSet([2]uint32{t.t0, t.t1}[k])
+		}
+	}
+	if !m.store && !m.vec {
+		for k, r := range regs {
+			c.LocalGet([2]uint32{t.t0, t.t1}[k])
+			t.sx(r)
+		}
+	}
+	if m.wback {
+		c.LocalGet(t.base)
+		c.I64Const(m.wdisp)
+		c.Op(w.I64Add)
+		t.ssp(uint32(m.base))
+	}
+	return true
+}
+
+// exclusive translates the exclusive loads and stores of one register,
+// LDAR and STLR. The exclusive monitor is in the runtime's memory, at
+// wjExcl.
+func (t *wtr) exclusive(inst uint32) bool {
+	c := &t.c
+	size, o2, load, o1, o0 := inst>>30, inst>>23&1, inst>>22&1 != 0, inst>>21&1, inst>>15&1
+	bytes := 1 << size
+	n, r, st, r2 := rn(inst), rd(inst), rm(inst), ra(inst)
+	excl := o2 == 0 && o1 == 0
+	if !excl && !(o2 == 1 && o1 == 0 && o0 == 1 && st == 31 && r2 == 31) {
+		return false
+	}
+	t.gsp(n)
+	c.LocalSet(t.va)
+	if bytes > 1 {
+		// Not aligned: the interpreter judges.
+		c.LocalGet(t.va)
+		c.Op(w.I32WrapI64)
+		c.I32Const(int32(bytes - 1))
+		c.Op(w.I32And)
+		c.If(w.Void)
+		t.exitAt(t.i, wbHost)
+		c.End()
+	}
+	key := int64(exclKey(0, uint8(bytes)))
+	setMonitor := func(v func()) {
+		c.I32Const(0)
+		v()
+		c.Mem(w.I64Store, 1, 3, wjExcl)
+	}
+	none := func() { c.I64Const(-1) }
+	switch {
+	case load:
+		t.host(bytes, false)
+		c.Mem(loadOp(bytes, extZero), 0, 0, 0)
+		c.LocalSet(t.t0)
+		if excl {
+			setMonitor(func() {
+				c.LocalGet(t.va)
+				c.I64Const(key)
+				c.Op(w.I64Or)
+			})
+		}
+		c.LocalGet(t.t0)
+		t.sx(r)
+	case !excl:
+		t.host(bytes, true)
+		t.gx(r)
+		c.Mem(storeOp(bytes), 0, 0, 0)
+	default:
+		// The monitor decides before the address is looked at.
+		t.gx(r)
+		c.LocalSet(t.t0)
+		c.I32Const(0)
+		c.Mem(w.I64Load, 1, 3, wjExcl)
+		c.LocalGet(t.va)
+		c.I64Const(key)
+		c.Op(w.I64Or, w.I64Ne)
+		c.If(w.I64)
+		setMonitor(none)
+		c.I64Const(1)
+		c.Else()
+		t.host(bytes, true)
+		c.LocalGet(t.t0)
+		c.Mem(storeOp(bytes), 0, 0, 0)
+		setMonitor(none)
+		c.I64Const(0)
+		c.End()
+		t.sx(st)
+	}
+	return true
+}
+
+func storeOp(el int) byte {
+	switch el {
+	case 1:
+		return w.I64Store8
+	case 2:
+		return w.I64Store16
+	case 4:
+		return w.I64Store32
+	}
+	return w.I64Store
+}
+
+// loadOp is the load of el bytes, extended as ext says; extSign32 leaves
+// an i32.
+func loadOp(el int, ext int) byte {
+	switch el {
+	case 1:
+		return [3]byte{w.I64Load8U, w.I64Load8S, w.I32Load8S}[ext]
+	case 2:
+		return [3]byte{w.I64Load16U, w.I64Load16S, w.I32Load16S}[ext]
+	case 4:
+		if ext == extSign64 {
+			return w.I64Load32S
+		}
+		return w.I64Load32U
+	}
+	return w.I64Load
+}
+
+// A wasmFunc is a block's function: its locals and its code.
+type wasmFunc struct {
+	locals []byte
+	code   *w.Code
+}
+
+// translateWasm translates the block at offset off of page, and returns its
+// function, how many instructions it has (zero if not even the first could
+// be translated) and the offsets in the page that it branches to.
+func translateWasm(page []byte, off uint64, isa uint64, fill uint32) (f wasmFunc, n int, targets []uint64) {
+	t := newWtr(page, off, isa, fill)
+	n = t.body()
+	if n == 0 {
+		return f, 0, nil
+	}
+	for _, r := range t.refunds {
+		t.c.PatchFixed(r.at, int64(n-r.done))
+	}
+	t.c.End()
+	t.tail()
+	t.c.End()
+	// The budget first: the block runs whole, or the host runs what is
+	// left of it. Then the registers that the block changes.
+	c := new(w.Code)
+	c.Grow(64 + 8*32 + t.c.Len())
+	c.I32Const(0)
+	c.Mem(w.I64Load, 1, 3, wjBudget)
+	c.LocalTee(t.t0)
+	c.I64Const(int64(n))
+	c.Op(w.I64LtS)
+	c.If(w.Void)
+	c.I32Const(wbShort)
+	c.Return()
+	c.End()
+	c.I32Const(0)
+	c.LocalGet(t.t0)
+	c.I64Const(int64(n))
+	c.Op(w.I64Sub)
+	c.Mem(w.I64Store, 1, 3, wjBudget)
+	for r := range 32 {
+		if t.dirty&(1<<r) != 0 {
+			c.LocalGet(lRegs)
+			c.Mem(w.I64Load, 0, 3, regOff(r))
+			c.LocalSet(t.x[r] - 1)
+		}
+	}
+	c.Append(&t.c)
+	return wasmFunc{t.locals, c}, n, t.targets
+}
+
+// wasmTranslates says whether the translator takes the instruction at
+// offset off of page.
+func wasmTranslates(page []byte, off uint64, isa uint64) bool {
+	t := newWtr(page, off, isa, 0)
+	t.c.Block(w.Void)
+	ok, _ := t.one(binary.LittleEndian.Uint32(page[off:]))
+	return ok
+}

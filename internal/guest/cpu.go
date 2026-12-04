@@ -38,6 +38,10 @@ func New(ram []byte, mirror *a64.Mirror) *CPU {
 	return c
 }
 
+// Interpreter is the AArch64 interpreter, for a translator that leaves to
+// it what it does not take.
+func (c *CPU) Interpreter() *a64.Interpreter { return c.ref }
+
 func (c *CPU) touch(off, n uint64) {
 	if c.mirror != nil {
 		c.mirror.Touch(off, n, true)

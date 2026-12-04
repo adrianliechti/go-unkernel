@@ -1,0 +1,839 @@
+package a64
+
+import w "github.com/adrianliechti/roomette/internal/wasmgen"
+
+// The runtime of translated code is a WebAssembly module of its own. It
+// imports the kernel's memory (memory 0), a memory of its own (memory 1)
+// and the table that holds the blocks' functions, and exports:
+//
+//	run(cpu, regs i32) i32    cpu_run as far as translated code goes: an
+//	                          event of kw_run, or for the host to go on
+//	                          from the pc in kw_regs (WasmJIT.Miss) one of
+//	                          runMiss, runStep and runShort
+//	fill(va i64, size, write i32) i32
+//	                          puts the page of an access in the table, if
+//	                          the page tables allow it and it is in one page
+//	jcput(lo, hi, index i32)  the block of pc lo|hi<<32 is at index
+//	xput(lo, hi, page i32)    code may run from guest page lo|hi<<32, which
+//	                          is page of the kernel's memory, whose blocks
+//	                          are good
+//	xclear()                  forgets those
+//	bput(key, index i32)      the block at key (hp<<10 | off>>2) is at index
+//	flush(lo, hi, endLo, endHi i32)
+//	                          forgets the mappings of [start, end)
+//	protect(page i32)         stores to the page of the kernel's memory go
+//	                          to the host: blocks were made from it
+//	unprotect(page i32)
+//	clear()                   clears the exclusive monitor
+//	reset()                   forgets everything
+//
+// Its memory has the budget, the address space that the tables are for,
+// the table of pages, the jump cache and a bit for each page of the
+// kernel's memory that blocks were made from.
+const (
+	wjBudget = 0  // i64: instructions left
+	wjPhys   = 8  // i64: struct kw_cpu's physical base that the tables are for
+	wjPGD    = 16 // i64: and its page tables
+	wjExcl   = 24 // i64: the exclusive monitor (exclKey), or all ones
+
+	// A page's entry: the guest page for reads (i64) and for writes
+	// (i64), and what to add to a guest address of it for the kernel's
+	// (i32).
+	wjTLB     = 4096
+	wjTLBBits = 13
+	wjTLBN    = 1 << wjTLBBits
+
+	// The jump cache: a pc (i64) and its block's index in the table (i32).
+	wjJC     = wjTLB + wjTLBN*32
+	wjJCBits = 14
+	wjJCN    = 1 << wjJCBits
+
+	wjCode = wjJC + wjJCN*16
+
+	// The guest pages that code ran from since they were flushed, with
+	// their pages of the kernel's memory, whose blocks were compared with
+	// their contents then: a guest page (i64) and the page (i32).
+	wjX     = wjCode + (1<<20)/8
+	wjXBits = 12
+	wjXN    = 1 << wjXBits
+
+	// The blocks that the host made, by their page of the kernel's memory
+	// and their offset in it (hp<<10 | off>>2, i32), with their indices in
+	// the table (i32), or -1 for a block that the host runs. Open
+	// addressing; a key of -1 is a place that was never used.
+	wjBH     = wjX + wjXN*16
+	wjBHBits = 16
+	wjBHN    = 1 << wjBHBits
+
+	wjBytes = wjBH + wjBHN*8
+
+	// What run returns for the host to go on: no block in the jump
+	// cache, a block's instruction that translated code could not run,
+	// and a block that is longer than what is left of the budget.
+	runMiss  = -1
+	runStep  = -1 - wbHost
+	runShort = -1 - wbShort
+
+	// WasmJITPages is the size of the runtime's memory in pages of 64 KiB.
+	WasmJITPages = (wjBytes + 0xffff) >> 16
+)
+
+// rfn is a function of the runtime being written.
+type rfn struct {
+	w.Code
+	params int
+	locals []byte
+}
+
+func (f *rfn) local(t byte) uint32 {
+	f.locals = append(f.locals, t)
+	return uint32(f.params + len(f.locals) - 1)
+}
+
+// WasmRuntime returns the runtime module.
+func WasmRuntime() []byte {
+	var m w.Module
+	tFill := m.Type([]byte{w.I64, w.I32, w.I32}, []byte{w.I32})
+	tVoid := m.Type(nil, nil)
+	tRun := m.Type([]byte{w.I32, w.I32}, []byte{w.I32})
+	tBlock := m.Type([]byte{w.I32, w.I64}, []byte{w.I32})
+	tJC := m.Type([]byte{w.I32, w.I32, w.I32}, nil)
+	tFlush := m.Type([]byte{w.I32, w.I32, w.I32, w.I32}, nil)
+	tPage := m.Type([]byte{w.I32}, nil)
+	m.ImportMemory("env", "memory", 0)
+	m.ImportMemory("env", "jit", WasmJITPages)
+	m.ImportTable("env", "table", 0)
+
+	// Function indices, in the order they are added.
+	const (
+		fTLBClear = iota
+		fJCClear
+		fXClear
+		fFill
+		fRun
+		fJCPut
+		fFlush
+		fProtect
+		fUnprotect
+		fReset
+		fXPut
+		fBPut
+	)
+
+	clearFn := func(at, n int32) *rfn {
+		f := &rfn{}
+		f.I32Const(at)
+		f.I32Const(-1)
+		f.I32Const(n)
+		f.MemoryFill(1)
+		f.End()
+		return f
+	}
+	add := func(typ uint32, f *rfn, name string) {
+		i := m.Func(typ, f.locals, &f.Code)
+		if name != "" {
+			m.Export(name, w.KindFunc, i)
+		}
+	}
+	add(tVoid, clearFn(wjTLB, wjTLBN*32), "tlbclear")
+	add(tVoid, clearFn(wjJC, wjJCN*16), "jcclear")
+	add(tVoid, clearFn(wjX, wjXN*16), "xclear")
+	add(tFill, rtFill(), "fill")
+	add(tRun, rtRun(tBlock, fTLBClear, fJCClear, fXClear), "run")
+	add(tJC, rtJCPut(), "jcput")
+	add(tFlush, rtFlush(fTLBClear, fJCClear, fXClear), "flush")
+	add(tPage, rtProtect(true, fTLBClear), "protect")
+	add(tPage, rtProtect(false, fTLBClear), "unprotect")
+	reset := &rfn{}
+	reset.Call(fTLBClear)
+	reset.Call(fJCClear)
+	reset.Call(fXClear)
+	reset.I32Const(wjBH)
+	reset.I32Const(-1)
+	reset.I32Const(wjBHN * 8)
+	reset.MemoryFill(1)
+	reset.I32Const(wjCode)
+	reset.I32Const(0)
+	reset.I32Const((1 << 20) / 8)
+	reset.MemoryFill(1)
+	for _, at := range []int32{wjPhys, wjPGD, wjExcl} {
+		reset.I32Const(0)
+		reset.I64Const(-1)
+		reset.Mem(w.I64Store, 1, 3, uint32(at))
+	}
+	reset.End()
+	add(tVoid, reset, "reset")
+	add(tJC, rtXPut(), "xput")
+	clear := &rfn{}
+	clear.I32Const(0)
+	clear.I64Const(-1)
+	clear.Mem(w.I64Store, 1, 3, wjExcl)
+	clear.End()
+	add(tVoid, clear, "clear")
+	add(m.Type([]byte{w.I32, w.I32}, nil), rtBPut(), "bput")
+	return m.Bytes()
+}
+
+// bhSlot pushes the first place of key (in local k) in the block hash, as
+// an offset from wjBH.
+func bhSlot(f *rfn, k uint32) {
+	f.LocalGet(k)
+	f.I32Const(-1640531535) // 0x9e3779b1
+	f.Op(w.I32Mul)
+	f.I32Const(32 - wjBHBits)
+	f.Op(w.I32ShrU)
+	f.I32Const(3)
+	f.Op(w.I32Shl)
+}
+
+func rtBPut() *rfn {
+	f := &rfn{params: 2}
+	at := f.local(w.I32)
+	bhSlot(f, 0)
+	f.LocalSet(at)
+	f.Loop(w.Void)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH)
+	f.LocalGet(0)
+	f.Op(w.I32Ne)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH)
+	f.I32Const(-1)
+	f.Op(w.I32Ne, w.I32And)
+	f.If(w.Void)
+	f.LocalGet(at)
+	f.I32Const(8)
+	f.Op(w.I32Add)
+	f.I32Const(wjBHN*8 - 1)
+	f.Op(w.I32And)
+	f.LocalSet(at)
+	f.Br(1)
+	f.End()
+	f.End()
+	f.LocalGet(at)
+	f.LocalGet(0)
+	f.Mem(w.I32Store, 1, 2, wjBH)
+	f.LocalGet(at)
+	f.LocalGet(1)
+	f.Mem(w.I32Store, 1, 2, wjBH+4)
+	f.End()
+	return f
+}
+
+func rtXPut() *rfn {
+	f := &rfn{params: 3}
+	vpn := f.local(w.I64)
+	f.LocalGet(0)
+	f.Op(w.I64ExtendI32U)
+	f.LocalGet(1)
+	f.Op(w.I64ExtendI32U)
+	f.I64Const(32)
+	f.Op(w.I64Shl, w.I64Or)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalTee(vpn)
+	f.Op(w.I32WrapI64)
+	f.I32Const(wjXN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalGet(vpn)
+	f.Mem(w.I64Store, 1, 3, wjX)
+	f.LocalGet(vpn)
+	f.Op(w.I32WrapI64)
+	f.I32Const(wjXN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalGet(2)
+	f.Mem(w.I32Store, 1, 2, wjX+8)
+	f.End()
+	return f
+}
+
+func rtFill() *rfn {
+	f := &rfn{params: 3}
+	const va, size, write = 0, 1, 2
+	table, level, at, pte := f.local(w.I64), f.local(w.I32), f.local(w.I64), f.local(w.I64)
+	ppn, need, e, host := f.local(w.I64), f.local(w.I64), f.local(w.I32), f.local(w.I64)
+	phys, top, pva := f.local(w.I64), f.local(w.I64), f.local(w.I64)
+	fail := func() { f.I32Const(0); f.Return() }
+	// One page, and an address that user code can have.
+	f.LocalGet(va)
+	f.Op(w.I32WrapI64)
+	f.I32Const(0xfff)
+	f.Op(w.I32And)
+	f.LocalGet(size)
+	f.Op(w.I32Add)
+	f.I32Const(4096)
+	f.Op(w.I32GtU)
+	f.If(w.Void)
+	fail()
+	f.End()
+	f.LocalGet(va)
+	f.I64Const(48)
+	f.Op(w.I64ShrU)
+	f.I64Const(0)
+	f.Op(w.I64Ne)
+	f.If(w.Void)
+	fail()
+	f.End()
+	f.I64Const(int64(accessPerms[accWrite]))
+	f.I64Const(int64(accessPerms[accRead]))
+	f.LocalGet(write)
+	f.Select()
+	f.LocalSet(need)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjPhys)
+	f.LocalSet(phys)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjPGD)
+	f.LocalSet(table)
+	f.MemorySize(0)
+	f.Op(w.I64ExtendI32U)
+	f.I64Const(16)
+	f.Op(w.I64Shl)
+	f.LocalSet(top)
+	f.I32Const(3)
+	f.LocalSet(level)
+
+	f.Block(w.Void) // fail
+	f.Loop(w.Void)  // walk
+	f.LocalGet(phys)
+	f.LocalGet(table)
+	f.Op(w.I64Add)
+	f.LocalGet(va)
+	f.LocalGet(level)
+	f.I32Const(9)
+	f.Op(w.I32Mul)
+	f.I32Const(12)
+	f.Op(w.I32Add, w.I64ExtendI32U, w.I64ShrU)
+	f.I64Const(511)
+	f.Op(w.I64And)
+	f.I64Const(3)
+	f.Op(w.I64Shl, w.I64Add)
+	f.LocalTee(at)
+	f.LocalGet(phys)
+	f.Op(w.I64LtU)
+	f.BrIf(1)
+	f.LocalGet(at)
+	f.LocalGet(top)
+	f.I64Const(8)
+	f.Op(w.I64Sub, w.I64GtU)
+	f.BrIf(1)
+	f.LocalGet(at)
+	f.Op(w.I32WrapI64)
+	f.Mem(w.I64Load, 0, 3, 0)
+	f.LocalTee(pte)
+	f.I64Const(pteV)
+	f.Op(w.I64And, w.I64Eqz)
+	f.BrIf(1)
+	f.LocalGet(pte)
+	f.I64Const(10)
+	f.Op(w.I64ShrU)
+	f.I64Const(1<<44 - 1)
+	f.Op(w.I64And)
+	f.LocalSet(ppn)
+	f.LocalGet(level)
+	f.If(w.Void)
+	f.LocalGet(pte)
+	f.I64Const(pteR | pteW | pteX)
+	f.Op(w.I64And)
+	f.I64Const(0)
+	f.Op(w.I64Ne)
+	f.BrIf(2)
+	f.LocalGet(ppn)
+	f.I64Const(12)
+	f.Op(w.I64Shl)
+	f.LocalSet(table)
+	f.LocalGet(level)
+	f.I32Const(1)
+	f.Op(w.I32Sub)
+	f.LocalSet(level)
+	f.Br(1)
+	f.End()
+	f.End() // walk
+
+	// The page: in the kernel's memory, allowing the access.
+	f.LocalGet(phys)
+	f.LocalGet(ppn)
+	f.I64Const(12)
+	f.Op(w.I64Shl, w.I64Add)
+	f.LocalTee(host)
+	f.LocalGet(top)
+	f.I64Const(4096)
+	f.Op(w.I64Sub, w.I64GtU)
+	f.BrIf(0)
+	f.LocalGet(pte)
+	f.LocalGet(need)
+	f.Op(w.I64And)
+	f.LocalGet(need)
+	f.Op(w.I64Ne)
+	f.BrIf(0)
+	f.LocalGet(pte)
+	f.I64Const(pteR | pteW)
+	f.Op(w.I64And)
+	f.I64Const(pteW)
+	f.Op(w.I64Eq)
+	f.BrIf(0)
+	// A store to a page that blocks were made from is the host's.
+	f.LocalGet(write)
+	f.If(w.Void)
+	f.LocalGet(host)
+	f.I64Const(15)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.Mem(w.I32Load8U, 1, 0, wjCode)
+	f.LocalGet(host)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.I32Const(7)
+	f.Op(w.I32And, w.I32ShrU)
+	f.I32Const(1)
+	f.Op(w.I32And)
+	f.BrIf(1)
+	f.End()
+
+	// The entry.
+	f.LocalGet(va)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.I32Const(wjTLBN - 1)
+	f.Op(w.I32And)
+	f.I32Const(5)
+	f.Op(w.I32Shl)
+	f.LocalSet(e)
+	f.LocalGet(va)
+	f.I64Const(-4096)
+	f.Op(w.I64And)
+	f.LocalSet(pva)
+	f.LocalGet(e)
+	f.Mem(w.I64Load, 1, 3, wjTLB)
+	f.LocalGet(pva)
+	f.Op(w.I64Ne)
+	f.If(w.Void)
+	f.LocalGet(e)
+	f.LocalGet(pva)
+	f.Mem(w.I64Store, 1, 3, wjTLB)
+	f.LocalGet(e)
+	f.I64Const(-1)
+	f.Mem(w.I64Store, 1, 3, wjTLB+8)
+	f.End()
+	f.LocalGet(e)
+	f.LocalGet(host)
+	f.Op(w.I32WrapI64)
+	f.LocalGet(pva)
+	f.Op(w.I32WrapI64, w.I32Sub)
+	f.Mem(w.I32Store, 1, 2, wjTLB+16)
+	f.LocalGet(write)
+	f.If(w.Void)
+	f.LocalGet(e)
+	f.LocalGet(pva)
+	f.Mem(w.I64Store, 1, 3, wjTLB+8)
+	f.End()
+	f.I32Const(1)
+	f.Return()
+	f.End() // fail
+	f.I32Const(0)
+	f.End()
+	return f
+}
+
+func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear uint32) *rfn {
+	f := &rfn{params: 2}
+	const cpu, regs = 0, 1
+	pc, e, r, irq := f.local(w.I64), f.local(w.I32), f.local(w.I32), f.local(w.I32)
+	b0, s0, used := f.local(w.I64), f.local(w.I64), f.local(w.I64)
+	x, key, at := f.local(w.I32), f.local(w.I32), f.local(w.I32)
+
+	// Another address space: nothing in the tables is good for it.
+	f.LocalGet(cpu)
+	f.Mem(w.I64Load, 0, 3, cpuPhysBase)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjPhys)
+	f.Op(w.I64Ne)
+	f.LocalGet(cpu)
+	f.Mem(w.I64Load, 0, 3, cpuPGD)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjPGD)
+	f.Op(w.I64Ne, w.I32Or)
+	f.If(w.Void)
+	f.Call(fTLBClear)
+	f.Call(fJCClear)
+	f.Call(fXClear)
+	for _, at := range [][2]uint32{{wjPhys, cpuPhysBase}, {wjPGD, cpuPGD}} {
+		f.I32Const(0)
+		f.LocalGet(cpu)
+		f.Mem(w.I64Load, 0, 3, at[1])
+		f.Mem(w.I64Store, 1, 3, at[0])
+	}
+	f.End()
+
+	// The budget, at most 2^62 of it at once.
+	f.LocalGet(cpu)
+	f.Mem(w.I64Load, 0, 3, cpuBudget)
+	f.LocalSet(b0)
+	f.I32Const(0)
+	f.LocalGet(b0)
+	f.I64Const(1 << 62)
+	f.LocalGet(b0)
+	f.I64Const(1 << 62)
+	f.Op(w.I64LtU)
+	f.Select()
+	f.LocalTee(s0)
+	f.Mem(w.I64Store, 1, 3, wjBudget)
+	f.LocalGet(cpu)
+	f.Mem(w.I64Load, 0, 3, cpuIRQ)
+	f.Op(w.I32WrapI64)
+	f.LocalSet(irq)
+
+	f.Block(w.Void)
+	f.Loop(w.Void)
+	f.LocalGet(irq)
+	f.If(w.Void)
+	f.LocalGet(irq)
+	f.Mem(w.I32Load, 0, 2, 0)
+	f.If(w.Void)
+	f.I32Const(evInterrupt)
+	f.LocalSet(r)
+	f.Br(3)
+	f.End()
+	f.End()
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjBudget)
+	f.I64Const(0)
+	f.Op(w.I64LeS)
+	f.If(w.Void)
+	f.I32Const(evBudget)
+	f.LocalSet(r)
+	f.Br(2)
+	f.End()
+	f.LocalGet(regs)
+	f.Mem(w.I64Load, 0, 3, regPC)
+	f.LocalTee(pc)
+	f.Op(w.I32WrapI64)
+	f.I32Const(2)
+	f.Op(w.I32ShrU)
+	f.I32Const(wjJCN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalTee(e)
+	f.Mem(w.I64Load, 1, 3, wjJC)
+	f.LocalGet(pc)
+	f.Op(w.I64Ne)
+	f.LocalGet(pc)
+	f.Op(w.I32WrapI64)
+	f.I32Const(3)
+	f.Op(w.I32And, w.I32Or)
+	f.If(w.Void)
+	// Not in the jump cache: the block may still be known, at a page
+	// that code ran from.
+	f.Block(w.Void) // miss
+	f.LocalGet(pc)
+	f.Op(w.I32WrapI64)
+	f.I32Const(3)
+	f.Op(w.I32And)
+	f.BrIf(0)
+	f.LocalGet(pc)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I32WrapI64)
+	f.I32Const(wjXN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalTee(x)
+	f.Mem(w.I64Load, 1, 3, wjX)
+	f.LocalGet(pc)
+	f.I64Const(12)
+	f.Op(w.I64ShrU, w.I64Ne)
+	f.BrIf(0)
+	f.LocalGet(x)
+	f.Mem(w.I32Load, 1, 2, wjX+8)
+	f.I32Const(10)
+	f.Op(w.I32Shl)
+	f.LocalGet(pc)
+	f.Op(w.I32WrapI64)
+	f.I32Const(0xfff)
+	f.Op(w.I32And)
+	f.I32Const(2)
+	f.Op(w.I32ShrU, w.I32Or)
+	f.LocalSet(key)
+	bhSlot(f, key)
+	f.LocalSet(at)
+	f.Loop(w.Void)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH)
+	f.I32Const(-1)
+	f.Op(w.I32Eq)
+	f.BrIf(1)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH)
+	f.LocalGet(key)
+	f.Op(w.I32Ne)
+	f.If(w.Void)
+	f.LocalGet(at)
+	f.I32Const(8)
+	f.Op(w.I32Add)
+	f.I32Const(wjBHN*8 - 1)
+	f.Op(w.I32And)
+	f.LocalSet(at)
+	f.Br(1)
+	f.End()
+	f.End()
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH+4)
+	f.I32Const(0)
+	f.Op(w.I32LtS)
+	f.BrIf(0)
+	// Found: into the jump cache with it.
+	f.LocalGet(e)
+	f.LocalGet(pc)
+	f.Mem(w.I64Store, 1, 3, wjJC)
+	f.LocalGet(e)
+	f.LocalGet(at)
+	f.Mem(w.I32Load, 1, 2, wjBH+4)
+	f.Mem(w.I32Store, 1, 2, wjJC+8)
+	f.Br(1) // to the call
+	f.End() // miss
+	f.I32Const(runMiss)
+	f.LocalSet(r)
+	f.Br(2)
+	f.End()
+	f.LocalGet(regs)
+	f.LocalGet(pc)
+	f.I64Const(-4096)
+	f.Op(w.I64And)
+	f.LocalGet(e)
+	f.Mem(w.I32Load, 1, 2, wjJC+8)
+	f.CallIndirect(tBlock)
+	f.LocalTee(r)
+	f.Op(w.I32Eqz)
+	f.BrIf(0)
+	// wbSyscall is the event, wbHost runStep and wbShort runShort.
+	f.I32Const(evSyscall)
+	f.I32Const(-1)
+	f.LocalGet(r)
+	f.Op(w.I32Sub)
+	f.LocalGet(r)
+	f.I32Const(wbSyscall)
+	f.Op(w.I32Eq)
+	f.Select()
+	f.LocalSet(r)
+	f.End()
+	f.End()
+
+	// What the budget lost, the count gained.
+	f.LocalGet(s0)
+	f.I32Const(0)
+	f.Mem(w.I64Load, 1, 3, wjBudget)
+	f.Op(w.I64Sub)
+	f.LocalSet(used)
+	f.LocalGet(cpu)
+	f.LocalGet(b0)
+	f.LocalGet(used)
+	f.Op(w.I64Sub)
+	f.Mem(w.I64Store, 0, 3, cpuBudget)
+	f.LocalGet(cpu)
+	f.LocalGet(cpu)
+	f.Mem(w.I64Load, 0, 3, cpuICount)
+	f.LocalGet(used)
+	f.Op(w.I64Add)
+	f.Mem(w.I64Store, 0, 3, cpuICount)
+	f.LocalGet(r)
+	f.I32Const(0)
+	f.Op(w.I32GeS)
+	f.If(w.Void)
+	for at := uint32(cpuEvent); at < cpuEvent+cpuEvBytes; at += 8 {
+		f.LocalGet(cpu)
+		f.I64Const(0)
+		f.Mem(w.I64Store, 0, 3, at)
+	}
+	f.LocalGet(cpu)
+	f.LocalGet(r)
+	f.Mem(w.I32Store, 0, 2, cpuEvent)
+	f.End()
+	f.LocalGet(r)
+	f.End()
+	return f
+}
+
+func rtJCPut() *rfn {
+	f := &rfn{params: 3}
+	e := f.local(w.I32)
+	f.LocalGet(0)
+	f.I32Const(2)
+	f.Op(w.I32ShrU)
+	f.I32Const(wjJCN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalTee(e)
+	f.LocalGet(0)
+	f.Op(w.I64ExtendI32U)
+	f.LocalGet(1)
+	f.Op(w.I64ExtendI32U)
+	f.I64Const(32)
+	f.Op(w.I64Shl, w.I64Or)
+	f.Mem(w.I64Store, 1, 3, wjJC)
+	f.LocalGet(e)
+	f.LocalGet(2)
+	f.Mem(w.I32Store, 1, 2, wjJC+8)
+	f.End()
+	return f
+}
+
+func rtFlush(fTLBClear, fJCClear, fXClear uint32) *rfn {
+	f := &rfn{params: 4}
+	start, end, vpn, last := f.local(w.I64), f.local(w.I64), f.local(w.I64), f.local(w.I64)
+	e, j, stop := f.local(w.I32), f.local(w.I32), f.local(w.I32)
+	for k, l := range []uint32{start, end} {
+		f.LocalGet(uint32(2 * k))
+		f.Op(w.I64ExtendI32U)
+		f.LocalGet(uint32(2*k + 1))
+		f.Op(w.I64ExtendI32U)
+		f.I64Const(32)
+		f.Op(w.I64Shl, w.I64Or)
+		f.LocalSet(l)
+	}
+	f.LocalGet(start)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalSet(vpn)
+	f.LocalGet(end)
+	f.I64Const(1)
+	f.Op(w.I64Sub)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalSet(last)
+	// All of it: when asked for, or for more than 16 pages.
+	f.LocalGet(end)
+	f.Op(w.I64Eqz)
+	f.LocalGet(end)
+	f.LocalGet(start)
+	f.Op(w.I64LeU, w.I32Or)
+	f.LocalGet(last)
+	f.LocalGet(vpn)
+	f.Op(w.I64Sub)
+	f.I64Const(16)
+	f.Op(w.I64GeU, w.I32Or)
+	f.If(w.Void)
+	f.Call(fTLBClear)
+	f.Call(fJCClear)
+	f.Call(fXClear)
+	f.Return()
+	f.End()
+	f.Loop(w.Void)
+	// The page's place among those that code ran from.
+	f.LocalGet(vpn)
+	f.Op(w.I32WrapI64)
+	f.I32Const(wjXN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalTee(e)
+	f.Mem(w.I64Load, 1, 3, wjX)
+	f.LocalGet(vpn)
+	f.Op(w.I64Eq)
+	f.If(w.Void)
+	f.LocalGet(e)
+	f.I64Const(-1)
+	f.Mem(w.I64Store, 1, 3, wjX)
+	f.End()
+	// The page's entry.
+	f.LocalGet(vpn)
+	f.Op(w.I32WrapI64)
+	f.I32Const(wjTLBN - 1)
+	f.Op(w.I32And)
+	f.I32Const(5)
+	f.Op(w.I32Shl)
+	f.LocalTee(e)
+	f.Mem(w.I64Load, 1, 3, wjTLB)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalGet(vpn)
+	f.Op(w.I64Eq)
+	f.LocalGet(e)
+	f.Mem(w.I64Load, 1, 3, wjTLB+8)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalGet(vpn)
+	f.Op(w.I64Eq, w.I32Or)
+	f.If(w.Void)
+	f.LocalGet(e)
+	f.I64Const(-1)
+	f.Mem(w.I64Store, 1, 3, wjTLB)
+	f.LocalGet(e)
+	f.I64Const(-1)
+	f.Mem(w.I64Store, 1, 3, wjTLB+8)
+	f.End()
+	// The page's places in the jump cache: 1024 in a row.
+	f.LocalGet(vpn)
+	f.Op(w.I32WrapI64)
+	f.I32Const(10)
+	f.Op(w.I32Shl)
+	f.I32Const(wjJCN - 1)
+	f.Op(w.I32And)
+	f.I32Const(4)
+	f.Op(w.I32Shl)
+	f.LocalTee(j)
+	f.I32Const(1024 * 16)
+	f.Op(w.I32Add)
+	f.LocalSet(stop)
+	f.Loop(w.Void)
+	f.LocalGet(j)
+	f.Mem(w.I64Load, 1, 3, wjJC)
+	f.I64Const(12)
+	f.Op(w.I64ShrU)
+	f.LocalGet(vpn)
+	f.Op(w.I64Eq)
+	f.If(w.Void)
+	f.LocalGet(j)
+	f.I64Const(-1)
+	f.Mem(w.I64Store, 1, 3, wjJC)
+	f.End()
+	f.LocalGet(j)
+	f.I32Const(16)
+	f.Op(w.I32Add)
+	f.LocalTee(j)
+	f.LocalGet(stop)
+	f.Op(w.I32LtU)
+	f.BrIf(0)
+	f.End()
+	f.LocalGet(vpn)
+	f.I64Const(1)
+	f.Op(w.I64Add)
+	f.LocalTee(vpn)
+	f.LocalGet(last)
+	f.Op(w.I64LeU)
+	f.BrIf(0)
+	f.End()
+	f.End()
+	return f
+}
+
+func rtProtect(on bool, fTLBClear uint32) *rfn {
+	f := &rfn{params: 1}
+	f.LocalGet(0)
+	f.I32Const(3)
+	f.Op(w.I32ShrU)
+	f.LocalGet(0)
+	f.I32Const(3)
+	f.Op(w.I32ShrU)
+	f.Mem(w.I32Load8U, 1, 0, wjCode)
+	f.I32Const(1)
+	f.LocalGet(0)
+	f.I32Const(7)
+	f.Op(w.I32And, w.I32Shl)
+	if on {
+		f.Op(w.I32Or)
+	} else {
+		f.I32Const(-1)
+		f.Op(w.I32Xor, w.I32And)
+	}
+	f.Mem(w.I32Store8, 1, 0, wjCode)
+	if on {
+		f.Call(fTLBClear)
+	}
+	f.End()
+	return f
+}

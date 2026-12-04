@@ -46,6 +46,9 @@ type Interpreter struct {
 	// last load exclusive, or noPage.
 	monitor uint64
 	foreign func(page []byte) bool
+	// stop, if set, is asked at each branch taken whether Run should stop
+	// at its target.
+	stop func(pc uint64) bool
 
 	// The instruction that is running.
 	r     *registers
@@ -187,6 +190,10 @@ func (s *Interpreter) Run(cpu, frame uint32, limit uint64) int {
 		s.count++
 		n++
 		if s.event == evSyscall {
+			break
+		}
+		if s.stop != nil && s.next != s.pc+4 && s.stop(s.next) {
+			s.event = evBudget // as at the limit
 			break
 		}
 	}

@@ -1,0 +1,636 @@
+//go:build js
+
+package a64
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"runtime"
+	"syscall/js"
+	"testing"
+)
+
+// These tests run in Node (GOOS=js): the blocks run in its WebAssembly,
+// against the interpreter on a copy of the same memory.
+//
+//	GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run Wasm ./internal/a64
+
+const (
+	wtCPU    = 0x1000
+	wtRegs   = 0x2000
+	wtPGD    = 0x10000
+	wtCode   = 0x400000
+	wtData   = 0x800000
+	wtStack  = 0x7ff000
+	wtRAM    = 1 << 20
+	wtBudget = 1 << 24
+)
+
+// A wmachine is guest memory with page tables, a struct kw_cpu and a
+// struct kw_regs, as the kernel would have them.
+type wmachine struct {
+	ram  []byte
+	next uint64
+}
+
+func newWMachine(codeFlags uint64) *wmachine {
+	m := &wmachine{ram: make([]byte, wtRAM), next: wtPGD + 0x1000}
+	le.PutUint64(m.ram[wtCPU+cpuPGD:], wtPGD)
+	m.mapPage(wtCode, codeFlags)
+	m.mapPage(wtCode+0x1000, codeFlags)
+	m.mapPage(wtData, pteR|pteW|pteD)
+	m.mapPage(wtData+0x1000, pteR|pteW|pteD)
+	m.mapPage(wtStack, pteR|pteW|pteD)
+	return m
+}
+
+func (m *wmachine) mapPage(va, flags uint64) uint64 {
+	table := uint64(wtPGD)
+	for level := 3; level > 0; level-- {
+		at := table + (va>>(12+9*uint(level))&511)*8
+		pte := le.Uint64(m.ram[at:])
+		if pte == 0 {
+			pte = m.next>>12<<10 | pteV
+			m.next += 0x1000
+			le.PutUint64(m.ram[at:], pte)
+		}
+		table = pte >> 10 << 12
+	}
+	phys := m.next
+	m.next += 0x1000
+	le.PutUint64(m.ram[table+(va>>12&511)*8:], phys>>12<<10|flags|pteV|pteU|pteA)
+	return phys
+}
+
+func (m *wmachine) phys(va uint64) uint64 {
+	pt := pageTables{ram: m.ram, pgd: wtPGD}
+	ppn, ok := pt.walk(va, pteV)
+	if !ok {
+		panic(fmt.Sprintf("%#x is not mapped", va))
+	}
+	return ppn<<12 | va&0xfff
+}
+
+func (m *wmachine) code(at uint64, words []uint32) {
+	for i, w := range words {
+		le.PutUint32(m.ram[m.phys(at+4*uint64(i)):], w)
+	}
+}
+
+func (m *wmachine) setReg(g int, v uint64) { le.PutUint64(m.ram[wtRegs+regOff(g):], v) }
+
+// A step is what one cpu_run ended with.
+type wstep struct {
+	event uint32
+	pc    uint64
+}
+
+// runRef runs the program on the interpreter, cpu_run by cpu_run with
+// budget instructions each, until an event other than the budget's.
+func runRef(ram []byte, budget uint64) []wstep {
+	ref := NewInterpreter(ram, nil)
+	var steps []wstep
+	for len(steps) < 100000 {
+		le.PutUint64(ram[wtCPU+cpuBudget:], budget)
+		var ev int
+		for {
+			ev = ref.Run(wtCPU, wtRegs, le.Uint64(ram[wtCPU+cpuBudget:]))
+			if ev != 0 || le.Uint64(ram[wtCPU+cpuBudget:]) == 0 {
+				break
+			}
+		}
+		steps = append(steps, wstep{uint32(ev), le.Uint64(ram[wtRegs+regPC:])})
+		if ev != evBudget {
+			break
+		}
+	}
+	return steps
+}
+
+// A jsGuest is the kernel's memory in a WebAssembly.Memory, and a JSJIT on
+// a mirror of it.
+type jsGuest struct {
+	mem, view js.Value
+	ram       []byte
+	mirror    *Mirror
+	jit       *JSJIT
+}
+
+func newJSGuest(t testing.TB, image []byte) *jsGuest {
+	g := &jsGuest{ram: make([]byte, len(image))}
+	g.mem = js.Global().Get("WebAssembly").Get("Memory").New(map[string]any{"initial": len(image) >> 16})
+	g.view = js.Global().Get("Uint8Array").New(g.mem.Get("buffer"))
+	js.CopyBytesToJS(g.view, image)
+	g.mirror = NewMirror(uint64(len(image))>>12, func(p uint64) {
+		js.CopyBytesToGo(g.ram[p<<12:][:4096], g.view.Call("subarray", p<<12, (p+1)<<12))
+	})
+	ref := NewInterpreter(g.ram, nil)
+	ref.SetMirror(g.mirror)
+	jit, err := NewJSJIT(g.mem, g.ram, g.mirror, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jit.Hot = wtHot
+	g.jit = jit
+	return g
+}
+
+// call runs f as the host runs Go: on a mirror made current, whose writes
+// go back after.
+func (g *jsGuest) call(f func() int) int {
+	g.mirror.Begin()
+	r := f()
+	for _, p := range g.mirror.Written {
+		js.CopyBytesToJS(g.view.Call("subarray", p<<12, (p+1)<<12), g.ram[p<<12:][:4096])
+	}
+	return r
+}
+
+func (g *jsGuest) cpuRun() int {
+	for n := 0; ; n++ {
+		if n == 100000 {
+			panic(fmt.Sprintf("cpu_run does not end: %+v", g.jit.Stats))
+		}
+		ev := g.jit.Run.Invoke(wtCPU, wtRegs).Int()
+		if ev >= 0 {
+			return ev
+		}
+		ev = g.call(func() int { return g.jit.Miss(wtCPU, wtRegs, ev) })
+		if ev >= 0 {
+			return ev
+		}
+	}
+}
+
+func (g *jsGuest) setBudget(b uint64) {
+	var buf [8]byte
+	le.PutUint64(buf[:], b)
+	js.CopyBytesToJS(g.view.Call("subarray", wtCPU+cpuBudget, wtCPU+cpuBudget+8), buf[:])
+}
+
+func (g *jsGuest) memory() []byte {
+	b := make([]byte, g.view.Get("length").Int())
+	js.CopyBytesToGo(b, g.view)
+	return b
+}
+
+func (g *jsGuest) run(budget uint64) []wstep {
+	var steps []wstep
+	for len(steps) < 100000 {
+		g.setBudget(budget)
+		ev := g.cpuRun()
+		var pc [8]byte
+		js.CopyBytesToGo(pc[:], g.view.Call("subarray", wtRegs+regPC, wtRegs+regPC+8))
+		steps = append(steps, wstep{uint32(ev), le.Uint64(pc[:])})
+		if ev != evBudget {
+			break
+		}
+	}
+	return steps
+}
+
+// wtHot is the JIT's Hot in the tests: 1 translates everything.
+var wtHot uint32 = 1
+
+// How many instructions the comparisons ran, and how many of them the
+// interpreter ran for the JIT.
+var wtTotal, wtInterpreted, wtCompares uint64
+
+// compare runs image both ways and reports the first difference.
+func compare(t *testing.T, name string, image []byte, budget uint64) *jsGuest {
+	t.Helper()
+	// Go's collector gets little time while JavaScript calls Go back.
+	if wtCompares++; wtCompares%16 == 0 {
+		runtime.GC()
+	}
+	ref := bytes.Clone(image)
+	want := runRef(ref, budget)
+	g := newJSGuest(t, image)
+	got := g.run(budget)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("%s: steps %v, want %v", name, short(got), short(want))
+		return g
+	}
+	mem := g.memory()
+	wtTotal += le.Uint64(mem[wtCPU+cpuICount:])
+	wtInterpreted += g.jit.Stats.Steps
+	if d := diffState(mem, ref); d != "" {
+		t.Errorf("%s: %s", name, d)
+	}
+	return g
+}
+
+func short(s []wstep) []wstep {
+	if len(s) > 6 {
+		return append(s[:3:3], s[len(s)-3:]...)
+	}
+	return s
+}
+
+func diffState(got, want []byte) string {
+	for g := range 32 {
+		a, b := le.Uint64(got[wtRegs+regOff(g):]), le.Uint64(want[wtRegs+regOff(g):])
+		if a != b {
+			return fmt.Sprintf("x%d = %#x, want %#x", g, a, b)
+		}
+	}
+	for _, f := range []struct {
+		name string
+		at   int
+		n    int
+	}{{"pc", wtRegs + regPC, 8}, {"nzcv", wtRegs + regNZCV, 4}, {"tpidr", wtRegs + regTPIDR, 8}, {"v", wtRegs + regV, 512},
+		{"budget", wtCPU + cpuBudget, 8}, {"count", wtCPU + cpuICount, 8}, {"event", wtCPU + cpuEvent, 24}} {
+		if !bytes.Equal(got[f.at:][:f.n], want[f.at:][:f.n]) {
+			return fmt.Sprintf("%s = %x, want %x", f.name, got[f.at:][:f.n], want[f.at:][:f.n])
+		}
+	}
+	if i := firstDiff(got, want); i >= 0 {
+		return fmt.Sprintf("memory at %#x = %#x, want %#x", i, got[i], want[i])
+	}
+	return ""
+}
+
+func firstDiff(a, b []byte) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+var wtValues = []uint64{0, 1, 2, 31, 32, 63, 64, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
+	0x100000000, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0xfffffffffffffffe, 0x123456789abcdef0}
+
+func wtValue(r *rand.Rand) uint64 {
+	if r.Intn(3) == 0 {
+		return r.Uint64()
+	}
+	return wtValues[r.Intn(len(wtValues))]
+}
+
+// A form is an instruction class: the bits it always has and those that
+// vary.
+type wform struct{ fixed, free uint32 }
+
+var aluForms = []wform{
+	{0x11000000, 0xe07fffff}, // add, sub (immediate)
+	{0x12000000, 0xe07fffff}, // logical (immediate)
+	{0x12800000, 0xe07fffff}, // move wide
+	{0x13000000, 0xe07fffff}, // bitfield
+	{0x13800000, 0xe07fffff}, // extract
+	{0x0a000000, 0xe0ffffff}, // logical (shifted register)
+	{0x0b000000, 0xe0dfffff}, // add, sub (shifted register)
+	{0x0b200000, 0xe01fffff}, // add, sub (extended register)
+	{0x1a000000, 0xe01f03ff}, // adc, sbc
+	{0x3a400000, 0xc01ff3ef}, // ccmn, ccmp (register)
+	{0x3a400800, 0xc01ff3ef}, // ccmn, ccmp (immediate)
+	{0x1a800000, 0xc01ff7ff}, // conditional select
+	{0x1b000000, 0x80ffffff}, // three sources
+}
+
+// legal says whether the interpreter takes inst, which reaches no memory.
+func legal(inst uint32) bool {
+	var regs registers
+	s := &Interpreter{isa: SupportedISA, monitor: noPage, r: &regs}
+	return s.execute(inst)
+}
+
+func aluWord(r *rand.Rand) uint32 {
+	for {
+		if w := anyALUWord(r); legal(w) {
+			return w
+		}
+	}
+}
+
+func anyALUWord(r *rand.Rand) uint32 {
+	switch r.Intn(20) {
+	case 0: // two sources
+		ops := []uint32{2, 3, 8, 9, 10, 11}
+		return 0x1ac00000 | uint32(r.Intn(2))<<31 | r.Uint32()&0x1f03ff | ops[r.Intn(len(ops))]<<10
+	case 1: // one source
+		return 0x5ac00000 | uint32(r.Intn(2))<<31 | r.Uint32()&0x3ff | uint32(r.Intn(6))<<10
+	case 2: // MRS, MSR of NZCV and TPIDR_EL0, MRS of constants
+		return []uint32{0xd53b4200, 0xd51b4200, 0xd53bd040, 0xd51bd040, 0xd53b0020, 0xd53b00e0}[r.Intn(6)] | r.Uint32()&31
+	case 3: // AdvSIMD copy
+		return 0x0e000400 | r.Uint32()&0x401f7bff
+	case 4: // AdvSIMD modified immediate
+		return 0x0f000400 | r.Uint32()&0x6007fbff
+	case 5: // AdvSIMD logic
+		return 0x0e201c00 | r.Uint32()&0x60df03ff
+	case 6: // FMOV
+		return []uint32{0x1e260000, 0x9e660000, 0x9eae0000, 0x1e270000, 0x9e670000, 0x9eaf0000, 0x1e204000, 0x1e604000}[r.Intn(8)] | r.Uint32()&0x3ff
+	}
+	f := aluForms[r.Intn(len(aluForms))]
+	return f.fixed | r.Uint32()&f.free
+}
+
+// branchWord is a forward branch over the next instruction.
+func branchWord(r *rand.Rand) uint32 {
+	switch r.Intn(4) {
+	case 0:
+		return 0x54000040 | r.Uint32()&15
+	case 1:
+		return 0x34000040 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<24 | r.Uint32()&31
+	case 2:
+		return 0x36000040 | uint32(r.Intn(2))<<31 | uint32(r.Intn(2))<<24 | r.Uint32()&0xf8001f
+	}
+	return 0x14000002
+}
+
+func memWord(r *rand.Rand) uint32 {
+	rt := uint32(5 + r.Intn(11))
+	if r.Intn(8) == 0 {
+		rt = 31
+	}
+	base := []uint32{1, 1, 1, 2, 3, 31}[r.Intn(6)]
+	size, opc := uint32(r.Intn(4)), uint32(r.Intn(4))
+	v := uint32(0)
+	if r.Intn(4) == 0 {
+		v = 1 << 26
+	}
+	switch r.Intn(6) {
+	case 0: // unsigned offset
+		return 0x39000000 | size<<30 | v | opc<<22 | uint32(r.Intn(16))<<10 | base<<5 | rt
+	case 1: // unscaled, post- and pre-indexed
+		mode := []uint32{0, 1, 3}[r.Intn(3)]
+		return 0x38000000 | size<<30 | v | opc<<22 | uint32(r.Intn(512)-256)&0x1ff<<12 | mode<<10 | base<<5 | rt
+	case 2: // pair
+		mode := []uint32{1, 2, 3}[r.Intn(3)]
+		return 0x28000000 | uint32(r.Intn(3))<<30 | v | mode<<23 | uint32(r.Intn(2))<<22 | uint32(r.Intn(32)-16)&0x7f<<15 | uint32(5+r.Intn(11))<<10 | base<<5 | rt
+	case 3: // register offset
+		option := []uint32{2, 3, 6, 7}[r.Intn(4)]
+		return 0x38200800 | size<<30 | v | opc<<22 | 4<<16 | option<<13 | uint32(r.Intn(2))<<12 | base<<5 | rt
+	case 4: // literal
+		return 0x18000000 | uint32(r.Intn(3))<<30 | v | uint32(r.Intn(64)-32)&0x7ffff<<5 | rt
+	}
+	switch r.Intn(4) {
+	case 0:
+		return 0xd50b7420 | base // DC ZVA
+	case 1, 2: // LDXR, STXR, their acquire and release forms; LDAR, STLR
+		if r.Intn(4) == 0 {
+			return 0x08dffc00 | size<<30 | uint32(r.Intn(2))<<22 | base<<5 | rt
+		}
+		return 0x08000000 | size<<30 | uint32(r.Intn(2))<<22 | uint32(5+r.Intn(11))<<16 | uint32(r.Intn(2))<<15 | 0x7c00 | base<<5 | rt
+	}
+	return 0xd503201f // NOP
+}
+
+func randomImage(r *rand.Rand, words []uint32) []byte {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, append(words, 0xd4000001)) // SVC #0
+	for g := range 31 {
+		m.setReg(g, wtValue(r))
+	}
+	m.setReg(1, wtData+0x800)
+	m.setReg(2, wtData+0xff8)
+	m.setReg(3, wtData+0x3000) // not mapped
+	m.setReg(4, uint64(r.Intn(64)))
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	le.PutUint32(m.ram[wtRegs+regNZCV:], r.Uint32()&0xf0000000)
+	le.PutUint64(m.ram[wtRegs+regTPIDR:], r.Uint64())
+	for i := range 512 {
+		m.ram[wtRegs+regV+i] = byte(r.Intn(256))
+	}
+	r.Read(m.ram[m.phys(wtData):][:4096])
+	r.Read(m.ram[m.phys(wtData+0x1000):][:4096])
+	return m.ram
+}
+
+func TestWasmRandomALU(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for n := range 3000 {
+		var words []uint32
+		for k := range 40 {
+			if k < 38 && r.Intn(6) == 0 {
+				words = append(words, branchWord(r))
+				continue
+			}
+			words = append(words, aluWord(r))
+		}
+		image := randomImage(r, words)
+		budget := uint64(wtBudget)
+		if n%4 == 0 {
+			budget = uint64(1 + r.Intn(9))
+		}
+		compare(t, fmt.Sprintf("program %d %08x", n, words), image, budget)
+		if t.Failed() {
+			return
+		}
+	}
+	t.Logf("%d instructions, %d of them translated", wtTotal, wtTotal-wtInterpreted)
+}
+
+func TestWasmRandomMemory(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	for n := range 3000 {
+		var words []uint32
+		for range 24 {
+			switch r.Intn(5) {
+			case 0:
+				words = append(words, aluWord(r))
+			default:
+				words = append(words, memWord(r))
+			}
+		}
+		image := randomImage(r, words)
+		budget := uint64(wtBudget)
+		if n%4 == 0 {
+			budget = uint64(1 + r.Intn(9))
+		}
+		compare(t, fmt.Sprintf("program %d %08x", n, words), image, budget)
+		if t.Failed() {
+			return
+		}
+	}
+	t.Logf("%d instructions, %d of them translated", wtTotal, wtTotal-wtInterpreted)
+}
+
+// loop is a program that sums i*i for i below x0 (in x1), with a call, a
+// load and a store on the way, and makes the system call.
+var wtLoop = []uint32{
+	0xd2800001, // mov x1, #0
+	0xd2800002, // mov x2, #0
+	0x910003e3, // mov x3, sp
+	// loop:
+	0x9b027c44, // mul x4, x2, x2
+	0x94000008, // bl add
+	0xf9000064, // str x4, [x3]
+	0xf9400065, // ldr x5, [x3]
+	0x91000442, // add x2, x2, #1
+	0xeb00005f, // cmp x2, x0
+	0x54ffff43, // b.cc loop
+	0xd4000001, // svc #0
+	0xd503201f, // nop
+	// add:
+	0x8b040021, // add x1, x1, x4
+	0xd65f03c0, // ret
+}
+
+func TestWasmLoop(t *testing.T) {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, wtLoop)
+	m.setReg(0, 1000)
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	compare(t, "loop", m.ram, wtBudget)
+	compare(t, "loop in slices", m.ram, 97)
+}
+
+// TestWasmSelfModifying stores an instruction into its own page and runs
+// it: the store goes through the interpreter, and the block is made again.
+func TestWasmSelfModifying(t *testing.T) {
+	m := newWMachine(pteR | pteW | pteX | pteD)
+	m.code(wtCode, []uint32{
+		0xd2800020, // mov x0, #1
+		0xd2800003, // mov x3, #0
+		// again:
+		0x94000009, // bl f
+		0x91000463, // add x3, x3, #1
+		0xf100087f, // cmp x3, #2
+		0x540000a0, // b.eq done
+		0x100000a1, // adr x1, f
+		0x58000122, // ldr x2, insn
+		0xb9000022, // str w2, [x1]
+		0x17fffff9, // b again
+		// done:
+		0xd4000001, // svc #0
+		// f:
+		0x91000400, // add x0, x0, #1
+		0xd65f03c0, // ret
+		0xd503201f, // nop
+		0xd503201f, // nop
+		0xd503201f, // nop
+		0x91002800, // insn: add x0, x0, #10
+	})
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	g := compare(t, "self-modifying", m.ram, wtBudget)
+	if mem := g.memory(); le.Uint64(mem[wtRegs:]) != 12 {
+		t.Errorf("x0 = %d, want 12", le.Uint64(mem[wtRegs:]))
+	}
+}
+
+// TestWasmTiers runs the random programs with code translated only when
+// hot, as in a browser.
+func TestWasmTiers(t *testing.T) {
+	defer func(h uint32) { wtHot = h }(wtHot)
+	wtHot = hotVisits
+	r := rand.New(rand.NewSource(3))
+	for n := range 300 {
+		var words []uint32
+		for k := range 40 {
+			if k < 38 && r.Intn(6) == 0 {
+				words = append(words, branchWord(r))
+				continue
+			}
+			if r.Intn(3) == 0 {
+				words = append(words, memWord(r))
+				continue
+			}
+			words = append(words, aluWord(r))
+		}
+		compare(t, fmt.Sprintf("program %d %08x", n, words), randomImage(r, words), uint64(1+r.Intn(30)))
+		if t.Failed() {
+			return
+		}
+	}
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, wtLoop)
+	m.setReg(0, 1000)
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	if g := compare(t, "loop", m.ram, wtBudget); g.jit.Stats.Blocks == 0 {
+		t.Errorf("the loop was not translated")
+	}
+}
+
+func BenchmarkWasmLoop(b *testing.B) {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, wtLoop)
+	m.setReg(0, 1_000_000)
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	image := m.ram
+	b.Run("interpreter", func(b *testing.B) {
+		for range b.N {
+			ram := bytes.Clone(image)
+			runRef(ram, wtBudget)
+		}
+	})
+	b.Run("wasm", func(b *testing.B) {
+		for range b.N {
+			g := newJSGuest(b, image)
+			g.run(wtBudget)
+		}
+	})
+}
+
+// TestWasmFlush has the kernel put other code in a page that ran, as an
+// exec does, and flush it: the next run has the new code.
+func TestWasmFlush(t *testing.T) {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, []uint32{
+		0xd2800540, // mov x0, #42
+		0xd4000001, // svc #0
+	})
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	g := newJSGuest(t, m.ram)
+	reg0 := func() uint64 {
+		var b [8]byte
+		js.CopyBytesToGo(b[:], g.view.Call("subarray", wtRegs, wtRegs+8))
+		return le.Uint64(b[:])
+	}
+	for round, want := range []uint64{42, 42, 7, 7} {
+		if round == 2 {
+			// The kernel writes the page and flushes it.
+			var b [4]byte
+			le.PutUint32(b[:], 0xd28000e0) // mov x0, #7
+			at := m.phys(wtCode)
+			js.CopyBytesToJS(g.view.Call("subarray", at, at+4), b[:])
+			g.jit.Flush(wtCode, wtCode+0x1000)
+		}
+		var pc [8]byte
+		le.PutUint64(pc[:], wtCode)
+		js.CopyBytesToJS(g.view.Call("subarray", wtRegs+regPC, wtRegs+regPC+8), pc[:])
+		g.setBudget(wtBudget)
+		if ev := g.cpuRun(); ev != evSyscall {
+			t.Fatalf("round %d: event %d", round, ev)
+		}
+		if got := reg0(); got != want {
+			t.Errorf("round %d: x0 = %d, want %d", round, got, want)
+		}
+	}
+	if g.jit.Stats.Changed != 1 {
+		t.Errorf("%d pages found changed, want 1", g.jit.Stats.Changed)
+	}
+}
+
+// TestWasmExclusive counts to ten with an exclusive load and store, with
+// an instruction that the interpreter runs between them: the monitor goes
+// from translated code to the interpreter and back.
+func TestWasmExclusive(t *testing.T) {
+	m := newWMachine(pteR | pteX)
+	m.code(wtCode, []uint32{
+		0xd2800144, // mov x4, #10
+		0x885ffc22, // again: ldaxr w2, [x1]
+		0x11000442, // add w2, w2, #1
+		0x1ac640a5, // crc32b w5, w5, w6
+		0x8803fc22, // stlxr w3, w2, [x1]
+		0x35ffff83, // cbnz w3, again
+		0xf1000484, // subs x4, x4, #1
+		0x54ffff41, // b.ne again
+		0xd4000001, // svc #0
+	})
+	m.setReg(1, wtData+0x800)
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.ram[wtRegs+regPC:], wtCode)
+	g := compare(t, "exclusive", m.ram, wtBudget)
+	if v := le.Uint32(g.memory()[m.phys(wtData+0x800):]); v != 10 {
+		t.Errorf("counted to %d, want 10", v)
+	}
+}

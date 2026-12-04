@@ -29,6 +29,7 @@ worker.onmessage = (e) => {
     status.textContent = "";
     show(decoder.decode(m.data, { stream: true }));
   } else if (m.type === "exit") status.textContent = `The guest powered off (${m.code}).`;
+  else if (m.type === "stats") console.log("translator: " + m.data);
   else if (m.type === "error") {
     status.textContent = "Error: " + m.message.split("\n")[0];
     console.error(m.message);
@@ -56,7 +57,9 @@ worker.postMessage({
   type: "start",
   memoryMiB: Number(params.get("mem") || 256),
   cmdline: params.get("cmdline") || "console=hvc0 rdinit=/init",
+  jit: params.get("jit") === "0" ? false : params.get("jit") || true,
 });
 
-// For scripts that drive the page: roomette.send("ls\r"), roomette.text().
-window.roomette = { send, text: () => text };
+// For scripts that drive the page: roomette.send("ls\r"), roomette.text(),
+// and roomette.stats() to log what the translator did.
+window.roomette = { send, text: () => text, stats: () => worker.postMessage({ type: "stats" }) };

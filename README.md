@@ -81,6 +81,7 @@ Run one with `go run ./examples/hello`.
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
 | [debian](examples/debian) | Debian with a persistent disk, running a command. |
 | [bench](examples/bench) | Fixed CPU, memory and disk workloads, timed. |
+| [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
 
 ## What runs
 
@@ -165,6 +166,8 @@ Linux hands the user register frame, page tables and an instruction budget to th
 **x86-64 on x86-64 hosts** runs most instructions as the guest wrote them, re-encoded with host registers and host addresses. RAX, RCX, RDX, RBX, RBP, RSI, RDI and R10 stay in their own registers and RSP, R12 and R13 in others. XMM and YMM registers are the host's, so AVX, AVX2, FMA and F16C run natively, except gathers, masked moves and instructions the host lacks. Guest flags stay in host flags, saved around lookups only where something still reads them. Divisions run natively after a check that they cannot trap, and repeated MOVS and STOS within their pages run as the host's string instructions.
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
+
+**AArch64 in a browser** ([examples/browser](examples/browser)) translates blocks to WebAssembly modules that the browser compiles. They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module of its own dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreter, compiled to WebAssembly and working on a copy of the kernel's memory, sees only code that is cold, faults, and instructions without a translation: most floating point and AdvSIMD arithmetic. In headless Chrome a shell loop runs about 18 times as fast as on the interpreter alone.
 
 Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
 

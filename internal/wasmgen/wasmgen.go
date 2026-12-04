@@ -1,0 +1,404 @@
+// Package wasmgen writes WebAssembly modules: enough of the format for the
+// translators that turn guest code into WebAssembly, which a browser then
+// compiles. A Module collects types, imports, functions and exports; Code
+// is the body of a function, written an instruction at a time.
+package wasmgen
+
+import "encoding/binary"
+
+// Value types.
+const (
+	I32     byte = 0x7f
+	I64     byte = 0x7e
+	F32     byte = 0x7d
+	F64     byte = 0x7c
+	V128    byte = 0x7b
+	FuncRef byte = 0x70
+)
+
+// Kinds of imports and exports.
+const (
+	KindFunc   byte = 0
+	KindTable  byte = 1
+	KindMemory byte = 2
+	KindGlobal byte = 3
+)
+
+// A Module is a WebAssembly module being written. Its imports come before
+// its functions: a function's index counts the imported functions first.
+type Module struct {
+	types   [][]byte
+	imports []byte
+	nImport int
+	funcs   []uint32 // the type of each defined function
+	codes   [][]byte
+	exports []byte
+	nExport int
+	nFuncs  uint32 // imported functions
+}
+
+// Type returns the index of the function type with these parameters and
+// results, adding it if it is new.
+func (m *Module) Type(params, results []byte) uint32 {
+	t := []byte{0x60}
+	t = appendVec(t, params)
+	t = appendVec(t, results)
+	for i, u := range m.types {
+		if string(u) == string(t) {
+			return uint32(i)
+		}
+	}
+	m.types = append(m.types, t)
+	return uint32(len(m.types) - 1)
+}
+
+func appendVec(b, items []byte) []byte {
+	b = binary.AppendUvarint(b, uint64(len(items)))
+	return append(b, items...)
+}
+
+func appendName(b []byte, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
+}
+
+func (m *Module) importHead(mod, name string, kind byte) {
+	m.imports = appendName(m.imports, mod)
+	m.imports = appendName(m.imports, name)
+	m.imports = append(m.imports, kind)
+	m.nImport++
+}
+
+// ImportFunc imports a function of type typ and returns its index.
+func (m *Module) ImportFunc(mod, name string, typ uint32) uint32 {
+	m.importHead(mod, name, KindFunc)
+	m.imports = binary.AppendUvarint(m.imports, uint64(typ))
+	m.nFuncs++
+	return m.nFuncs - 1
+}
+
+// ImportMemory imports a memory of at least min pages. The first one
+// imported is memory 0, the next memory 1.
+func (m *Module) ImportMemory(mod, name string, min uint32) {
+	m.importHead(mod, name, KindMemory)
+	m.imports = append(m.imports, 0)
+	m.imports = binary.AppendUvarint(m.imports, uint64(min))
+}
+
+// ImportTable imports a table of functions of at least min elements.
+func (m *Module) ImportTable(mod, name string, min uint32) {
+	m.importHead(mod, name, KindTable)
+	m.imports = append(m.imports, FuncRef, 0)
+	m.imports = binary.AppendUvarint(m.imports, uint64(min))
+}
+
+// Func adds a function of type typ whose locals (after its parameters) are
+// locals and whose body is code, which ends with End. It returns the
+// function's index. The module keeps code until Bytes.
+func (m *Module) Func(typ uint32, locals []byte, code *Code) uint32 {
+	var head []byte
+	// Runs of locals of one type.
+	var runs [][2]uint32
+	for _, t := range locals {
+		if n := len(runs); n > 0 && runs[n-1][1] == uint32(t) {
+			runs[n-1][0]++
+		} else {
+			runs = append(runs, [2]uint32{1, uint32(t)})
+		}
+	}
+	head = binary.AppendUvarint(head, uint64(len(runs)))
+	for _, r := range runs {
+		head = binary.AppendUvarint(head, uint64(r[0]))
+		head = append(head, byte(r[1]))
+	}
+	m.funcs = append(m.funcs, typ)
+	m.codes = append(m.codes, head, code.b)
+	return m.nFuncs + uint32(len(m.funcs)) - 1
+}
+
+// Export exports the thing of kind at index under name.
+func (m *Module) Export(name string, kind byte, index uint32) {
+	m.exports = appendName(m.exports, name)
+	m.exports = append(m.exports, kind)
+	m.exports = binary.AppendUvarint(m.exports, uint64(index))
+	m.nExport++
+}
+
+// Bytes returns the module's binary form.
+func (m *Module) Bytes() []byte {
+	size := 64 + len(m.imports) + len(m.exports) + 8*len(m.funcs)
+	for _, t := range m.types {
+		size += len(t)
+	}
+	for _, c := range m.codes {
+		size += len(c) + 5
+	}
+	out := make([]byte, 0, size)
+	out = append(out, 0, 'a', 's', 'm', 1, 0, 0, 0)
+	section := func(id byte, count int, body func()) {
+		out = append(out, id, 0, 0, 0, 0, 0)
+		start := len(out)
+		out = binary.AppendUvarint(out, uint64(count))
+		body()
+		putSize(out[start-5:start], len(out)-start)
+	}
+	if len(m.types) > 0 {
+		section(1, len(m.types), func() {
+			for _, t := range m.types {
+				out = append(out, t...)
+			}
+		})
+	}
+	if m.nImport > 0 {
+		section(2, m.nImport, func() { out = append(out, m.imports...) })
+	}
+	if len(m.funcs) > 0 {
+		section(3, len(m.funcs), func() {
+			for _, t := range m.funcs {
+				out = binary.AppendUvarint(out, uint64(t))
+			}
+		})
+	}
+	if m.nExport > 0 {
+		section(7, m.nExport, func() { out = append(out, m.exports...) })
+	}
+	if len(m.funcs) > 0 {
+		section(10, len(m.funcs), func() {
+			for i := 0; i < len(m.codes); i += 2 {
+				head, body := m.codes[i], m.codes[i+1]
+				out = binary.AppendUvarint(out, uint64(len(head)+len(body)))
+				out = append(out, head...)
+				out = append(out, body...)
+			}
+		})
+	}
+	return out
+}
+
+// putSize writes n as a LEB128 of exactly five bytes.
+func putSize(b []byte, n int) {
+	for i := range 4 {
+		b[i] = byte(n>>(7*i))&0x7f | 0x80
+	}
+	b[4] = byte(n >> 28 & 0x7f)
+}
+
+// Code is the body of a function.
+type Code struct {
+	b     []byte
+	depth int // blocks, loops and ifs open
+}
+
+// Depth is how many blocks, loops and ifs are open: a branch from here to
+// the outermost of them is Br(Depth()-1).
+func (c *Code) Depth() int { return c.depth }
+
+// Truncate forgets what was written after the first n bytes, where depth
+// blocks were open.
+func (c *Code) Truncate(n, depth int) { c.b, c.depth = c.b[:n], depth }
+
+// Len is how many bytes the code has.
+func (c *Code) Len() int { return len(c.b) }
+
+// Append appends the code of o.
+func (c *Code) Append(o *Code) { c.b = append(c.b, o.b...) }
+
+// I64ConstFixed pushes an i64 of 0 to 8191 that PatchFixed may change
+// later, and returns where it is.
+func (c *Code) I64ConstFixed(v int64) int {
+	c.b = append(c.b, 0x42, 0, 0)
+	c.PatchFixed(len(c.b)-2, v)
+	return len(c.b) - 2
+}
+
+// PatchFixed changes the constant at at, which I64ConstFixed returned.
+func (c *Code) PatchFixed(at int, v int64) {
+	c.b[at] = byte(v&0x7f) | 0x80
+	c.b[at+1] = byte(v >> 7 & 0x3f)
+}
+
+// Op appends opcodes and immediates as they are.
+func (c *Code) Op(b ...byte) { c.b = append(c.b, b...) }
+
+func (c *Code) u32(v uint32) {
+	if v < 0x80 {
+		c.b = append(c.b, byte(v))
+		return
+	}
+	c.b = binary.AppendUvarint(c.b, uint64(v))
+}
+
+// Grow makes room for n more bytes.
+func (c *Code) Grow(n int) {
+	if cap(c.b)-len(c.b) < n {
+		b := make([]byte, len(c.b), len(c.b)+n)
+		copy(b, c.b)
+		c.b = b
+	}
+}
+
+func (c *Code) s64(v int64) {
+	if -64 <= v && v < 64 {
+		c.b = append(c.b, byte(v)&0x7f)
+		return
+	}
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v == 0 && b&0x40 == 0 || v == -1 && b&0x40 != 0 {
+			c.b = append(c.b, b)
+			return
+		}
+		c.b = append(c.b, b|0x80)
+	}
+}
+
+// Block types.
+const (
+	Void byte = 0x40
+)
+
+func (c *Code) Block(t byte)      { c.b = append(c.b, 0x02, t); c.depth++ }
+func (c *Code) Loop(t byte)       { c.b = append(c.b, 0x03, t); c.depth++ }
+func (c *Code) If(t byte)         { c.b = append(c.b, 0x04, t); c.depth++ }
+func (c *Code) Else()             { c.b = append(c.b, 0x05) }
+func (c *Code) End()              { c.b = append(c.b, 0x0b); c.depth-- }
+func (c *Code) Br(depth uint32)   { c.b = append(c.b, 0x0c); c.u32(depth) }
+func (c *Code) BrIf(depth uint32) { c.b = append(c.b, 0x0d); c.u32(depth) }
+func (c *Code) Return()           { c.b = append(c.b, 0x0f) }
+func (c *Code) Call(f uint32)     { c.b = append(c.b, 0x10); c.u32(f) }
+func (c *Code) Drop()             { c.b = append(c.b, 0x1a) }
+func (c *Code) Select()           { c.b = append(c.b, 0x1b) }
+func (c *Code) Unreachable()      { c.b = append(c.b, 0x00) }
+func (c *Code) LocalGet(i uint32) { c.b = append(c.b, 0x20); c.u32(i) }
+func (c *Code) LocalSet(i uint32) { c.b = append(c.b, 0x21); c.u32(i) }
+func (c *Code) LocalTee(i uint32) { c.b = append(c.b, 0x22); c.u32(i) }
+func (c *Code) I32Const(v int32)  { c.b = append(c.b, 0x41); c.s64(int64(v)) }
+func (c *Code) I64Const(v int64)  { c.b = append(c.b, 0x42); c.s64(v) }
+func (c *Code) BrTable(t []uint32, def uint32) {
+	c.b = append(c.b, 0x0e)
+	c.u32(uint32(len(t)))
+	for _, d := range t {
+		c.u32(d)
+	}
+	c.u32(def)
+}
+
+// CallIndirect calls the function of type typ at the index on the stack in
+// table 0.
+func (c *Code) CallIndirect(typ uint32) { c.b = append(c.b, 0x11); c.u32(typ); c.b = append(c.b, 0) }
+
+// Memory instructions: op is the opcode, mem the memory, align the log2
+// of the alignment that the access usually has, and off the offset.
+func (c *Code) Mem(op byte, mem uint32, align uint32, off uint32) {
+	c.b = append(c.b, op)
+	if mem != 0 {
+		c.u32(align | 0x40)
+		c.u32(mem)
+	} else {
+		c.u32(align)
+	}
+	c.u32(off)
+}
+
+// Loads and stores.
+const (
+	I32Load    = 0x28
+	I64Load    = 0x29
+	I32Load8S  = 0x2c
+	I32Load8U  = 0x2d
+	I32Load16S = 0x2e
+	I32Load16U = 0x2f
+	I64Load8S  = 0x30
+	I64Load8U  = 0x31
+	I64Load16S = 0x32
+	I64Load16U = 0x33
+	I64Load32S = 0x34
+	I64Load32U = 0x35
+	I32Store   = 0x36
+	I64Store   = 0x37
+	I32Store8  = 0x3a
+	I32Store16 = 0x3b
+	I64Store8  = 0x3c
+	I64Store16 = 0x3d
+	I64Store32 = 0x3e
+)
+
+// SIMD loads and stores of 128 bits.
+func (c *Code) V128Load(mem, off uint32)  { c.b = append(c.b, 0xfd); c.Mem(0, mem, 0, off) }
+func (c *Code) V128Store(mem, off uint32) { c.b = append(c.b, 0xfd); c.Mem(11, mem, 0, off) }
+
+// MemoryFill fills memory mem: destination, value and length are on the
+// stack.
+func (c *Code) MemoryFill(mem uint32) { c.b = append(c.b, 0xfc); c.u32(11); c.u32(mem) }
+
+// MemorySize pushes the size of memory mem in pages.
+func (c *Code) MemorySize(mem uint32) { c.b = append(c.b, 0x3f); c.u32(mem) }
+
+// Numeric opcodes.
+const (
+	I32Eqz  = 0x45
+	I32Eq   = 0x46
+	I32Ne   = 0x47
+	I32LtS  = 0x48
+	I32LtU  = 0x49
+	I32GtS  = 0x4a
+	I32GtU  = 0x4b
+	I32LeS  = 0x4c
+	I32LeU  = 0x4d
+	I32GeS  = 0x4e
+	I32GeU  = 0x4f
+	I64Eqz  = 0x50
+	I64Eq   = 0x51
+	I64Ne   = 0x52
+	I64LtS  = 0x53
+	I64LtU  = 0x54
+	I64GtS  = 0x55
+	I64GtU  = 0x56
+	I64LeS  = 0x57
+	I64LeU  = 0x58
+	I64GeS  = 0x59
+	I64GeU  = 0x5a
+	I32Clz  = 0x67
+	I32Ctz  = 0x68
+	I32Add  = 0x6a
+	I32Sub  = 0x6b
+	I32Mul  = 0x6c
+	I32DivS = 0x6d
+	I32DivU = 0x6e
+	I32And  = 0x71
+	I32Or   = 0x72
+	I32Xor  = 0x73
+	I32Shl  = 0x74
+	I32ShrS = 0x75
+	I32ShrU = 0x76
+	I32Rotl = 0x77
+	I32Rotr = 0x78
+	I64Clz  = 0x79
+	I64Ctz  = 0x7a
+	I64Popc = 0x7b
+	I64Add  = 0x7c
+	I64Sub  = 0x7d
+	I64Mul  = 0x7e
+	I64DivS = 0x7f
+	I64DivU = 0x80
+	I64RemS = 0x81
+	I64RemU = 0x82
+	I64And  = 0x83
+	I64Or   = 0x84
+	I64Xor  = 0x85
+	I64Shl  = 0x86
+	I64ShrS = 0x87
+	I64ShrU = 0x88
+	I64Rotl = 0x89
+	I64Rotr = 0x8a
+
+	I32WrapI64    = 0xa7
+	I64ExtendI32S = 0xac
+	I64ExtendI32U = 0xad
+	I32Extend8S   = 0xc0
+	I32Extend16S  = 0xc1
+	I64Extend8S   = 0xc2
+	I64Extend16S  = 0xc3
+	I64Extend32S  = 0xc4
+)

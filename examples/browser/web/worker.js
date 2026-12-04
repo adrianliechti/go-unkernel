@@ -7,7 +7,10 @@
 // (poll_oneoff). JSPI does both: every task runs on a stack of its own
 // that WebAssembly.promising makes, and those imports suspend it.
 //
-// The page sends {type: "start", memoryMiB, cmdline} and then
+// AArch64 code runs translated to WebAssembly where it can: cpu_run calls
+// the translator's runtime, and the guest CPU only for what that leaves.
+//
+// The page sends {type: "start", memoryMiB, cmdline, jit} and then
 // {type: "input", data} with what is typed; the worker sends {type:
 // "output", data} with what the console prints, and {type: "exit", code}.
 
@@ -55,6 +58,7 @@ function addInput(chunk) {
 onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === "input") addInput(new TextEncoder().encode(msg.data));
+  if (msg.type === "stats") postMessage({ type: "stats", data: globalThis.roometteStats?.() ?? "none" });
   if (msg.type === "start") {
     try {
       await boot(msg);
@@ -64,7 +68,7 @@ onmessage = async (e) => {
   }
 };
 
-async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init" }) {
+async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", jit = true }) {
   // The guest CPU first: its main registers globalThis.roometteCPU.
   const go = new Go();
   const cpuInst = await WebAssembly.instantiateStreaming(fetch("cpu.wasm"), go.importObject);
@@ -76,7 +80,9 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init" }) 
   const pages = (memoryMiB << 20) >> 16;
   memory = new WebAssembly.Memory({ initial: pages, maximum: pages });
   view = new Uint8Array(memory.buffer);
-  cpu.attach(memory);
+  const translator = cpu.attach(memory, jit);
+  const jitRun = translator?.run;
+  globalThis.roometteStats = () => cpu.jitStats();
 
   const args = ["vmlinux", cmdline].map((a) => new TextEncoder().encode(a + "\0"));
   const boot = performance.now();
@@ -284,10 +290,20 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init" }) 
     wasm_driver_vsock_keep: zero.i32,
     // The guest CPU: cpu.wasm. Addresses fit in a Number; what may not
     // travels as a decimal string.
-    cpu_run: (c, regs) => cpu.run(num(c), num(regs)),
+    cpu_run: (c, regs) => {
+      c = num(c);
+      regs = num(regs);
+      if (!jitRun) return cpu.run(c, regs);
+      for (;;) {
+        let ev = jitRun(c, regs);
+        if (ev >= 0) return ev;
+        ev = cpu.miss(c, regs, ev);
+        if (ev >= 0) return ev;
+      }
+    },
     cpu_x64_run: (c, regs) => cpu.runX64(num(c), num(regs)),
     cpu_flush: (_c, start, end) => cpu.flush(String(start), String(end)),
-    cpu_clear: () => cpu.clear(),
+    cpu_clear: () => (translator ? translator.clear() : cpu.clear()),
     cpu_set_isa: (_c, mask) => BigInt(cpu.setISA(String(mask))),
     cpu_x64_isa_supported: () => BigInt(cpu.x64ISA()),
     cpu_x64_set_isa: (_c, mask) => BigInt(cpu.setX64ISA(String(mask))),
