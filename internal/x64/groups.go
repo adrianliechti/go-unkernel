@@ -149,11 +149,11 @@ func clobbers(i *x.Inst, g int) bool {
 		x.SYSCALL, x.SYSRET, x.CMPXCHG, x.CMPXCHG8B, x.CMPXCHG16B, x.XCHG, x.XADD,
 		x.PUSH, x.POP, x.PUSHF, x.PUSHFQ, x.POPF, x.POPFQ, x.CALL, x.RET, x.ENTER, x.LEAVE, x.LAHF,
 		x.IRET, x.IRETD, x.IRETQ, x.PCMPESTRI, x.PCMPISTRI, x.VPCMPESTRI, x.VPCMPISTRI, x.FNSTSW, x.IN, x.RDRAND,
-		opMULX:
+		OpMULX:
 		return true
 	}
 	if r, ok := i.Args[0].(x.Reg); ok {
-		n, _, _ := regInfo(r)
+		n, _, _ := RegInfo(r)
 		return n == g
 	}
 	return false

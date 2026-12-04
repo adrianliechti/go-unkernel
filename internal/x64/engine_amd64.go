@@ -48,6 +48,9 @@ const (
 
 func slot(s int) opnd { return xm(hSt, int32(8*s)) }
 
+// fcwOff is where a task's registers have the control word of x87.
+const fcwOff = int32(unsafe.Offsetof(registers{}.fpuCW))
+
 // homeSlot is where a guest register without a host register is.
 var homeSlot = func() (m [16]opnd) {
 	n := slotHome
@@ -237,7 +240,7 @@ func (e *engine) load(r *registers) {
 func (e *engine) save(r *registers, last *exitDesc) {
 	st := e.st
 	f := st.slot[slotFlags]
-	r.flags = r.flags&^arithmeticFlags | f>>8&0xd5 | f&1<<11
+	r.flags = r.flags&^ArithmeticFlags | f>>8&0xd5 | f&1<<11
 	r.mxcsr = r.mxcsr&^0xffff | uint32(st.slot[slotMX])&0xffff
 	n := slotHome
 	for g, h := range home {

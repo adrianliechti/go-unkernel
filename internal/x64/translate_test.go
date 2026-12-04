@@ -227,8 +227,8 @@ func TestTranslatorMatchesInterpreter(t *testing.T) {
 					}
 					maskExceptionFlags(ri, rn)
 					if s.undefined {
-						ri.flags &^= arithmeticFlags
-						rn.flags &^= arithmeticFlags
+						ri.flags &^= ArithmeticFlags
+						rn.flags &^= ArithmeticFlags
 					}
 					if *ri != *rn {
 						for g := range ri.gpr {

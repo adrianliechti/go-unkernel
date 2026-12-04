@@ -141,9 +141,9 @@ func (c *CPU) packed() bool {
 			case x.PSUBB, x.PSUBW, x.PSUBD, x.PSUBQ:
 				z = l - r
 			case x.PCMPEQB, x.PCMPEQW, x.PCMPEQD:
-				z = flag(l == r, mask(n))
+				z = flag(l == r, Mask(n))
 			case x.PCMPGTB, x.PCMPGTW, x.PCMPGTD:
-				z = flag(signed(l, n) > signed(r, n), mask(n))
+				z = flag(signed(l, n) > signed(r, n), Mask(n))
 			case x.PMINUB:
 				z = min(l, r)
 			case x.PMAXUB:
@@ -170,7 +170,7 @@ func (c *CPU) packed() bool {
 			case x.PAVGB, x.PAVGW:
 				v = (l + r + 1) >> 1
 			case x.PADDUSB, x.PADDUSW:
-				v = min(l+r, mask(n))
+				v = min(l+r, Mask(n))
 			case x.PSUBUSB, x.PSUBUSW:
 				v = max(l, r) - r
 			default:

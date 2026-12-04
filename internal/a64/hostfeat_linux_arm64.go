@@ -21,7 +21,7 @@ func hostV86() (h hostExt) {
 		case atHWCAP:
 			h.rdm, h.dotProd, h.flagM = v&(1<<12) != 0, v&(1<<20) != 0, v&(1<<27) != 0
 			// fphp and asimdhp, asimdfhm, jscvt, fcma
-			for _, f := range [...][2]uint64{{1<<9 | 1<<10, isaFP16}, {1 << 23, isaFHM}, {1 << 13, isaJSCVT}, {1 << 14, isaFCMA}} {
+			for _, f := range [...][2]uint64{{1<<9 | 1<<10, IsaFP16}, {1 << 23, IsaFHM}, {1 << 13, isaJSCVT}, {1 << 14, IsaFCMA}} {
 				if v&f[0] == f[0] {
 					h.fp |= f[1]
 				}
@@ -29,7 +29,7 @@ func hostV86() (h hostExt) {
 		case atHWCAP2:
 			h.flagM2, h.rpres = v&(1<<7) != 0, v&(1<<21) != 0
 			// frint, bf16, afp
-			for _, f := range [...][2]uint64{{1 << 8, isaFRINTTS}, {1 << 14, isaBF16}, {1 << 20, isaAFP}} {
+			for _, f := range [...][2]uint64{{1 << 8, IsaFRINTTS}, {1 << 14, IsaBF16}, {1 << 20, IsaAFP}} {
 				if v&f[0] != 0 {
 					h.fp |= f[1]
 				}

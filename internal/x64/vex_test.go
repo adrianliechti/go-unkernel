@@ -37,8 +37,8 @@ func TestVEXDecode(t *testing.T) {
 		{"c4e3794b0705", "vblendvpd xmm0, xmm0, xmmword ptr [rdi], xmm0"},
 	} {
 		b, _ := hex.DecodeString(tc.hex)
-		i, err := decode(b)
-		if err != nil || i.Len != len(b) || !isVEX(&i) {
+		i, err := Decode(b)
+		if err != nil || i.Len != len(b) || !IsVEX(&i) {
 			t.Errorf("%s: %v %v, length %d", tc.hex, i, err, i.Len)
 			continue
 		}
@@ -71,7 +71,7 @@ func TestVEXDecode(t *testing.T) {
 		{"62f17c4858c1", "EVEX"},
 	} {
 		b, _ := hex.DecodeString(tc.hex)
-		if i, err := decode(b); err == nil && i.Op != 0 {
+		if i, err := Decode(b); err == nil && i.Op != 0 {
 			t.Errorf("%s (%s) decodes to %v", tc.hex, tc.why, i)
 		}
 	}
@@ -80,7 +80,7 @@ func TestVEXDecode(t *testing.T) {
 func TestVEXRegisterAddressSize(t *testing.T) {
 	// VMASKMOVDQU has register operands and an implicit address in EDI.
 	b := []byte{0x67, 0xc5, 0xf9, 0xf7, 0xc1}
-	i, err := decode(b)
+	i, err := Decode(b)
 	if err != nil || i.Op != x.VMASKMOVDQU || i.Len != len(b) || i.AddrSize != 32 {
 		t.Fatalf("VMASKMOVDQU: %v, address size %d, error %v", i, i.AddrSize, err)
 	}

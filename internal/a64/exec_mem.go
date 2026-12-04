@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 // loadStore runs the loads and stores.
@@ -97,7 +95,7 @@ func (s *Interpreter) move(t transfer, r uint32, va uint64) bool {
 			return false
 		}
 		if t.sign {
-			v = sextend(v, uint(8*t.size))
+			v = Sextend(v, uint(8*t.size))
 			if !t.wide {
 				v = uint64(uint32(v))
 			}
@@ -116,9 +114,9 @@ func (s *Interpreter) imm9(i uint32) bool {
 	if !ok || mode == 2 && t.vec {
 		return false
 	}
-	n, r := rn(i), rd(i)
+	n, r := Rn(i), Rd(i)
 	base := s.xsp(n)
-	off := sextend(uint64(i>>12&0x1ff), 9)
+	off := Sextend(uint64(i>>12&0x1ff), 9)
 	va := base + off
 	if mode == 1 {
 		va = base
@@ -142,8 +140,8 @@ func (s *Interpreter) unsignedOffset(i uint32) bool {
 	if t.size == 16 {
 		scale = 4
 	}
-	va := s.xsp(rn(i)) + uint64(i>>10&0xfff)<<scale
-	s.move(t, rd(i), va)
+	va := s.xsp(Rn(i)) + uint64(i>>10&0xfff)<<scale
+	s.move(t, Rd(i), va)
 	return true
 }
 
@@ -162,15 +160,15 @@ func (s *Interpreter) registerOffset(i uint32) bool {
 			shift = 4
 		}
 	}
-	va := s.xsp(rn(i)) + s.extended(rm(i), option, shift)
-	s.move(t, rd(i), va)
+	va := s.xsp(Rn(i)) + s.extended(Rm(i), option, shift)
+	s.move(t, Rd(i), va)
 	return true
 }
 
 // literal runs LDR (literal), LDRSW (literal) and PRFM (literal).
 func (s *Interpreter) literal(i uint32) bool {
 	opc := i >> 30
-	va := s.pc + sextend(uint64(i>>5&0x7ffff)<<2, 21)
+	va := s.pc + Sextend(uint64(i>>5&0x7ffff)<<2, 21)
 	var t transfer
 	if i>>26&1 != 0 {
 		if opc == 3 {
@@ -187,7 +185,7 @@ func (s *Interpreter) literal(i uint32) bool {
 			return true // PRFM
 		}
 	}
-	s.move(t, rd(i), va)
+	s.move(t, Rd(i), va)
 	return true
 }
 
@@ -205,9 +203,9 @@ func (s *Interpreter) pair(i uint32) bool {
 	default: // STGP and the unallocated ones
 		return false
 	}
-	n, r1, r2 := rn(i), rd(i), ra(i)
+	n, r1, r2 := Rn(i), Rd(i), Ra(i)
 	base := s.xsp(n)
-	off := sextend(uint64(i>>15&0x7f), 7) * uint64(t.size)
+	off := Sextend(uint64(i>>15&0x7f), 7) * uint64(t.size)
 	va := base + off
 	if mode == 1 {
 		va = base
@@ -236,7 +234,7 @@ func (s *Interpreter) pair(i uint32) bool {
 			copy(b8[:], el)
 			x := le.Uint64(b8[:])
 			if t.sign {
-				x = sextend(x, 32)
+				x = Sextend(x, 32)
 			}
 			s.setX(r, x)
 		}
@@ -263,7 +261,7 @@ func (s *Interpreter) pair(i uint32) bool {
 func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 	size, o2, l, o1, o0 := i>>30, i>>23&1, i>>22&1 != 0, i>>21&1, i>>15&1
 	bytes := 1 << size
-	n, t, st, t2 := rn(i), rd(i), rm(i), ra(i)
+	n, t, st, t2 := Rn(i), Rd(i), Rm(i), Ra(i)
 	va := s.xsp(n)
 	switch {
 	case o2 == 0 && o1 == 0: // STXR, STLXR, LDXR, LDAXR
@@ -273,7 +271,7 @@ func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 	case t2 != 31: // compare and swap and the ordered ones have Rt2 all ones
 		return false
 	case o2 == 0: // CASP, CASPA, CASPL, CASPAL
-		if !s.has(isaLSE) || st&1 != 0 || t&1 != 0 {
+		if !s.has(IsaLSE) || st&1 != 0 || t&1 != 0 {
 			return false
 		}
 		return s.compareSwapPair(va, 4<<size, st, t)
@@ -292,7 +290,7 @@ func (s *Interpreter) exclusiveOrdered(i uint32) bool {
 		}
 		return true
 	default: // CAS, CASA, CASL, CASAL
-		if !s.has(isaLSE) {
+		if !s.has(IsaLSE) {
 			return false
 		}
 		return s.compareSwap(va, bytes, st, t)
@@ -307,7 +305,7 @@ func (s *Interpreter) exclusive1(va uint64, bytes int, load bool, t, status uint
 		s.misalign(va)
 		return true
 	}
-	key := exclKey(va, uint8(bytes))
+	key := ExclKey(va, uint8(bytes))
 	monitor := s.exclusive()
 	if load {
 		v, ok := s.load(va, bytes)
@@ -341,7 +339,7 @@ func (s *Interpreter) exclusive2(va uint64, el int, load bool, t, t2, status uin
 		s.misalign(va)
 		return true
 	}
-	key := exclKey(va, uint8(total))
+	key := ExclKey(va, uint8(total))
 	if total == 16 {
 		key = va | 4<<60
 	}
@@ -394,7 +392,7 @@ func (s *Interpreter) compareSwap(va uint64, bytes int, rs, rt uint32) bool {
 	var buf [8]byte
 	copy(buf[copy(buf[:], a):], b)
 	old := le.Uint64(buf[:])
-	if old == s.x(rs)&ones(uint32(8*bytes)) {
+	if old == s.x(rs)&Ones(uint32(8*bytes)) {
 		le.PutUint64(buf[:], s.x(rt))
 		copy(b, buf[copy(a, buf[:bytes]):bytes])
 	}
@@ -423,7 +421,7 @@ func (s *Interpreter) compareSwapPair(va uint64, el int, rs, rt uint32) bool {
 		return le.Uint64(buf[8*k:])
 	}
 	old0, old1 := get(0), get(1)
-	m := ones(uint32(8 * el))
+	m := Ones(uint32(8 * el))
 	if old0 == s.x(rs)&m && old1 == s.x(rs+1)&m {
 		if el == 4 {
 			le.PutUint64(buf[:], s.w(rt)|s.w(rt+1)<<32)
@@ -446,10 +444,10 @@ func (s *Interpreter) atomic(i uint32) bool {
 	}
 	bytes := 1 << (i >> 30)
 	o3, opc := i>>15&1, i>>12&7
-	n, rs, rt := rn(i), rm(i), rd(i)
+	n, rs, rt := Rn(i), Rm(i), Rd(i)
 	va := s.xsp(n)
 	if o3 == 1 && opc == 4 { // LDAPR, LDAPRH, LDAPRB
-		if i>>22&3 != 2 || !s.has(isaLRCPC) {
+		if i>>22&3 != 2 || !s.has(IsaLRCPC) {
 			return false
 		}
 		if s.misaligned(va, bytes) {
@@ -459,7 +457,7 @@ func (s *Interpreter) atomic(i uint32) bool {
 		s.move(transfer{size: bytes, load: true}, rt, va)
 		return true
 	}
-	if !s.has(isaLSE) || o3 == 1 && opc != 0 {
+	if !s.has(IsaLSE) || o3 == 1 && opc != 0 {
 		return false
 	}
 	if s.misaligned(va, bytes) {
@@ -474,7 +472,7 @@ func (s *Interpreter) atomic(i uint32) bool {
 	var buf [8]byte
 	copy(buf[copy(buf[:], a):], b)
 	old := le.Uint64(buf[:])
-	x := s.x(rs) & ones(w)
+	x := s.x(rs) & Ones(w)
 	var r uint64
 	switch {
 	case o3 == 1: // SWP
@@ -489,7 +487,7 @@ func (s *Interpreter) atomic(i uint32) bool {
 		r = old | x
 	case opc == 4, opc == 5: // LDSMAX, LDSMIN
 		r = old
-		if (int64(sextend(x, uint(w))) > int64(sextend(old, uint(w)))) == (opc == 4) {
+		if (int64(Sextend(x, uint(w))) > int64(Sextend(old, uint(w)))) == (opc == 4) {
 			r = x
 		}
 	default: // LDUMAX, LDUMIN
@@ -506,17 +504,17 @@ func (s *Interpreter) atomic(i uint32) bool {
 
 // rcpcUnscaled runs LDAPUR and STLUR of FEAT_LRCPC2.
 func (s *Interpreter) rcpcUnscaled(i uint32) bool {
-	if _, ok := rcpcWord(i); !ok || !s.has(isaLRCPC2) {
+	if _, ok := RcpcWord(i); !ok || !s.has(IsaLRCPC2) {
 		return false
 	}
 	size, opc := i>>30, i>>22&3
 	t := transfer{size: 1 << size, load: opc != 0, sign: opc >= 2, wide: opc == 2}
-	va := s.xsp(rn(i)) + sextend(uint64(i>>12&0x1ff), 9)
+	va := s.xsp(Rn(i)) + Sextend(uint64(i>>12&0x1ff), 9)
 	if s.misaligned(va, t.size) {
 		s.misalign(va)
 		return true
 	}
-	s.move(t, rd(i), va)
+	s.move(t, Rd(i), va)
 	return true
 }
 
@@ -524,10 +522,10 @@ func (s *Interpreter) rcpcUnscaled(i uint32) bool {
 // base (with a data key and a modifier of zero) plus the offset, which the
 // pre-indexed form writes back.
 func (s *Interpreter) ldra(i uint32) bool {
-	if i>>30 != 3 || i>>26&1 != 0 || !s.has(isaPAuth) {
+	if i>>30 != 3 || i>>26&1 != 0 || !s.has(IsaPAuth) {
 		return false
 	}
-	n, t := rn(i), rd(i)
+	n, t := Rn(i), Rd(i)
 	va := auth(s.xsp(n), true, i>>23&1 != 0) + uint64(ldraOffset(i))
 	v, ok := s.load(va, 8)
 	if !ok {
@@ -568,7 +566,7 @@ func (s *Interpreter) structures(i uint32) bool {
 	ebytes := 1 << size
 	elements := 8 << q / ebytes
 	total := rpt * selem * elements * ebytes
-	va := s.xsp(rn(i))
+	va := s.xsp(Rn(i))
 	access := uint32(accWrite)
 	if load {
 		access = accRead
@@ -578,7 +576,7 @@ func (s *Interpreter) structures(i uint32) bool {
 		return true
 	}
 	var buf [64]byte
-	t := rd(i)
+	t := Rd(i)
 	if load {
 		copy(buf[copy(buf[:], a):], b)
 		var regs [4][16]byte // the registers as they are loaded; Q 0 clears the top
@@ -618,10 +616,10 @@ func (s *Interpreter) postIndex(i uint32, va uint64, total int) {
 		return
 	}
 	off := uint64(total)
-	if m := rm(i); m != 31 {
+	if m := Rm(i); m != 31 {
 		off = s.x(m)
 	}
-	s.setXSP(rn(i), va+off)
+	s.setXSP(Rn(i), va+off)
 }
 
 // structure runs LD1 to LD4 and ST1 to ST4 of a single structure, and LD1R
@@ -659,7 +657,7 @@ func (s *Interpreter) structure(i uint32) bool {
 	}
 	ebytes := 1 << scale
 	total := selem * ebytes
-	va := s.xsp(rn(i))
+	va := s.xsp(Rn(i))
 	access := uint32(accWrite)
 	if load {
 		access = accRead
@@ -669,7 +667,7 @@ func (s *Interpreter) structure(i uint32) bool {
 		return true
 	}
 	var buf [32]byte
-	t := rd(i)
+	t := Rd(i)
 	if load {
 		copy(buf[copy(buf[:], a):], b)
 		for k := range selem {

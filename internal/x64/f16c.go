@@ -21,14 +21,14 @@ func (c *CPU) vexHalf() bool {
 	var out ymm
 	var status uint32
 	if i.Op == x.VCVTPH2PS {
-		_, size, _ := vectorReg(a[0])
+		_, size, _ := VectorReg(a[0])
 		for j := 0; j < size/4; j++ {
 			bits, s := c.fromHalf(lane(src[2*j:], 2))
 			setLane(out[4*j:], 4, bits)
 			status |= s
 		}
 	} else {
-		_, size, _ := vectorReg(a[1])
+		_, size, _ := VectorReg(a[1])
 		imm := uint32(c.read(a[2], 1))
 		mode := imm & 3
 		if imm&4 != 0 {

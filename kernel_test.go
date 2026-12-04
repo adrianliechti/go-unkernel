@@ -12,18 +12,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
 // The embedded kernel must route guest instructions to the host CPU.
 func TestBundleUsesHostCPU(t *testing.T) {
-	mod, err := wasm.Decode(Bundle)
+	mod, err := kernel.Decode(Bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"cpu_run", "cpu_x64_run"} {
-		if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
-			return i.Module == "roomette" && i.Name == name && i.Kind == wasm.KindFunc
+		if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
+			return i.Module == "roomette" && i.Name == name && i.Kind == kernel.KindFunc
 		}) {
 			t.Fatalf("missing guest CPU import %s", name)
 		}

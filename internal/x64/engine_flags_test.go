@@ -1,3 +1,5 @@
+//go:build amd64 || arm64
+
 package x64
 
 import "testing"
@@ -8,7 +10,7 @@ import "testing"
 // (translator.fs). Each program runs on the interpreter and translated, and
 // both have to stop the same way.
 func TestEngineFaultFlags(t *testing.T) {
-	const flags = 0x202 | cf | pf | af | zf | sf | of
+	const flags = 0x202 | CF | PF | AF | ZF | SF | OF
 	hlt := []byte{0xf4}
 	for _, tc := range []struct {
 		name string

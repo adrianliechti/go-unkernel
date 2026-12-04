@@ -19,8 +19,8 @@ func condFlags(cc byte) uint8 {
 	return [...]uint8{fO, fC, fZ, fC | fZ, fS, fP, fS | fO, fZ | fS | fO}[cc>>1&7]
 }
 
-// ccOf returns the condition that a conditional jump, move or set tests.
-func ccOf(op x.Op) (uint32, bool) {
+// CCOf returns the condition that a conditional jump, move or set tests.
+func CCOf(op x.Op) (uint32, bool) {
 	switch op {
 	case x.JO, x.CMOVO, x.SETO:
 		return 0, true
@@ -73,7 +73,7 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		x.COMISD, x.UCOMISD, x.COMISS, x.UCOMISS,
 		x.VPTEST, x.VTESTPS, x.VTESTPD, x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM,
 		x.VCOMISD, x.VUCOMISD, x.VCOMISS, x.VUCOMISS,
-		opANDN, opBEXTR, opBZHI, opBLSI, opBLSMSK, opBLSR:
+		OpANDN, OpBEXTR, OpBZHI, OpBLSI, OpBLSMSK, OpBLSR:
 		return 0, fAll, fAll
 	case x.ADC, x.SBB:
 		return fC, fAll, fAll
@@ -120,10 +120,10 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 		x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ,
 		x.LODSB, x.LODSW, x.LODSD, x.LODSQ, x.LDMXCSR, x.STMXCSR, x.VLDMXCSR, x.VSTMXCSR,
 		x.VZEROUPPER, x.VZEROALL,
-		opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX:
+		OpMULX, OpPDEP, OpPEXT, OpRORX, OpSARX, OpSHLX, OpSHRX:
 		return 0, 0, 0
 	}
-	if cc, ok := ccOf(i.Op); ok {
+	if cc, ok := CCOf(i.Op); ok {
 		if i.Op >= x.JA && i.Op <= x.JS {
 			return fAll, 0, 0
 		}
@@ -145,7 +145,7 @@ func flagEffects(i *x.Inst) (reads, writes, kills uint8) {
 func countMask(i *x.Inst) x.Imm {
 	n := i.MemBytes
 	if r, ok := i.Args[0].(x.Reg); ok {
-		_, n, _ = regInfo(r)
+		_, n, _ = RegInfo(r)
 	}
 	if n == 8 {
 		return 63

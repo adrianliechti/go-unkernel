@@ -14,23 +14,6 @@ import (
 	"github.com/adrianliechti/roomette/internal/jitmem"
 )
 
-// Offsets in struct kw_cpu and struct kw_regs (kw_emu.h).
-const (
-	cpuPhysBase = 0
-	cpuPGD      = 8
-	cpuBudget   = 24
-	cpuICount   = 32
-
-	regSP     = 248
-	regPC     = 256
-	regNZCV   = 264
-	regFPCR   = 268
-	regFPSR   = 272
-	regPSTATE = 276
-	regTPIDR  = 280
-	regV      = 288
-)
-
 // fpcrMask is what of the guest's FPCR reaches the host's: the rounding
 // mode, flush to zero (FZ, and FZ16 for half precision), default NaN, the
 // alternative half precision and FEAT_AFP's FIZ, AH and NEP. No trap is
@@ -88,8 +71,6 @@ func slotOff(slot int) int64 { return -8 * int64(32-slot) }
 // A tlbEntry translates the guest page tag for reads and for writes: the
 // host address is the guest address plus add. An empty half has tag noPage.
 type tlbEntry struct{ rtag, radd, wtag, wadd uint64 }
-
-const noPage = ^uint64(0)
 
 // noTag says whether tag, in the table entry that guest page vpn has, is
 // that of no page: noPage, or the zero of an entry that nothing was put in
@@ -250,18 +231,6 @@ const (
 	xICache        // the guest invalidated the instruction cache at the address in slotAux; continue at pc
 )
 
-// Events of kw_run (enum kw_event_kind) that the engine reports itself, and
-// where struct kw_cpu keeps the last event's details.
-const (
-	evBudget  = 0
-	evSyscall = 1
-	evFault   = 2
-	cpuEvent  = 40
-
-	accessRead  = 0
-	accessWrite = 1
-)
-
 type exitDesc struct {
 	kind   uint8
 	k      int    // instructions of the block retired before the exit
@@ -356,9 +325,9 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{pageTables: pageTables{ram: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
+	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.Stats.Steps = map[uint32]uint64{}
-	e.pgd, e.st.pre[slotExcl] = noPage, noPage
+	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
 	// The tables are large, so that a guest with much memory in use and
 	// much code finds what it looks for, and most of them is never
@@ -427,7 +396,7 @@ func (e *Engine) forget() {
 // SetPGD switches to another address space.
 func (e *Engine) SetPGD(pgd uint64) {
 	e.Stats.FullFlushes++
-	e.pgd = pgd
+	e.PGD = pgd
 	e.forget()
 }
 
@@ -484,73 +453,6 @@ func (e *Engine) Flush(start, end uint64) {
 	}
 }
 
-// Both guest execution paths walk the same Linux-owned four-level tables.
-type pageTables struct {
-	ram           []byte
-	physBase, pgd uint64
-}
-
-func (e *pageTables) u64(addr uint64) uint64 { return binary.LittleEndian.Uint64(e.ram[addr:]) }
-
-const (
-	pteV = 1 << iota
-	pteR
-	pteW
-	pteX
-	pteU
-	pteG
-	pteA
-	pteD
-)
-
-// walk translates a guest address for an access that the page tables allow
-// as they are. Whatever it refuses, the reference decides.
-func (e *pageTables) walk(va uint64, need uint64) (ppn uint64, ok bool) {
-	ppn, how := e.walkHow(va, need)
-	return ppn, how == walkOK
-}
-
-// How a walk ended.
-const (
-	walkOK    = iota
-	walkFault // no page, or one that does not allow the access: a page fault, plainly
-	walkOdd   // anything else, which the reference judges
-)
-
-// walkHow is walk, and says of an address that it does not translate
-// whether that is the page fault that the kernel expects to mend: an entry
-// that is not valid, or a page without what the access needs.
-func (e *pageTables) walkHow(va uint64, need uint64) (ppn uint64, how int) {
-	if va>>48 != 0 || len(e.ram) < 4096 {
-		return 0, walkOdd
-	}
-	table := e.pgd
-	for level := 3; ; level-- {
-		at := e.physBase + table + (va>>(12+9*uint(level))&511)*8
-		if at < e.physBase || at > uint64(len(e.ram))-8 {
-			return 0, walkOdd
-		}
-		pte := e.u64(at)
-		if pte&pteV == 0 {
-			return 0, walkFault
-		}
-		ppn = pte >> 10 & (1<<44 - 1)
-		if level == 0 {
-			switch {
-			case e.physBase > uint64(len(e.ram))-4096 || ppn<<12 > uint64(len(e.ram))-4096-e.physBase:
-				return 0, walkOdd
-			case pte&need != need || pte&(pteR|pteW) == pteW:
-				return 0, walkFault
-			}
-			return ppn, walkOK
-		}
-		if pte&(pteR|pteW|pteX) != 0 {
-			return 0, walkOdd
-		}
-		table = ppn << 12
-	}
-}
-
 // exec translates the page of a guest pc. fresh says that the mapping was
 // read now, so that the page's blocks have to be compared with its contents
 // before they run.
@@ -561,7 +463,7 @@ func (e *Engine) exec(pc uint64) (ppn uint64, fresh, ok bool) {
 	if x.vpn == vpn {
 		return x.ppn, false, true
 	}
-	if ppn, ok = e.walk(pc, pteV|pteX|pteU|pteA); ok {
+	if ppn, ok = e.Walk(pc, pteV|pteX|pteU|pteA); ok {
 		e.xput(vpn, ppn)
 	}
 	return ppn, true, ok
@@ -582,16 +484,12 @@ func (e *Engine) xput(vpn, ppn uint64) {
 	e.ran[word] |= bit
 }
 
-func (e *pageTables) pageBytes(ppn uint64) []byte {
-	return e.ram[e.physBase+ppn<<12:][:1<<12]
-}
-
 // notePage starts to track a physical page as code. Guest stores must not
 // reach it unseen, so no write entry may stay.
 func (e *Engine) notePage(ppn uint64) *page {
-	pg := &page{ppn: ppn, was: bytes.Clone(e.pageBytes(ppn))}
+	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
 	e.pages[ppn] = pg
-	host := uint64(e.ramBase) + e.physBase + ppn<<12
+	host := uint64(e.ramBase) + e.PhysBase + ppn<<12
 	for _, i := range e.tlbUsed {
 		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == host {
 			t.wtag = noPage
@@ -674,7 +572,7 @@ func (e *Engine) revalidate(pg *page, now []byte) {
 // which need not have got there by a store that came by here. The kernel
 // may have written it, and counts on the guest to say so.
 func (e *Engine) icache(va uint64) {
-	if ppn, ok := e.walk(va, pteV|pteU); ok {
+	if ppn, ok := e.Walk(va, pteV|pteU); ok {
 		if pg := e.pages[ppn]; pg != nil {
 			e.loosen(pg)
 		}
@@ -724,7 +622,7 @@ func (e *Engine) find(pc uint64) *block {
 		e.Stats.Sums++
 		// The kernel may have given the page other contents since, or
 		// the guest, if the page is loose.
-		if now := e.pageBytes(ppn); !bytes.Equal(now, pg.was) {
+		if now := e.PageBytes(ppn); !bytes.Equal(now, pg.was) {
 			e.revalidate(pg, now)
 			e.xput(pc>>12, ppn) // read a moment ago
 		}
@@ -761,27 +659,27 @@ func (e *Engine) find(pc uint64) *block {
 
 // address computes the address that a load or store at pc reaches.
 func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
-	if m.kind == mLiteral {
-		return pc + uint64(m.lit)
+	if m.Kind == MLiteral {
+		return pc + uint64(m.Lit)
 	}
-	base := e.reg(regs, m.base)
+	base := e.reg(regs, m.Base)
 	if m.zva {
 		return base &^ 63
 	}
-	if !m.regoff {
-		return base + uint64(m.disp)
+	if !m.Regoff {
+		return base + uint64(m.Disp)
 	}
 	var index uint64
-	if m.rm != 31 {
-		index = e.reg(regs, m.rm)
+	if m.Rm != 31 {
+		index = e.reg(regs, m.Rm)
 	}
-	switch m.option {
+	switch m.Option {
 	case 2:
 		index = uint64(uint32(index))
 	case 6:
 		index = uint64(int64(int32(index)))
 	}
-	return base + index<<m.shift
+	return base + index<<m.Shift
 }
 
 // fill makes the table hold the page that the access of d missed and
@@ -790,7 +688,7 @@ func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
 func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
 	m, _ := access(d.inst)
 	va := e.address(regs, m, e.pcOf(d))
-	if va>>12 == (va+uint64(m.total)-1)>>12 {
+	if va>>12 == (va+uint64(m.Total)-1)>>12 {
 		if e.fillPage(m, va, d.inst) {
 			return d.resume
 		}
@@ -811,14 +709,14 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		e.tlbUsed = append(e.tlbUsed, uint32(vpn&(tlbSize-1)))
 	}
 	need := uint64(pteV | pteR | pteU | pteA)
-	if !m.store {
-		ppn, how := e.walkHow(va, need)
+	if !m.Store {
+		ppn, how := e.WalkHow(va, need)
 		switch {
 		case how == walkOK:
 			if !noTag(t.rtag, vpn) && t.rtag != vpn {
 				e.Stats.PageEvictions++
 			}
-			t.rtag, t.radd = vpn, uint64(e.ramBase)+e.physBase+ppn<<12-vpn<<12
+			t.rtag, t.radd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
 		case how == walkFault && !dcClean(inst):
 			// Whether cleaning a cache faults is the reference's to
 			// say; a load from no page does.
@@ -826,7 +724,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 		}
 		return how == walkOK
 	}
-	ppn, how := e.walkHow(va, need|pteW|pteD)
+	ppn, how := e.WalkHow(va, need|pteW|pteD)
 	if how == walkFault {
 		// A store to a page that is not there, not writable or not
 		// written to yet: the kernel mends that. A store exclusive gets
@@ -837,7 +735,7 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	if how != walkOK {
 		return false
 	}
-	if e.foreign != nil && e.foreign(e.pageBytes(ppn)) {
+	if e.foreign != nil && e.foreign(e.PageBytes(ppn)) {
 		return false
 	}
 	if pg := e.pages[ppn]; pg != nil {
@@ -854,21 +752,8 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	if !noTag(t.wtag, vpn) && t.wtag != vpn {
 		e.Stats.PageEvictions++
 	}
-	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.physBase+ppn<<12-vpn<<12
+	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
 	return true
-}
-
-// exclKey is what the monitor holds for size bytes at va.
-func exclKey(va uint64, size uint8) uint64 {
-	switch size {
-	case 2:
-		return va | 1<<60
-	case 4:
-		return va | 1<<61
-	case 8:
-		return va | 3<<60
-	}
-	return va
 }
 
 // Run executes guest code from regs until an instruction is the reference's
@@ -878,22 +763,22 @@ func exclKey(va uint64, size uint8) uint64 {
 // that event of kw_run, already in struct kw_cpu; otherwise it is negative.
 func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 	st := e.st
-	regs := e.ram[regsAt:][:regV+32*16]
-	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[regFPCR:])) {
+	regs := e.RAM[regsAt:][:RegV+32*16]
+	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
 		e.Stats.Why[0]++
-		return e.u64(uint64(cpu) + cpuBudget), -1
+		return e.U64(uint64(cpu) + CPUBudget), -1
 	}
-	e.physBase = e.u64(uint64(cpu) + cpuPhysBase)
-	if pgd := e.u64(uint64(cpu) + cpuPGD); pgd != e.pgd {
+	e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
+	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
 		e.SetPGD(pgd)
 	}
-	budget := e.u64(uint64(cpu) + cpuBudget)
+	budget := e.U64(uint64(cpu) + CPUBudget)
 	st.pre[slotBudget] = budget
-	irq := e.u64(uint64(cpu) + 16)
+	irq := e.U64(uint64(cpu) + 16)
 	// Slot zero stays zero and supplies the value for a null IRQ pointer.
 	st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&st.pre[0])))
 	if irq != 0 {
-		word := e.ram[irq:][:4]
+		word := e.RAM[irq:][:4]
 		st.pre[slotIRQ] = uint64(uintptr(unsafe.Pointer(&word[0])))
 	}
 	e.syncIn(regs)
@@ -902,7 +787,7 @@ func (e *Engine) Run(cpu, regsAt uint32, fresh bool) (steps uint64, event int) {
 		st.pre[slotExcl] = noPage
 	}
 	st.pre[slotRegs] = uint64(e.ramBase) + uint64(regsAt)
-	pc := binary.LittleEndian.Uint64(regs[regPC:])
+	pc := binary.LittleEndian.Uint64(regs[RegPC:])
 	rst := uintptr(unsafe.Pointer(&st.tlb[0]))
 	steps, event = 1, -1
 	var began time.Time
@@ -959,7 +844,7 @@ run:
 				case xBudget:
 					if st.pre[slotBudget] == 0 {
 						e.Stats.Slices++
-						event = evBudget
+						event = EvBudget
 						break run
 					}
 					e.Stats.Why[1]++
@@ -996,22 +881,22 @@ run:
 	}
 
 	e.syncOut(regs)
-	binary.LittleEndian.PutUint64(regs[regPC:], pc)
+	binary.LittleEndian.PutUint64(regs[RegPC:], pc)
 	left := st.pre[slotBudget]
 	spent := budget - left
-	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuBudget:], left)
-	binary.LittleEndian.PutUint64(e.ram[uint64(cpu)+cpuICount:], e.u64(uint64(cpu)+cpuICount)+spent)
+	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+CPUBudget:], left)
+	binary.LittleEndian.PutUint64(e.RAM[uint64(cpu)+CPUICount:], e.U64(uint64(cpu)+CPUICount)+spent)
 	if event >= 0 {
 		// As the reference fills struct kw_event: the kind, and for a
 		// page fault how the page was reached for and an address in it.
-		ev := e.ram[uint64(cpu)+cpuEvent:][:24]
+		ev := e.RAM[uint64(cpu)+CPUEvent:][:24]
 		clear(ev)
 		binary.LittleEndian.PutUint32(ev, uint32(event))
 		switch event {
 		case evFault:
 			binary.LittleEndian.PutUint32(ev[4:], e.faultAccess)
 			binary.LittleEndian.PutUint64(ev[8:], e.faultAddr)
-		case evSyscall:
+		case EvSyscall:
 			e.Stats.Events++
 		}
 		return 0, event
@@ -1067,11 +952,11 @@ func (e *Engine) noteStep(pc uint64) {
 		return
 	}
 	// Not exec: nothing here compares the page's blocks with its contents.
-	ppn, ok := e.walk(pc, pteV|pteX|pteU|pteA)
+	ppn, ok := e.Walk(pc, pteV|pteX|pteU|pteA)
 	if !ok {
 		return
 	}
-	inst := binary.LittleEndian.Uint32(e.pageBytes(ppn)[pc&0xfff:])
+	inst := binary.LittleEndian.Uint32(e.PageBytes(ppn)[pc&0xfff:])
 	e.Stats.Steps[stepClass(inst)]++
 	if e.Stats.StepWords != nil && len(e.Stats.StepWords) < 1<<16 {
 		e.Stats.StepWords[inst&^0x3ff]++
@@ -1107,15 +992,15 @@ func (e *Engine) countRegisters(inst uint32) {
 		}
 	case 4, 6, 12, 14:
 		if m, ok := access(inst); ok {
-			count(uint32(m.base))
-			if !m.vec && !m.structs {
-				count(uint32(m.rt))
-				if m.kind == mPair {
-					count(uint32(m.rt2))
+			count(uint32(m.Base))
+			if !m.Vec && !m.structs {
+				count(uint32(m.Rt))
+				if m.Kind == MPair {
+					count(uint32(m.Rt2))
 				}
 			}
-			if m.regoff {
-				count(uint32(m.rm))
+			if m.Regoff {
+				count(uint32(m.Rm))
 			}
 		}
 	default:

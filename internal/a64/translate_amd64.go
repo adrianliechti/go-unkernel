@@ -72,7 +72,7 @@ var gsp = func() opnd {
 	if h := pinOf[31]; h != 0 {
 		return xr(h)
 	}
-	return xm(xRegs, regSP)
+	return xm(xRegs, RegSP)
 }()
 
 // held returns the host register that guest register g is kept in, if it
@@ -313,50 +313,50 @@ func (t *translator) storeSized(dst opnd, src uint8, bytes uint8) {
 	}
 }
 
-// mem translates a load or store of decodeMem.
+// mem translates a load or store of DecodeMem.
 func (t *translator) mem(inst uint32, m memOp) bool {
-	if m.prefetch {
+	if m.Prefetch {
 		return true
 	}
 	resume := len(t.b)
 	first, checked := xm(rax, 0), false // where the host has the first byte
 	switch {
-	case m.kind == mLiteral:
-		t.pcConst(rax, t.pc+uint64(m.lit))
-	case m.regoff && m.option&3 == 3 && m.shift <= 3 && pinOf[m.base] != 0 && m.rm != 31 && pinOf[m.rm] != 0:
+	case m.Kind == MLiteral:
+		t.pcConst(rax, t.pc+uint64(m.Lit))
+	case m.Regoff && m.Option&3 == 3 && m.Shift <= 3 && pinOf[m.Base] != 0 && m.Rm != 31 && pinOf[m.Rm] != 0:
 		// Base and index are both at hand, and the index is all 64 bits.
-		t.lea(true, rax, xmi(pinOf[m.base], pinOf[m.rm], m.shift, 0))
-	case m.regoff:
-		t.load(true, rax, m.base, true)
+		t.lea(true, rax, xmi(pinOf[m.Base], pinOf[m.Rm], m.Shift, 0))
+	case m.Regoff:
+		t.load(true, rax, m.Base, true)
 		switch {
-		case m.rm == 31:
+		case m.Rm == 31:
 			t.movAbs(rcx, 0)
-		case m.option == 2:
-			t.mov(false, rcx, gx(m.rm))
-		case m.option == 6:
-			t.movsxd(rcx, gx(m.rm))
+		case m.Option == 2:
+			t.mov(false, rcx, gx(m.Rm))
+		case m.Option == 6:
+			t.movsxd(rcx, gx(m.Rm))
 		default:
-			t.mov(true, rcx, gx(m.rm))
+			t.mov(true, rcx, gx(m.Rm))
 		}
-		if m.shift > 3 {
-			t.shift(xShl, true, xr(rcx), m.shift)
+		if m.Shift > 3 {
+			t.shift(xShl, true, xr(rcx), m.Shift)
 			t.lea(true, rax, xmi(rax, rcx, 0, 0))
 		} else {
-			t.lea(true, rax, xmi(rax, rcx, m.shift, 0))
+			t.lea(true, rax, xmi(rax, rcx, m.Shift, 0))
 		}
 	default:
 		// The base as it is, in its own register if it has one: unless
 		// this loads two registers and the first of them is the base.
 		a := uint8(rax)
-		if h, ok := held(m.base, true); ok && !(m.kind == mPair && !m.store && !m.vec && m.rt == m.base) {
+		if h, ok := held(m.Base, true); ok && !(m.Kind == MPair && !m.Store && !m.Vec && m.Rt == m.Base) {
 			a = h
 		} else {
-			t.load(true, rax, m.base, true)
+			t.load(true, rax, m.Base, true)
 		}
-		first, checked = t.checkAt(a, int32(m.disp), int(m.total), m.store, inst, resume), true
+		first, checked = t.checkAt(a, int32(m.Disp), int(m.Total), m.Store, inst, resume), true
 	}
 	if !checked {
-		t.check(int(m.total), m.store, inst, resume)
+		t.check(int(m.Total), m.Store, inst, resume)
 	}
 	el := func(off int32) opnd {
 		at := first
@@ -367,48 +367,48 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 	// What a load does with the bits above the data: see straddle.
 	signed, wide := false, true
 	switch {
-	case m.vec:
-	case m.kind == mPair:
+	case m.Vec:
+	case m.Kind == MPair:
 		signed = inst>>30 == 1
-	case m.kind == mLiteral:
+	case m.Kind == MLiteral:
 		signed = inst>>30 == 2
 	default:
 		signed, wide = inst>>23&1 != 0, inst>>22&1 == 0
 	}
-	data := [...]uint8{m.rt, m.rt2}
+	data := [...]uint8{m.Rt, m.Rt2}
 	var direct [2]bool
-	for i := range int(m.total / m.elem) {
-		r, at := data[i], el(int32(i)*int32(m.elem))
-		v := xm(xRegs, regV+16*int32(r))
+	for i := range int(m.Total / m.Elem) {
+		r, at := data[i], el(int32(i)*int32(m.Elem))
+		v := xm(xRegs, RegV+16*int32(r))
 		scratch := [...]uint8{rcx, rdx}[i]
 		switch {
-		case m.vec && m.elem == 16:
+		case m.Vec && m.Elem == 16:
 			high := el(int32(i)*16 + 8)
-			if m.store {
+			if m.Store {
 				t.mov(true, rcx, v)
 				t.movTo(true, at, rcx)
-				t.mov(true, rcx, xm(xRegs, regV+16*int32(r)+8))
+				t.mov(true, rcx, xm(xRegs, RegV+16*int32(r)+8))
 				t.movTo(true, high, rcx)
 			} else {
 				t.mov(true, rcx, at)
 				t.movTo(true, v, rcx)
 				t.mov(true, rcx, high)
-				t.movTo(true, xm(xRegs, regV+16*int32(r)+8), rcx)
+				t.movTo(true, xm(xRegs, RegV+16*int32(r)+8), rcx)
 			}
-		case m.vec && m.store:
+		case m.Vec && m.Store:
 			t.mov(true, rcx, v)
-			t.storeSized(at, rcx, m.elem)
-		case m.vec:
-			t.loadSized(rcx, at, m.elem)
+			t.storeSized(at, rcx, m.Elem)
+		case m.Vec:
+			t.loadSized(rcx, at, m.Elem)
 			t.movTo(true, v, rcx)
-			t.movImm(true, xm(xRegs, regV+16*int32(r)+8), 0)
-		case m.store:
+			t.movImm(true, xm(xRegs, RegV+16*int32(r)+8), 0)
+		case m.Store:
 			if h, ok := held(r, false); ok {
-				t.storeSized(at, h, m.elem)
+				t.storeSized(at, h, m.Elem)
 				break
 			}
 			t.load(true, rcx, r, false)
-			t.storeSized(at, rcx, m.elem)
+			t.storeSized(at, rcx, m.Elem)
 		default:
 			// A register that the host has takes what is read as
 			// it comes: nothing after the check can fail, and the
@@ -418,37 +418,37 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 			}
 			switch {
 			case !signed:
-				t.loadSized(scratch, at, m.elem)
-			case m.elem == 1:
+				t.loadSized(scratch, at, m.Elem)
+			case m.Elem == 1:
 				t.movsx8(wide, scratch, at)
-			case m.elem == 2:
+			case m.Elem == 2:
 				t.movsx16(wide, scratch, at)
 			default:
 				t.movsxd(scratch, at)
 			}
 		}
 	}
-	if !m.store && !m.vec {
+	if !m.Store && !m.Vec {
 		if !direct[0] {
-			t.store(m.rt, false, rcx)
+			t.store(m.Rt, false, rcx)
 		}
-		if m.kind == mPair && !direct[1] {
-			t.store(m.rt2, false, rdx)
+		if m.Kind == MPair && !direct[1] {
+			t.store(m.Rt2, false, rdx)
 		}
 	}
-	if m.wback {
+	if m.Wback {
 		base := gsp
-		if m.base != 31 {
-			base = gx(m.base)
+		if m.Base != 31 {
+			base = gx(m.Base)
 		}
-		t.aluImm(xAdd, true, base, int32(m.wdisp))
+		t.aluImm(xAdd, true, base, int32(m.Wdisp))
 	}
 	return true
 }
 
 // atomic translates the exclusive and ordered loads and stores, compare and
 // swap, and the atomic memory operations, for the one CPU that runs at a
-// time: see atomic_arm64.go for why plain accesses do.
+// time: see translate_atomic_arm64.go for why plain accesses do.
 func (t *translator) atomic(inst uint32) bool {
 	m, ok := access(inst)
 	if !ok {
@@ -523,11 +523,11 @@ func (t *translator) atomic(inst uint32) bool {
 		return false
 	}
 	// key makes rsi what the monitor holds for this access of the address
-	// in rax: exclKey.
+	// in rax: ExclKey.
 	key := func() {
 		t.mov(true, rsi, xr(rax))
 		if size != 0 {
-			t.movAbs(rdx, exclKey(0, bytes))
+			t.movAbs(rdx, ExclKey(0, bytes))
 			t.alu(xOr, true, rsi, xr(rdx))
 		}
 	}
@@ -610,7 +610,7 @@ func (t *translator) dpImm(inst uint32) bool {
 	rd, rn := uint8(inst&31), uint8(inst>>5&31)
 	switch inst >> 23 & 7 {
 	case 0, 1: // adr, adrp
-		imm := sext(inst>>5&0x7ffff, 19)<<2 | int64(inst>>29&3)
+		imm := Sext(inst>>5&0x7ffff, 19)<<2 | int64(inst>>29&3)
 		v := t.pc + uint64(imm)
 		if sf {
 			v = t.pc&^0xfff + uint64(imm<<12)
@@ -1239,7 +1239,7 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 			t.setPC(30, t.pc+4)
 		}
 		t.n++
-		t.jump(t.pc + uint64(sext(inst&0x3ffffff, 26)<<2))
+		t.jump(t.pc + uint64(Sext(inst&0x3ffffff, 26)<<2))
 		return true, true
 	case inst&0x7e000000 == 0x34000000: // cbz, cbnz
 		if h, ok := held(rt, false); ok {
@@ -1248,7 +1248,7 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 			t.load(inst>>31 != 0, rax, rt, false)
 			t.test(inst>>31 != 0, xr(rax), rax)
 		}
-		t.taken(t.jcc(ccE|uint8(inst>>24&1)), t.pc+uint64(sext(inst>>5&0x7ffff, 19)<<2))
+		t.taken(t.jcc(ccE|uint8(inst>>24&1)), t.pc+uint64(Sext(inst>>5&0x7ffff, 19)<<2))
 	case inst&0x7e000000 == 0x36000000: // tbz, tbnz
 		if h, ok := held(rt, false); ok {
 			t.bt(true, xr(h), uint8(inst>>31<<5|inst>>19&31))
@@ -1256,9 +1256,9 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 			t.load(true, rax, rt, false)
 			t.bt(true, xr(rax), uint8(inst>>31<<5|inst>>19&31))
 		}
-		t.taken(t.jcc(ccAE^uint8(inst>>24&1)), t.pc+uint64(sext(inst>>5&0x3fff, 14)<<2))
+		t.taken(t.jcc(ccAE^uint8(inst>>24&1)), t.pc+uint64(Sext(inst>>5&0x3fff, 14)<<2))
 	case inst&0xff000010 == 0x54000000: // b.cond
-		target := t.pc + uint64(sext(inst>>5&0x7ffff, 19)<<2)
+		target := t.pc + uint64(Sext(inst>>5&0x7ffff, 19)<<2)
 		cond := uint8(inst & 0xf)
 		if cond >= 14 {
 			t.n++
@@ -1277,7 +1277,7 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 		return true, true
 	case inst&0xffe0001f == 0xd4000001: // svc: the kernel's, with pc past it
 		t.n++
-		t.exit(exitDesc{kind: xEvent, pc: t.pc + 4, k: t.n, inst: evSyscall})
+		t.exit(exitDesc{kind: xEvent, pc: t.pc + 4, k: t.n, inst: EvSyscall})
 		return true, true
 	case inst&0xffffffe0 == 0xd50b7520: // ic ivau: the engine's to hear of, whatever the address
 		t.load(true, rax, rt, false)
@@ -1297,16 +1297,16 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 	case inst&0xfffff0ff == 0xd503305f: // clrex
 		t.movImm(true, slot(slotExcl), -1)
 	case inst&0xffffffe0 == 0xd53bd040: // mrs xt, tpidr_el0
-		t.mov(true, rax, xm(xRegs, regTPIDR))
+		t.mov(true, rax, xm(xRegs, RegTPIDR))
 		t.store(rt, false, rax)
 	case inst&0xffffffe0 == 0xd51bd040: // msr tpidr_el0, xt
 		t.load(true, rax, rt, false)
-		t.movTo(true, xm(xRegs, regTPIDR), rax)
+		t.movTo(true, xm(xRegs, RegTPIDR), rax)
 	case inst&0xffffffe0 == 0xd53b4400, inst&0xffffffe0 == 0xd53b4420: // mrs of fpcr, fpsr
 		if inst>>5&1 != 0 {
 			t.syncFPSR()
 		}
-		t.mov(false, rax, xm(xRegs, regFPCR+int32(inst>>5&1)*4))
+		t.mov(false, rax, xm(xRegs, RegFPCR+int32(inst>>5&1)*4))
 		t.store(rt, false, rax)
 	case inst&0xffffffe0 == 0xd51b4400, inst&0xffffffe0 == 0xd51b4420: // msr: the bits they have
 		if inst>>5&1 != 0 {
@@ -1318,7 +1318,7 @@ func (t *translator) branch(inst uint32) (ok, end bool) {
 			mask = 0x0800009f
 		}
 		t.aluImm(xAnd, false, xr(rax), mask)
-		t.movTo(false, xm(xRegs, regFPCR+int32(inst>>5&1)*4), rax)
+		t.movTo(false, xm(xRegs, RegFPCR+int32(inst>>5&1)*4), rax)
 		t.fpChecked = false
 	case inst&0xffffffe0 == 0xd53b4200: // mrs nzcv: from the form the flags are kept in
 		t.movzx16(rax, slot(slotFlags))
@@ -1376,7 +1376,7 @@ func (t *translator) syncFPSR() {
 	t.shift(xShr, false, xr(rax), 1)
 	t.aluImm(xAnd, false, xr(rax), 0x1e)
 	t.alu(xOr, false, rax, xr(rcx))
-	t.aluTo(xOr, false, xm(xRegs, regFPSR), rax)
+	t.aluTo(xOr, false, xm(xRegs, RegFPSR), rax)
 	t.movImm(false, slot(slotAux), mxDefault)
 	t.mxcsr(2, slot(slotAux))
 }
@@ -1421,7 +1421,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	case 10, 11:
 		ok, end = t.branch(inst)
 	case 4, 6, 12, 14:
-		if m, plain := decodeMem(inst); plain {
+		if m, plain := DecodeMem(inst); plain {
 			ok = t.mem(inst, m)
 			for i := lates; ok && i < len(t.late); i++ {
 				t.late[i].after = len(t.b)
@@ -1465,7 +1465,7 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
 	t.b = e.bytes[:0]
-	code := e.ram[e.physBase+phys:]
+	code := e.RAM[e.PhysBase+phys:]
 
 	t.mov(true, rax, slot(slotIRQ))
 	t.aluImm(xCmp, false, xm(rax, 0), 0)

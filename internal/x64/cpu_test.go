@@ -85,7 +85,7 @@ func TestCrossPageRestart(t *testing.T) {
 		t.Fatal("faulting store modified its first page")
 	}
 	m.access[3] = 3
-	if got := run(c, 1); got != budget || r.rip != 4097 || le.Uint64(c.ram[32:]) != 1 || le.Uint32(m.page[2][4092:]) != 0x44332211 || le.Uint32(m.page[3][:]) != 0x88776655 {
+	if got := run(c, 1); got != EvBudget || r.rip != 4097 || le.Uint64(c.ram[32:]) != 1 || le.Uint32(m.page[2][4092:]) != 0x44332211 || le.Uint32(m.page[3][:]) != 0x88776655 {
 		t.Fatal("restarted store")
 	}
 }
@@ -168,17 +168,17 @@ func TestFeatureMask(t *testing.T) {
 		cpuidBit uint64
 		code     []byte
 	}{
-		{"sse3", isaSSE3, 1, 1, 1, []byte{0xf3, 0x0f, 0x12, 0xc1}},
-		{"ssse3", isaSSSE3, 1, 1, 1 << 9, []byte{0x66, 0x0f, 0x38, 0x00, 0xc1}},
-		{"cx16", isaCX16, 1, 1, 1 << 13, []byte{0x48, 0x0f, 0xc7, 0x0f}},
-		{"sse4.1", isaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x38, 0x17, 0xc1}},
-		{"sse4.1-pextrw", isaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x3a, 0x15, 0x07, 1}},
-		{"sse4.2", isaSSE42, 1, 1, 1 << 20, []byte{0xf2, 0x0f, 0x38, 0xf1, 0xc1}},
-		{"popcnt", isaPOPCNT, 1, 1, 1 << 23, []byte{0xf3, 0x0f, 0xb8, 0xc1}},
-		{"lahf", isaLAHF, 0x80000001, 1, 1, []byte{0x9f}},
-		{"movbe", isaMOVBE, 1, 1, 1 << 22, []byte{0x0f, 0x38, 0xf0, 0x07}},
-		{"bmi1", isaBMI1, 7, 3, 1 << 3, []byte{0xc4, 0xe2, 0x70, 0xf2, 0xc0}},
-		{"bmi2", isaBMI2, 7, 3, 1 << 8, []byte{0xc4, 0xe2, 0xf3, 0xf5, 0xc0}},
+		{"sse3", IsaSSE3, 1, 1, 1, []byte{0xf3, 0x0f, 0x12, 0xc1}},
+		{"ssse3", IsaSSSE3, 1, 1, 1 << 9, []byte{0x66, 0x0f, 0x38, 0x00, 0xc1}},
+		{"cx16", IsaCX16, 1, 1, 1 << 13, []byte{0x48, 0x0f, 0xc7, 0x0f}},
+		{"sse4.1", IsaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x38, 0x17, 0xc1}},
+		{"sse4.1-pextrw", IsaSSE41, 1, 1, 1 << 19, []byte{0x66, 0x0f, 0x3a, 0x15, 0x07, 1}},
+		{"sse4.2", IsaSSE42, 1, 1, 1 << 20, []byte{0xf2, 0x0f, 0x38, 0xf1, 0xc1}},
+		{"popcnt", IsaPOPCNT, 1, 1, 1 << 23, []byte{0xf3, 0x0f, 0xb8, 0xc1}},
+		{"lahf", IsaLAHF, 0x80000001, 1, 1, []byte{0x9f}},
+		{"movbe", IsaMOVBE, 1, 1, 1 << 22, []byte{0x0f, 0x38, 0xf0, 0x07}},
+		{"bmi1", IsaBMI1, 7, 3, 1 << 3, []byte{0xc4, 0xe2, 0x70, 0xf2, 0xc0}},
+		{"bmi2", IsaBMI2, 7, 3, 1 << 8, []byte{0xc4, 0xe2, 0xf3, 0xf5, 0xc0}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,13 +193,13 @@ func TestFeatureMask(t *testing.T) {
 					t.Fatalf("mask %#x", got)
 				}
 				copy(m.page[0][:], []byte{0x0f, 0xa2})
-				if run(c, 1) != budget || (r.gpr[tc.reg]&tc.cpuidBit != 0) != enabled {
+				if run(c, 1) != EvBudget || (r.gpr[tc.reg]&tc.cpuidBit != 0) != enabled {
 					t.Fatalf("enabled=%v leaf %#x registers %x", enabled, tc.leaf, r.gpr[:4])
 				}
 				copy(m.page[0][2:], tc.code)
 				want := uint64(illegal)
 				if enabled {
-					want = budget
+					want = EvBudget
 				}
 				if got := run(c, 1); got != want {
 					t.Fatalf("enabled=%v event=%d want=%d", enabled, got, want)
@@ -214,7 +214,7 @@ func TestCountCompatibility(t *testing.T) {
 		op              byte
 		bit             uint64
 		baseline, count uint64
-	}{{0xbc, isaBMI1, 4, 4}, {0xbd, isaLZCNT, 4, 59}} {
+	}{{0xbc, IsaBMI1, 4, 4}, {0xbd, IsaLZCNT, 4, 59}} {
 		c, m, r := testCPU(t)
 		copy(m.page[0][:], []byte{0xf3, 0x48, 0x0f, tc.op, 0xc1})
 		for _, enabled := range []bool{false, true} {
@@ -225,12 +225,12 @@ func TestCountCompatibility(t *testing.T) {
 				want = tc.count
 			}
 			r.rip, r.gpr[1], r.flags = 0, 16, 0x203
-			if run(c, 1) != budget || r.gpr[0] != want || enabled && r.flags&(cf|zf) != 0 {
+			if run(c, 1) != EvBudget || r.gpr[0] != want || enabled && r.flags&(CF|ZF) != 0 {
 				t.Fatalf("op=%x enabled=%v result=%d flags=%x", tc.op, enabled, r.gpr[0], r.flags)
 			}
 			if enabled {
 				r.rip, r.gpr[1] = 0, 0
-				if run(c, 1) != budget || r.gpr[0] != 64 || r.flags&(cf|zf) != cf {
+				if run(c, 1) != EvBudget || r.gpr[0] != 64 || r.flags&(CF|ZF) != CF {
 					t.Fatal("zero count")
 				}
 			}
@@ -252,11 +252,11 @@ func TestCX16FaultAndRestart(t *testing.T) {
 		t.Fatal("read-only failed compare must raise a write fault before changing state")
 	}
 	m.access[3] = 3
-	if run(c, 1) != budget || r.flags&zf != 0 || r.gpr[0] != 10 || r.gpr[2] != 11 {
+	if run(c, 1) != EvBudget || r.flags&ZF != 0 || r.gpr[0] != 10 || r.gpr[2] != 11 {
 		t.Fatal("failed compare after restart")
 	}
 	r.rip, r.gpr[3], r.gpr[1] = 0, 12, 13
-	if run(c, 1) != budget || r.flags&zf == 0 || le.Uint64(m.page[3][:]) != 12 || le.Uint64(m.page[3][8:]) != 13 {
+	if run(c, 1) != EvBudget || r.flags&ZF == 0 || le.Uint64(m.page[3][:]) != 12 || le.Uint64(m.page[3][8:]) != 13 {
 		t.Fatal("successful compare")
 	}
 }
@@ -268,7 +268,7 @@ func TestV2MemoryWidths(t *testing.T) {
 	r.gpr[7] = 3*4096 - 2
 	m.access[3] = 0
 	m.page[2][4094], m.page[2][4095] = 5, 0xfc
-	if run(c, 1) != budget || le.Uint64(r.ymm[0][:]) != 5 || le.Uint64(r.ymm[0][8:]) != 0xfc {
+	if run(c, 1) != EvBudget || le.Uint64(r.ymm[0][:]) != 5 || le.Uint64(r.ymm[0][8:]) != 0xfc {
 		t.Fatal("PMOVZXBQ source width")
 	}
 	r.rip, r.gpr[7] = 0, 3*4096-1
@@ -287,12 +287,12 @@ func TestLegacySIMDAlignment(t *testing.T) {
 		{"PADDB", []byte{0x66, 0x0f, 0xfc, 0x07}, gpf},
 		{"MOVNTDQ", []byte{0x66, 0x0f, 0xe7, 0x07}, gpf},
 		{"PSHUFD", []byte{0x66, 0x0f, 0x70, 0x07, 0x1b}, gpf},
-		{"MOVDQU", []byte{0xf3, 0x0f, 0x6f, 0x07}, budget},
+		{"MOVDQU", []byte{0xf3, 0x0f, 0x6f, 0x07}, EvBudget},
 		{"HADDPS", []byte{0xf2, 0x0f, 0x7c, 0x07}, gpf},
 		{"PSHUFB", []byte{0x66, 0x0f, 0x38, 0x00, 0x07}, gpf},
 		{"PTEST", []byte{0x66, 0x0f, 0x38, 0x17, 0x07}, gpf},
-		{"LDDQU", []byte{0xf2, 0x0f, 0xf0, 0x07}, budget},
-		{"PCMPISTRI", []byte{0x66, 0x0f, 0x3a, 0x63, 0x07, 0x08}, budget},
+		{"LDDQU", []byte{0xf2, 0x0f, 0xf0, 0x07}, EvBudget},
+		{"PCMPISTRI", []byte{0x66, 0x0f, 0x3a, 0x63, 0x07, 0x08}, EvBudget},
 	} {
 		c, m, r := testCPU(t)
 		copy(m.page[0][:], tc.code)
@@ -326,7 +326,7 @@ func TestMMXAtPageEnd(t *testing.T) {
 			for i := range tc.width {
 				m.page[2][4096-tc.width+i] = byte(16 + i)
 			}
-			if ev := run(c, 1); ev != budget || [8]byte(r.st[0][:8]) != tc.want {
+			if ev := run(c, 1); ev != EvBudget || [8]byte(r.st[0][:8]) != tc.want {
 				t.Fatalf("event %d, mm0 %x, want %x", ev, r.st[0][:8], tc.want)
 			}
 			r.rip, r.gpr[7] = 0, r.gpr[7]+1
@@ -344,14 +344,14 @@ func TestWordStackOperations(t *testing.T) {
 	m.access[3] = 0
 	r.gpr[5] = 3*4096 - 2
 	le.PutUint16(m.page[2][4094:], 0x1234)
-	if ev := run(c, 1); ev != budget || r.gpr[4] != 3*4096 || r.gpr[5] != 0x1234 {
+	if ev := run(c, 1); ev != EvBudget || r.gpr[4] != 3*4096 || r.gpr[5] != 0x1234 {
 		t.Fatalf("leavew: event %d, rsp %#x, rbp %#x", ev, r.gpr[4], r.gpr[5])
 	}
 	const preserved = 1<<21 | 1<<18 | 1<<9
-	r.flags = preserved | df | 2
+	r.flags = preserved | DF | 2
 	r.gpr[4] = 2 * 4096
-	le.PutUint16(m.page[2][:], uint16(cf))
-	if ev := run(c, 1); ev != budget || r.gpr[4] != 2*4096+2 || r.flags != preserved|cf|2 {
+	le.PutUint16(m.page[2][:], uint16(CF))
+	if ev := run(c, 1); ev != EvBudget || r.gpr[4] != 2*4096+2 || r.flags != preserved|CF|2 {
 		t.Fatalf("popfw: event %d, rsp %#x, flags %#x", ev, r.gpr[4], r.flags)
 	}
 	le.PutUint64(m.page[2][2:], 7) // selector outside the GDT
@@ -360,7 +360,7 @@ func TestWordStackOperations(t *testing.T) {
 		t.Fatalf("faulting pop fs: event %d, rip %#x, rsp %#x", ev, r.rip, r.gpr[4])
 	}
 	le.PutUint64(m.page[2][2:], 0x2b)
-	if ev := run(c, 1); ev != budget || r.gpr[4] != sp+8 || r.fs != 0x2b {
+	if ev := run(c, 1); ev != EvBudget || r.gpr[4] != sp+8 || r.fs != 0x2b {
 		t.Fatalf("pop fs: event %d, rsp %#x, fs %#x", ev, r.gpr[4], r.fs)
 	}
 }
@@ -375,7 +375,7 @@ func TestRoundUnmaskedException(t *testing.T) {
 		t.Fatal("unmasked precision exception must preserve the destination")
 	}
 	r.mxcsr |= 1 << 12
-	if run(c, 1) != budget || le.Uint32(r.ymm[0][:]) != 0x40000000 {
+	if run(c, 1) != EvBudget || le.Uint32(r.ymm[0][:]) != 0x40000000 {
 		t.Fatal("restart after masking precision")
 	}
 }
@@ -411,7 +411,7 @@ func TestUnimplementedVectorState(t *testing.T) {
 		{7, 3, 1<<5 | 1<<16 | 1<<17 | 1<<28 | 1<<30 | 1<<31}, // AVX2 and v4's AVX-512 subsets
 	} {
 		r.rip, r.gpr[0], r.gpr[1] = 0, tc.leaf, 0
-		if run(c, 1) != budget || r.gpr[tc.reg]&tc.reserved != 0 {
+		if run(c, 1) != EvBudget || r.gpr[tc.reg]&tc.reserved != 0 {
 			t.Fatalf("unsupported vector state advertised in leaf %d", tc.leaf)
 		}
 	}
@@ -436,7 +436,7 @@ func TestPackedStringLengthWidth(t *testing.T) {
 		copy(m.page[0][:], test.code)
 		r.gpr[0], r.gpr[2] = 1<<32, 16
 		r.ymm[0][0], r.ymm[1][0] = 'a', 'a'
-		if run(c, 1) != budget || r.gpr[1] != test.index {
+		if run(c, 1) != EvBudget || r.gpr[1] != test.index {
 			t.Fatalf("PCMPESTRI %x index %d, want %d", test.code, r.gpr[1], test.index)
 		}
 	}
@@ -449,7 +449,7 @@ func TestTruncatedVEX(t *testing.T) {
 	// rorx r8, [r10+0x11], 0x11, and what a page can have of it.
 	full := []byte{0xc4, 0x43, 0xfb, 0xf0, 0x42, 0x11, 0x11}
 	for n := 1; n < len(full); n++ {
-		if inst, err := decode(full[:n]); err == nil && inst.Len > n {
+		if inst, err := Decode(full[:n]); err == nil && inst.Len > n {
 			t.Fatalf("%d bytes decoded as %d", n, inst.Len)
 		}
 	}
@@ -476,7 +476,7 @@ func TestBMIIgnoredREX(t *testing.T) {
 	copy(m.page[0][:], code)
 	r.fsBase, r.gpr[1] = 0x2000, 0x100000020
 	le.PutUint64(m.page[2][0x20:], 13)
-	if ev := run(c, 1); ev != budget || r.rip != uint64(len(code)) || r.gpr[0] != 12 {
+	if ev := run(c, 1); ev != EvBudget || r.rip != uint64(len(code)) || r.gpr[0] != 12 {
 		t.Fatalf("BLSR: event %d, RIP %#x, RAX %#x", ev, r.rip, r.gpr[0])
 	}
 }

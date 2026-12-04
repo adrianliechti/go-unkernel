@@ -30,7 +30,7 @@ func TestV3Features(t *testing.T) {
 	cpuid := func(c *CPU, r *registers, m *testMemory, leaf, sub uint32) [4]uint32 {
 		copy(m.page[0][:], []byte{0x0f, 0xa2})
 		r.rip, r.gpr[0], r.gpr[1] = 0, uint64(leaf), uint64(sub)
-		if run(c, 1) != budget {
+		if run(c, 1) != EvBudget {
 			t.Fatal("cpuid")
 		}
 		return [4]uint32{uint32(r.gpr[0]), uint32(r.gpr[3]), uint32(r.gpr[1]), uint32(r.gpr[2])}
@@ -56,7 +56,7 @@ func TestV3Features(t *testing.T) {
 	// XGETBV of XCR0, and of anything else a #GP.
 	copy(m.page[0][:], []byte{0x0f, 0x01, 0xd0})
 	r.rip, r.gpr[1], r.gpr[0], r.gpr[2] = 0, 0, ^uint64(0), ^uint64(0)
-	if run(c, 1) != budget || r.gpr[0] != 7 || r.gpr[2] != 0 {
+	if run(c, 1) != EvBudget || r.gpr[0] != 7 || r.gpr[2] != 0 {
 		t.Fatalf("xgetbv: %#x %#x", r.gpr[0], r.gpr[2])
 	}
 	r.rip, r.gpr[1] = 0, 1
@@ -80,7 +80,7 @@ func TestV3Features(t *testing.T) {
 	r.xcr0 = 7
 	copy(m.page[0][:], []byte{0x0f, 0x01, 0xd0})
 	r.rip, r.gpr[1] = 0, 0
-	if ev := run(c, 1); ev != budget || r.gpr[0] != 3 || r.gpr[2] != 0 {
+	if ev := run(c, 1); ev != EvBudget || r.gpr[0] != 3 || r.gpr[2] != 0 {
 		t.Fatalf("xgetbv without AVX: event %d, EDX:EAX %#x:%#x", ev, r.gpr[2], r.gpr[0])
 	}
 	if got := cpuid(c, r, m, 0xd, 0); got != [4]uint32{3, 576, 576, 0} {
@@ -117,7 +117,7 @@ func TestFXSaveSoftwareBytes(t *testing.T) {
 				m.page[va>>12][va&4095] = byte(off)
 			}
 			r.rip, r.gpr[7] = 0, at
-			if ev := run(c, 1); ev != budget || m.page[(at+415)>>12][(at+415)&4095] != 0x5a {
+			if ev := run(c, 1); ev != EvBudget || m.page[(at+415)>>12][(at+415)&4095] != 0x5a {
 				t.Fatalf("%x at %#x: event %d, XMM15 was not saved", code, at, ev)
 			}
 			for off := uint64(464); off < 512; off++ {
@@ -172,7 +172,7 @@ func TestXSaveAgainstEPYC(t *testing.T) {
 			s[576] = 0x22
 		}
 		le.PutUint64(s[512:], bv)
-		if ev := xrstor(setup, 7); ev != budget {
+		if ev := xrstor(setup, 7); ev != EvBudget {
 			t.Fatalf("prepare: event %d", ev)
 		}
 	}
@@ -205,7 +205,7 @@ func TestXSaveAgainstEPYC(t *testing.T) {
 				}
 				clear(a[512:576])
 				le.PutUint64(a[512:], 0xf8)
-				if ev := exec(saves[k], area, rfbm); ev != budget {
+				if ev := exec(saves[k], area, rfbm); ev != EvBudget {
 					t.Fatalf("%s: event %d", name, ev)
 				}
 				got = append(got, fmt.Sprintf("%s %s rfbm=%x  %s", s.n, name, rfbm, show(a)[1:]))
@@ -227,7 +227,7 @@ func TestXSaveAgainstEPYC(t *testing.T) {
 					le.PutUint64(d[520:], 1<<63|7)
 					name = "compacted"
 				}
-				if ev := xrstor(dump, rfbm); ev != budget {
+				if ev := xrstor(dump, rfbm); ev != EvBudget {
 					t.Fatalf("xrstor: event %d", ev)
 				}
 				got = append(got, fmt.Sprintf("%s rfbm=%x bv=%x%s", name, rfbm, bv, state()))
@@ -319,12 +319,12 @@ func TestXSaveAcrossPages(t *testing.T) {
 	}
 	m.access[3] = 3
 	saved := r.ymm
-	if run(c, 1) != budget || r.rip != 4 {
+	if run(c, 1) != EvBudget || r.rip != 4 {
 		t.Fatal("xsave")
 	}
 	r.ymm = [16][32]byte{}
 	r.mxcsr = 0
-	if run(c, 1) != budget || r.ymm != saved || r.mxcsr != 0x1f80 {
+	if run(c, 1) != EvBudget || r.ymm != saved || r.mxcsr != 0x1f80 {
 		t.Fatal("xrstor")
 	}
 }
@@ -355,14 +355,14 @@ func TestXSaveGlibcResolver(t *testing.T) {
 		}
 		clear(area[512+16 : 576])
 		le.PutUint32(m.page[4][:], 0x1f80)
-		if run(c, 3) != budget || r.ymm != [16][32]byte{} || r.mxcsr != 0x1f80 {
+		if run(c, 3) != EvBudget || r.ymm != [16][32]byte{} || r.mxcsr != 0x1f80 {
 			t.Fatal("xsavec, vzeroall, ldmxcsr")
 		}
 		if got, want := le.Uint64(area[520:]), uint64(1<<63|6); got != want {
 			t.Fatalf("XCOMP_BV %#x", got)
 		}
 		r.fpuCW = 0x37f
-		if run(c, 1) != budget || r.ymm != saved || r.mxcsr != mxcsr || r.fpuCW != 0x37f {
+		if run(c, 1) != EvBudget || r.ymm != saved || r.mxcsr != mxcsr || r.fpuCW != 0x37f {
 			t.Fatalf("xrstor: mxcsr %#x", r.mxcsr)
 		}
 	}

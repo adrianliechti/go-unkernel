@@ -8,19 +8,19 @@ import (
 
 // x86asm does not currently decode the VEX-encoded integer BMI operations.
 const (
-	opANDN x.Op = 1<<24 + iota
-	opBEXTR
-	opBLSI
-	opBLSMSK
-	opBLSR
-	opBZHI
-	opMULX
-	opPDEP
-	opPEXT
-	opRORX
-	opSARX
-	opSHLX
-	opSHRX
+	OpANDN x.Op = 1<<24 + iota
+	OpBEXTR
+	OpBLSI
+	OpBLSMSK
+	OpBLSR
+	OpBZHI
+	OpMULX
+	OpPDEP
+	OpPEXT
+	OpRORX
+	OpSARX
+	OpSHLX
+	OpSHRX
 )
 
 // BMI uses the ordinary 32/64-bit GPR ModRM addressing rules. Decode the
@@ -35,38 +35,38 @@ func decodeBMI(b []byte, p int) (x.Inst, bool, error) {
 	var op x.Op
 	switch {
 	case m == 2 && opcode == 0xf2 && pp == 0:
-		op = opANDN
+		op = OpANDN
 	case m == 2 && opcode == 0xf3 && pp == 0:
 		if len(b) <= p+4 {
 			return x.Inst{}, true, x.ErrTruncated
 		}
 		switch (b[p+4] >> 3) & 7 {
 		case 1:
-			op = opBLSR
+			op = OpBLSR
 		case 2:
-			op = opBLSMSK
+			op = OpBLSMSK
 		case 3:
-			op = opBLSI
+			op = OpBLSI
 		default:
 			return x.Inst{}, false, nil
 		}
 	case m == 2 && opcode == 0xf5:
 		switch pp {
 		case 0:
-			op = opBZHI
+			op = OpBZHI
 		case 2:
-			op = opPEXT
+			op = OpPEXT
 		case 3:
-			op = opPDEP
+			op = OpPDEP
 		default:
 			return x.Inst{}, false, nil
 		}
 	case m == 2 && opcode == 0xf6 && pp == 3:
-		op = opMULX
+		op = OpMULX
 	case m == 2 && opcode == 0xf7:
-		op = [...]x.Op{opBEXTR, opSHLX, opSARX, opSHRX}[pp]
+		op = [...]x.Op{OpBEXTR, OpSHLX, OpSARX, OpSHRX}[pp]
 	case m == 3 && opcode == 0xf0 && pp == 3 && vex&0x78 == 0x78:
-		op = opRORX
+		op = OpRORX
 	default:
 		return x.Inst{}, false, nil
 	}
@@ -92,11 +92,11 @@ func decodeBMI(b []byte, p int) (x.Inst, bool, error) {
 	vreg := base + x.Reg((^vex>>3)&15)
 	i.Op = op
 	switch op {
-	case opANDN, opPEXT, opPDEP, opMULX:
+	case OpANDN, OpPEXT, OpPDEP, OpMULX:
 		i.Args = x.Args{reg, vreg, rm}
-	case opBLSI, opBLSMSK, opBLSR:
+	case OpBLSI, OpBLSMSK, OpBLSR:
 		i.Args = x.Args{vreg, rm}
-	case opRORX:
+	case OpRORX:
 		if i.Len >= len(b) {
 			return x.Inst{}, true, x.ErrTruncated
 		}
@@ -116,39 +116,39 @@ func (c *CPU) bmi() bool {
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
 	n := c.width(a)
 	width := uint64(8 * n)
-	feature := isaBMI2
-	if i.Op >= opANDN && i.Op <= opBLSR {
-		feature = isaBMI1
+	feature := IsaBMI2
+	if i.Op >= OpANDN && i.Op <= OpBLSR {
+		feature = IsaBMI1
 	}
 	if c.isa&feature == 0 {
 		return false
 	}
-	l, r := c.read(b, n)&mask(n), c.read(d, n)&mask(n)
+	l, r := c.read(b, n)&Mask(n), c.read(d, n)&Mask(n)
 	if c.event != running {
 		return true
 	}
 	var out, flags uint64
 	updateFlags := true
 	switch i.Op {
-	case opANDN:
+	case OpANDN:
 		out = ^l & r
-	case opBEXTR:
+	case OpBEXTR:
 		start, length := r&255, (r>>8)&255
 		out = l >> start & (uint64(1)<<length - 1)
-	case opBLSI:
+	case OpBLSI:
 		out = l & -l
-		flags = flag(l != 0, cf)
-	case opBLSMSK:
+		flags = flag(l != 0, CF)
+	case OpBLSMSK:
 		out = l ^ (l - 1)
-		flags = flag(l == 0, cf)
-	case opBLSR:
+		flags = flag(l == 0, CF)
+	case OpBLSR:
 		out = l & (l - 1)
-		flags = flag(l == 0, cf)
-	case opBZHI:
+		flags = flag(l == 0, CF)
+	case OpBZHI:
 		k := r & 255
 		out = l & (uint64(1)<<k - 1)
-		flags = flag(k >= width, cf)
-	case opMULX:
+		flags = flag(k >= width, CF)
+	case OpMULX:
 		hi, lo := bits.Mul64(c.r.gpr[2], r)
 		if n == 4 {
 			lo = uint64(uint32(c.r.gpr[2])) * uint64(uint32(r))
@@ -156,10 +156,10 @@ func (c *CPU) bmi() bool {
 		}
 		c.write(b, n, lo)
 		return c.write(a, n, hi)
-	case opPDEP, opPEXT:
+	case OpPDEP, OpPEXT:
 		for bit := uint64(1); r != 0; bit <<= 1 {
 			next := r & -r
-			if i.Op == opPDEP {
+			if i.Op == OpPDEP {
 				if l&bit != 0 {
 					out |= next
 				}
@@ -169,23 +169,23 @@ func (c *CPU) bmi() bool {
 			r &^= next
 		}
 		updateFlags = false
-	case opRORX, opSARX, opSHLX, opSHRX:
+	case OpRORX, OpSARX, OpSHLX, OpSHRX:
 		k := r & (width - 1)
 		switch i.Op {
-		case opSARX:
+		case OpSARX:
 			out = uint64(signed(l, n) >> k)
-		case opSHLX:
+		case OpSHLX:
 			out = l << k
-		case opSHRX:
+		case OpSHRX:
 			out = l >> k
-		case opRORX:
+		case OpRORX:
 			out = l>>k | l<<(width-k)
 		}
 		updateFlags = false
 	}
 	if updateFlags {
-		flags |= resultFlags(out, n) & (sf | zf)
-		c.r.flags = c.r.flags&^arithmeticFlags | flags
+		flags |= resultFlags(out, n) & (SF | ZF)
+		c.r.flags = c.r.flags&^ArithmeticFlags | flags
 	}
 	return c.write(a, n, out)
 }

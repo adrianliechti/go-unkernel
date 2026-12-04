@@ -314,7 +314,7 @@ func fpInputs(v vectorOp) (kinds map[uint32][2]int) {
 
 // fpState is the part of the register frame that the forms read or write.
 func fpState(ram []byte) []byte {
-	return slices.Clone(ram[testRegs:][:regV+32*16])
+	return slices.Clone(ram[testRegs:][:RegV+32*16])
 }
 
 // TestFPExtensions runs every form of floating point (fpForms) on the
@@ -361,7 +361,7 @@ func TestFPExtensions(t *testing.T) {
 			for reg := range uint32(32) {
 				kind, ok := kinds[reg]
 				for b := 0; b < 16; b += 8 {
-					le.PutUint64(regs[regV+16*int(reg)+b:], r.Uint64())
+					le.PutUint64(regs[RegV+16*int(reg)+b:], r.Uint64())
 				}
 				if !ok {
 					continue
@@ -369,7 +369,7 @@ func TestFPExtensions(t *testing.T) {
 				for lane := 0; lane < 16; lane += kind[0] {
 					var b [8]byte
 					le.PutUint64(b[:], fpValue(r, kind[0], byte(kind[1])))
-					copy(regs[regV+16*int(reg)+lane:][:kind[0]], b[:])
+					copy(regs[RegV+16*int(reg)+lane:][:kind[0]], b[:])
 				}
 			}
 			// RMode, FZ, DN, AHP, FZ16 and FEAT_AFP's FIZ, AH and NEP.
@@ -381,15 +381,15 @@ func TestFPExtensions(t *testing.T) {
 			if r.IntN(8) == 0 {
 				fpsr = r.Uint32() & 0x0800009f
 			}
-			le.PutUint32(regs[regNZCV:], r.Uint32()&0xf0000000)
-			le.PutUint32(regs[regFPCR:], fpcr)
-			le.PutUint32(regs[regFPSR:], fpsr)
-			le.PutUint64(regs[regPC:], codeVA)
+			le.PutUint32(regs[RegNZCV:], r.Uint32()&0xf0000000)
+			le.PutUint32(regs[RegFPCR:], fpcr)
+			le.PutUint32(regs[RegFPSR:], fpsr)
+			le.PutUint64(regs[RegPC:], codeVA)
 			before := fpState(m.ram)
 
 			// The interpreter alone.
-			le.PutUint64(c[cpuBudget:], 2)
-			if ev := ref.Run(testCPU, testRegs, 2); ev != evSyscall {
+			le.PutUint64(c[CPUBudget:], 2)
+			if ev := ref.Run(testCPU, testRegs, 2); ev != EvSyscall {
 				t.Fatalf("%#08x %s: interpreter event %d", w, v.name, ev)
 			}
 			want := fpState(m.ram)
@@ -397,10 +397,10 @@ func TestFPExtensions(t *testing.T) {
 			// The translator, and the interpreter where it leaves an
 			// instruction to it.
 			copy(m.ram[testRegs:], before)
-			le.PutUint64(c[cpuBudget:], 2)
+			le.PutUint64(c[CPUBudget:], 2)
 			for {
 				steps, event := m.e.Run(testCPU, testRegs, false)
-				if event == evSyscall {
+				if event == EvSyscall {
 					break
 				}
 				if event >= 0 {
@@ -409,13 +409,13 @@ func TestFPExtensions(t *testing.T) {
 				if !fallbackExpected(w, fpcr) {
 					fallbacks++
 				}
-				if ev := mixed.Run(testCPU, testRegs, steps); ev == evSyscall {
+				if ev := mixed.Run(testCPU, testRegs, steps); ev == EvSyscall {
 					break
 				}
 			}
 			got := fpState(m.ram)
 			total++
-			if !bytes.Equal(got[:regPC], before[:regPC]) || !bytes.Equal(got[regNZCV:], before[regNZCV:]) {
+			if !bytes.Equal(got[:RegPC], before[:RegPC]) || !bytes.Equal(got[RegNZCV:], before[RegNZCV:]) {
 				changed++
 			}
 			hash.Write(before)
@@ -457,7 +457,7 @@ func hostCopiesFPExtensions() bool {
 			return false
 		}
 	}
-	return hostRunsFPCR(fpcrFIZ | fpcrAH | fpcrNEP)
+	return hostRunsFPCR(FpcrFIZ | FpcrAH | FpcrNEP)
 }
 
 // readFPGolden reads the hashes that the forms had on an Apple M4, and the
@@ -501,13 +501,13 @@ func fpDiff(before, want, got []byte) string {
 	for g := range 31 {
 		row(fmt.Sprintf("x%d", g), 8*g, 8)
 	}
-	row("nzcv", regNZCV, 4)
-	row("fpsr", regFPSR, 4)
-	row("fpcr", regFPCR, 4)
+	row("nzcv", RegNZCV, 4)
+	row("fpsr", RegFPSR, 4)
+	row("fpcr", RegFPCR, 4)
 	for i := range 32 {
-		row(fmt.Sprintf("v%d", i), regV+16*i, 16)
+		row(fmt.Sprintf("v%d", i), RegV+16*i, 16)
 	}
-	fmt.Fprintf(&b, "  v0 %x v1 %x v2 %x v3 %x\n", before[regV:][:16], before[regV+16:][:16], before[regV+32:][:16], before[regV+48:][:16])
+	fmt.Fprintf(&b, "  v0 %x v1 %x v2 %x v3 %x\n", before[RegV:][:16], before[RegV+16:][:16], before[RegV+32:][:16], before[RegV+48:][:16])
 	return b.String()
 }
 

@@ -213,65 +213,65 @@ func (t *translator) check(src uint32, size int, write bool, inst uint32, resume
 
 // mem translates a load or store.
 func (t *translator) mem(inst uint32, m memOp) bool {
-	if m.prefetch {
+	if m.Prefetch {
 		return true
 	}
 	resume := t.pos()
 	// base loads the guest's base address into a host register.
 	var base func(scratch uint32) uint32
 	switch {
-	case m.kind == mLiteral:
-		addr := t.pc + uint64(m.lit)
+	case m.Kind == MLiteral:
+		addr := t.pc + uint64(m.Lit)
 		base = func(scratch uint32) uint32 { t.pcConst(scratch, addr, rT1); return scratch }
-	case m.base == 31:
+	case m.Base == 31:
 		base = func(uint32) uint32 { return rSP }
 	default:
-		base = func(scratch uint32) uint32 { return t.getReg(m.base, scratch) }
+		base = func(scratch uint32) uint32 { return t.getReg(m.Base, scratch) }
 	}
 	rm := uint32(rZR)
 	direct := uint32(rZR) // the register with the guest address, if the access can use it
 	dataScratch := [...]uint32{rT0, rT2}
-	if m.regoff {
+	if m.Regoff {
 		// add x16, base, rm, extend #shift
-		rm = t.getReg(m.rm, rT1)
-		t.emit(0x8b200000 | rm<<16 | uint32(m.option)<<13 | uint32(m.shift)<<10 | base(rT0)<<5 | rT0)
-		t.check(rT0, int(m.total), m.store, inst, resume)
+		rm = t.getReg(m.Rm, rT1)
+		t.emit(0x8b200000 | rm<<16 | uint32(m.Option)<<13 | uint32(m.Shift)<<10 | base(rT0)<<5 | rT0)
+		t.check(rT0, int(m.Total), m.Store, inst, resume)
 		dataScratch[0] = rT2
 	} else {
 		b := base(rT0)
-		if m.disp != 0 {
-			t.addImm(rT0, b, m.disp)
+		if m.Disp != 0 {
+			t.addImm(rT0, b, m.Disp)
 			b = rT0
 		}
-		t.check(b, int(m.total), m.store, inst, resume)
+		t.check(b, int(m.Total), m.Store, inst, resume)
 		// The address is one of the guest's registers as it is: the
 		// access adds what the table has to it by itself.
-		if b != rT0 && m.kind != mPair && m.kind != mLiteral {
+		if b != rT0 && m.Kind != MPair && m.Kind != MLiteral {
 			direct = b
 		}
 	}
 	if direct == rZR {
 		t.emit(0x8b000000 | base(rT0)<<16 | rT1<<5 | rT1) // add x17, x17, base
 	}
-	if m.regoff {
+	if m.Regoff {
 		// The index again, now that rT1 is the base.
-		rm = t.getReg(m.rm, rT0)
+		rm = t.getReg(m.Rm, rT0)
 		inst = inst&^(31<<16) | rm<<16
 	}
 
 	// The data registers: a general register kept in memory goes through
 	// rT0 or rT2, which the lookup no longer needs.
-	rt, rt2 := uint32(m.rt), uint32(m.rt2)
+	rt, rt2 := uint32(m.Rt), uint32(m.Rt2)
 	var slots [2]int
-	if !m.vec {
+	if !m.Vec {
 		for i, r := range []*uint32{&rt, &rt2} {
 			scratch := dataScratch[i]
-			if i == 1 && m.kind != mPair {
+			if i == 1 && m.Kind != MPair {
 				break
 			}
 			if g := uint8(*r); g != 31 && gmap[g]&isMem != 0 {
 				slots[i] = memSlot(gmap[g])
-				if m.store {
+				if m.Store {
 					t.loadSlot(scratch, slots[i])
 				}
 				*r = scratch
@@ -281,14 +281,14 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		}
 	}
 
-	switch m.kind {
-	case mLiteral:
+	switch m.Kind {
+	case MLiteral:
 		op := [...]uint32{0xb9400000, 0xf9400000, 0xb9800000}[inst>>30]
-		if m.vec {
+		if m.Vec {
 			op = [...]uint32{0xbd400000, 0xfd400000, 0x3dc00000}[inst>>30]
 		}
 		t.emit(op | rT1<<5 | rt)
-	case mPair:
+	case MPair:
 		w := inst&^(31<<10|31<<5|31) | rt2<<10 | rT1<<5 | rt
 		if form := inst >> 23 & 3; form&1 != 0 {
 			w = w&^(3<<23) | 2<<23 // signed offset
@@ -312,23 +312,23 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 		}
 		t.emit(w)
 	}
-	if !m.store {
+	if !m.Store {
 		for i, slot := range slots {
 			if slot != 0 {
 				t.storeSlot(dataScratch[i], slot)
 			}
 		}
 	}
-	if m.wback {
+	if m.Wback {
 		switch {
-		case m.base == 31:
-			t.addImm(rSP, rSP, m.wdisp)
-		case gmap[m.base]&isMem != 0:
-			t.loadSlot(rT0, memSlot(gmap[m.base]))
-			t.addImm(rT0, rT0, m.wdisp)
-			t.storeSlot(rT0, memSlot(gmap[m.base]))
+		case m.Base == 31:
+			t.addImm(rSP, rSP, m.Wdisp)
+		case gmap[m.Base]&isMem != 0:
+			t.loadSlot(rT0, memSlot(gmap[m.Base]))
+			t.addImm(rT0, rT0, m.Wdisp)
+			t.storeSlot(rT0, memSlot(gmap[m.Base]))
 		default:
-			t.addImm(uint32(gmap[m.base]), uint32(gmap[m.base]), m.wdisp)
+			t.addImm(uint32(gmap[m.Base]), uint32(gmap[m.Base]), m.Wdisp)
 		}
 	}
 	return true
@@ -343,7 +343,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	switch inst >> 25 & 0xf {
 	case 8, 9:
 		if inst>>24&3 == 0 { // adr, adrp
-			imm := sext(inst>>5&0x7ffff, 19)<<2 | int64(inst>>29&3)
+			imm := Sext(inst>>5&0x7ffff, 19)<<2 | int64(inst>>29&3)
 			v := t.pc + uint64(imm)
 			if inst>>31 != 0 {
 				v = t.pc&^0xfff + uint64(imm<<12)
@@ -358,14 +358,14 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 				t.setReg(30, func(h uint32) { t.pcConst(h, t.pc+4, rT1) })
 			}
 			t.n++
-			t.jump(t.pc + uint64(sext(inst&0x3ffffff, 26)<<2))
+			t.jump(t.pc + uint64(Sext(inst&0x3ffffff, 26)<<2))
 			return true, true
 		case inst&0x7e000000 == 0x34000000, inst&0x7e000000 == 0x36000000, inst&0xff000010 == 0x54000000:
 			// cbz, cbnz, tbz, tbnz, b.cond: the taken path is a stub.
-			target := t.pc + uint64(sext(inst>>5&0x7ffff, 19)<<2)
+			target := t.pc + uint64(Sext(inst>>5&0x7ffff, 19)<<2)
 			w := inst &^ (0x7ffff << 5)
 			if inst&0x7e000000 == 0x36000000 {
-				target = t.pc + uint64(sext(inst>>5&0x3fff, 14)<<2)
+				target = t.pc + uint64(Sext(inst>>5&0x3fff, 14)<<2)
 				w = inst &^ (0x3fff << 5)
 			}
 			if inst>>24 != 0x54 {
@@ -384,7 +384,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 			return true, true
 		case inst&0xffe0001f == 0xd4000001: // svc: the kernel's, with pc past it
 			t.n++
-			t.exit(exitDesc{kind: xEvent, pc: t.pc + 4, k: t.n, inst: evSyscall})
+			t.exit(exitDesc{kind: xEvent, pc: t.pc + 4, k: t.n, inst: EvSyscall})
 			return true, true
 		case inst&0xffffffe0 == 0xd50b7520: // ic ivau: the engine's to hear of, whatever the address
 			t.storeSlot(t.getReg(uint8(inst&31), rT0), slotAux)
@@ -404,7 +404,7 @@ func (t *translator) one(inst uint32) (ok, end bool) {
 	case 4, 6, 12, 14:
 		mark, lates := t.pos(), len(t.late)
 		ok := false
-		if m, plain := decodeMem(inst); plain {
+		if m, plain := DecodeMem(inst); plain {
 			ok = t.mem(inst, m)
 			for i := lates; ok && i < len(t.late); i++ {
 				t.late[i].after = t.pos()
@@ -454,7 +454,7 @@ func (e *Engine) translate(pc, ppn uint64, pg *page) *block {
 
 	t := translator{e: e, base: e.codeBase + uintptr(e.pos), ppn: ppn, page: pg, start: pc, pc: pc}
 	t.w = e.words[:0]
-	code := e.ram[e.physBase+phys:]
+	code := e.RAM[e.PhysBase+phys:]
 
 	t.loadSlot(rT0, slotIRQ)
 	t.ldrW(rT0, rT0, 0)

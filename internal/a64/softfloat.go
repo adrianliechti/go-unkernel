@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 import (
@@ -30,9 +28,9 @@ func newFormat(size int, exp, frac uint32, half bool) fpFormat {
 }
 
 var (
-	fpHalf   = newFormat(2, 5, 10, true)
-	fpSingle = newFormat(4, 8, 23, false)
-	fpDouble = newFormat(8, 11, 52, false)
+	FpHalf   = newFormat(2, 5, 10, true)
+	FpSingle = newFormat(4, 8, 23, false)
+	FpDouble = newFormat(8, 11, 52, false)
 	fpBF16   = newFormat(2, 8, 7, false)
 )
 
@@ -40,11 +38,11 @@ var (
 func format(size int) fpFormat {
 	switch size {
 	case 2:
-		return fpHalf
+		return FpHalf
 	case 4:
-		return fpSingle
+		return FpSingle
 	}
-	return fpDouble
+	return FpDouble
 }
 
 func (f fpFormat) bits() uint32         { return 8 * uint32(f.size) }
@@ -102,23 +100,23 @@ type fpEnv struct {
 
 func (e *fpEnv) raise(flags uint32) { e.flags |= flags }
 
-func (e *fpEnv) ah() bool { return e.fpcr&fpcrAH != 0 }
+func (e *fpEnv) ah() bool { return e.fpcr&FpcrAH != 0 }
 
 func (e *fpEnv) mode() int { return int(e.fpcr >> 22 & 3) }
 
 // quiet is the FPCR that BFloat16 arithmetic and the estimates run with
 // while FPCR.AH is set: denormal numbers flushed, rounding to nearest and,
 // for the caller to see to, no exceptions.
-func (e *fpEnv) quiet() uint32 { return e.fpcr&^fpcrRMode | fpcrFIZ | fpcrFZ }
+func (e *fpEnv) quiet() uint32 { return e.fpcr&^FpcrRMode | FpcrFIZ | FpcrFZ }
 
 // bfMulAdd is BFMLALB and BFMLALT: acc plus the product of two BFloat16
 // numbers made singles, fused, as FPCR says or, with AH set, quietly.
 func (e *fpEnv) bfMulAdd(acc, x, y uint64) uint64 {
 	if !e.ah() {
-		return e.fma(fpSingle, acc, x<<16, y<<16)
+		return e.fma(FpSingle, acc, x<<16, y<<16)
 	}
 	o := fpEnv{fpcr: e.quiet()}
-	return o.fma(fpSingle, acc, x<<16, y<<16)
+	return o.fma(FpSingle, acc, x<<16, y<<16)
 }
 
 // with runs f with another FPCR, and keeps the exceptions it raises.
@@ -147,13 +145,13 @@ func unpackWith(f fpFormat, x uint64, fpcr uint32, e *fpEnv, fpexc bool) unpacke
 			return u
 		}
 		if f.half {
-			if fpcr&fpcrFZ16 != 0 {
+			if fpcr&FpcrFZ16 != 0 {
 				return u
 			}
 		} else {
-			altfp := fpcr&fpcrAH != 0
-			fz := fpcr&fpcrFZ != 0 && !altfp
-			if fz || fpcr&fpcrFIZ != 0 {
+			altfp := fpcr&FpcrAH != 0
+			fz := fpcr&FpcrFZ != 0 && !altfp
+			if fz || fpcr&FpcrFIZ != 0 {
 				if fz && fpexc {
 					e.raise(fpDenormal)
 				}
@@ -163,7 +161,7 @@ func unpackWith(f fpFormat, x uint64, fpcr uint32, e *fpEnv, fpexc bool) unpacke
 		u.kind = kDenormal
 		u.exp = 1 - f.bias - int(f.frac)
 		u.mant = frac
-	case allOnes && !(f.half && fpcr&fpcrAHP != 0):
+	case allOnes && !(f.half && fpcr&FpcrAHP != 0):
 		switch {
 		case frac == 0:
 			u.kind = kInf
@@ -186,12 +184,12 @@ func unpackWith(f fpFormat, x uint64, fpcr uint32, e *fpEnv, fpexc bool) unpacke
 
 // unpack is FPUnpack: AHP does not apply.
 func (e *fpEnv) unpack(f fpFormat, x uint64) unpacked {
-	return unpackWith(f, x, e.fpcr&^fpcrAHP, e, true)
+	return unpackWith(f, x, e.fpcr&^FpcrAHP, e, true)
 }
 
 // unpackCV is FPUnpackCV, for conversions: FZ16 does not apply.
 func (e *fpEnv) unpackCV(f fpFormat, x uint64) unpacked {
-	return unpackWith(f, x, e.fpcr&^fpcrFZ16, e, true)
+	return unpackWith(f, x, e.fpcr&^FpcrFZ16, e, true)
 }
 
 // processDenorm is FPProcessDenorm: with FPCR.AH set, an input that is
@@ -217,7 +215,7 @@ func (e *fpEnv) processNaN(f fpFormat, k fpKind, x uint64, fpexc bool) uint64 {
 			e.raise(fpInvalid)
 		}
 	}
-	if e.fpcr&fpcrDN != 0 {
+	if e.fpcr&FpcrDN != 0 {
 		return e.defaultNaN(f)
 	}
 	return x
@@ -460,10 +458,10 @@ func (e *fpEnv) round(f fpFormat, x exact, mode int, fpcr uint32, fpexc bool) ui
 	F := int(f.frac)
 	E := int(f.exp)
 	minExp := 1 - f.bias
-	altfp := fpcr&fpcrAH != 0
-	fz := fpcr&fpcrFZ != 0
+	altfp := fpcr&FpcrAH != 0
+	fz := fpcr&FpcrFZ != 0
 	if f.half {
-		fz = fpcr&fpcrFZ16 != 0
+		fz = fpcr&FpcrFZ16 != 0
 	}
 	if !altfp && fz && exponent < minExp {
 		raise(fpUnderflow)
@@ -546,7 +544,7 @@ func (e *fpEnv) round(f fpFormat, x exact, mode int, fpcr uint32, fpexc bool) ui
 		mant |= 1
 	}
 	var r uint64
-	if !f.half || fpcr&fpcrAHP == 0 {
+	if !f.half || fpcr&FpcrAHP == 0 {
 		if biased >= 1<<E-1 {
 			if overflowToInf {
 				r = f.infinity(x.neg)
@@ -575,7 +573,7 @@ func (e *fpEnv) round(f fpFormat, x exact, mode int, fpcr uint32, fpexc bool) ui
 
 // roundArith is FPRound: AHP does not apply.
 func (e *fpEnv) roundArith(f fpFormat, x exact, mode int) uint64 {
-	return e.round(f, x, mode, e.fpcr&^fpcrAHP, true)
+	return e.round(f, x, mode, e.fpcr&^FpcrAHP, true)
 }
 
 // roundOrZero rounds x, and gives the zero that the rounding mode says if
@@ -805,7 +803,7 @@ func (e *fpEnv) minMax(f fpFormat, x, y uint64, max, alt bool) uint64 {
 		// is; the others round it, which may flush it.
 		fpcr := e.fpcr
 		if alt {
-			fpcr &^= fpcrFZ | fpcrFZ16
+			fpcr &^= FpcrFZ | FpcrFZ16
 		}
 		r = e.with(fpcr, func(o *fpEnv) uint64 { return o.roundArith(f, exactOf(pick), o.mode()) })
 	}
@@ -1037,7 +1035,7 @@ func (e *fpEnv) roundIntN(f fpFormat, x uint64, mode int, intsize uint32) uint64
 // toFixed is FPToFixed: x times 2^fbits as an integer of m bits, signed or
 // not, rounded as mode says and saturated.
 func (e *fpEnv) toFixed(f fpFormat, x uint64, fbits int, unsigned bool, mode int, m uint32) uint64 {
-	a := unpackWith(f, x, e.fpcr&^fpcrAHP, e, !e.ah())
+	a := unpackWith(f, x, e.fpcr&^FpcrAHP, e, !e.ah())
 	if a.kind.nan() {
 		e.raise(fpInvalid)
 		return 0
@@ -1055,7 +1053,7 @@ func (e *fpEnv) toFixed(f fpFormat, x uint64, fbits int, unsigned bool, mode int
 	}
 	maxPos := uint64(1)<<(m-1) - 1
 	if unsigned {
-		maxPos = ones(m)
+		maxPos = Ones(m)
 	}
 	switch {
 	case !ok || !a.neg && mag > maxPos:
@@ -1078,7 +1076,7 @@ func (e *fpEnv) toFixed(f fpFormat, x uint64, fbits int, unsigned bool, mode int
 		e.raise(fpInexact)
 	}
 	if a.neg {
-		return -mag & ones(m)
+		return -mag & Ones(m)
 	}
 	return mag
 }
@@ -1086,10 +1084,10 @@ func (e *fpEnv) toFixed(f fpFormat, x uint64, fbits int, unsigned bool, mode int
 // fromFixed is FixedToFP: the integer v of m bits, signed or not, divided by
 // 2^fbits.
 func (e *fpEnv) fromFixed(f fpFormat, v uint64, fbits int, unsigned bool, mode int, m uint32) uint64 {
-	v &= ones(m)
+	v &= Ones(m)
 	neg := !unsigned && v>>(m-1)&1 != 0
 	if neg {
-		v = -sextend(v, uint(m))
+		v = -Sextend(v, uint(m))
 	}
 	if v == 0 {
 		return 0
@@ -1112,14 +1110,14 @@ func convertNaN(from, to fpFormat, x uint64) uint64 {
 // convert is FPConvert: FCVT from one format to another.
 func (e *fpEnv) convert(from, to fpFormat, x uint64, mode int) uint64 {
 	a := e.unpackCV(from, x)
-	altHP := to.half && e.fpcr&fpcrAHP != 0
+	altHP := to.half && e.fpcr&FpcrAHP != 0
 	switch {
 	case a.kind.nan():
 		var r uint64
 		switch {
 		case altHP:
 			r = to.zero(a.neg)
-		case e.fpcr&fpcrDN != 0:
+		case e.fpcr&FpcrDN != 0:
 			r = e.defaultNaN(to)
 		default:
 			r = convertNaN(from, to, x)
@@ -1137,7 +1135,7 @@ func (e *fpEnv) convert(from, to fpFormat, x uint64, mode int) uint64 {
 	case a.kind == kZero:
 		return to.zero(a.neg)
 	}
-	r := e.round(to, exactOf(a), mode, e.fpcr&^fpcrFZ16, true)
+	r := e.round(to, exactOf(a), mode, e.fpcr&^FpcrFZ16, true)
 	e.processDenorm(from, a.kind)
 	return r
 }
@@ -1178,10 +1176,10 @@ func (e *fpEnv) recipEstimateFP(f fpFormat, x uint64) uint64 {
 	fpcr := e.fpcr
 	fpexc := !e.ah()
 	if e.ah() {
-		fpcr = fpcr&^fpcrRMode | fpcrFIZ | fpcrFZ
+		fpcr = fpcr&^FpcrRMode | FpcrFIZ | FpcrFZ
 	}
 	o := fpEnv{fpcr: fpcr}
-	a := unpackWith(f, x, fpcr&^fpcrAHP, &o, fpexc)
+	a := unpackWith(f, x, fpcr&^FpcrAHP, &o, fpexc)
 	defer func() { e.flags |= o.flags }()
 	mode := int(fpcr >> 22 & 3)
 	raise := func(flags uint32) {
@@ -1202,9 +1200,9 @@ func (e *fpEnv) recipEstimateFP(f fpFormat, x uint64) uint64 {
 			tiny, flushBig = e2 < -1024, e2 >= 1022
 		}
 	}
-	fz := fpcr&fpcrFZ != 0
+	fz := fpcr&FpcrFZ != 0
 	if f.half {
-		fz = fpcr&fpcrFZ16 != 0
+		fz = fpcr&FpcrFZ16 != 0
 	}
 	switch {
 	case a.kind.nan():
@@ -1261,10 +1259,10 @@ func (e *fpEnv) rsqrtEstimateFP(f fpFormat, x uint64) uint64 {
 	fpcr := e.fpcr
 	fpexc := !e.ah()
 	if e.ah() {
-		fpcr |= fpcrFIZ | fpcrFZ
+		fpcr |= FpcrFIZ | FpcrFZ
 	}
 	o := fpEnv{fpcr: fpcr}
-	a := unpackWith(f, x, fpcr&^fpcrAHP, &o, fpexc)
+	a := unpackWith(f, x, fpcr&^FpcrAHP, &o, fpexc)
 	defer func() { e.flags |= o.flags }()
 	switch {
 	case a.kind.nan():
@@ -1324,10 +1322,10 @@ func (e *fpEnv) recpX(f fpFormat, x uint64) uint64 {
 	fpcr := e.fpcr
 	fpexc := !e.ah()
 	if e.ah() {
-		fpcr |= fpcrFIZ | fpcrFZ
+		fpcr |= FpcrFIZ | FpcrFZ
 	}
 	o := fpEnv{fpcr: fpcr}
-	a := unpackWith(f, x, fpcr&^fpcrAHP, &o, fpexc)
+	a := unpackWith(f, x, fpcr&^FpcrAHP, &o, fpexc)
 	defer func() { e.flags |= o.flags }()
 	if a.kind.nan() {
 		return o.processNaN(f, a.kind, x, fpexc)
@@ -1348,13 +1346,13 @@ func (e *fpEnv) recipStep(f fpFormat, x, y uint64, sqrt bool) uint64 {
 	fpcr := e.fpcr
 	fpexc := !e.ah()
 	if e.ah() {
-		fpcr = fpcr&^fpcrRMode | fpcrFIZ | fpcrFZ
+		fpcr = fpcr&^FpcrRMode | FpcrFIZ | FpcrFZ
 	}
 	o := fpEnv{fpcr: fpcr}
 	defer func() { e.flags |= o.flags }()
 	x = o.neg(f, x)
-	a := unpackWith(f, x, fpcr&^fpcrAHP, &o, fpexc)
-	b := unpackWith(f, y, fpcr&^fpcrAHP, &o, fpexc)
+	a := unpackWith(f, x, fpcr&^FpcrAHP, &o, fpexc)
+	b := unpackWith(f, y, fpcr&^FpcrAHP, &o, fpexc)
 	if r, done := o.processNaNs(f, a, b, x, y, fpexc); done {
 		return r
 	}
@@ -1382,13 +1380,13 @@ func (e *fpEnv) recipStep(f fpFormat, x, y uint64, sqrt bool) uint64 {
 	if r.isZero() {
 		return f.zero(o.mode() == roundMinus)
 	}
-	return o.round(f, r, o.mode(), fpcr&^fpcrAHP, fpexc)
+	return o.round(f, r, o.mode(), fpcr&^FpcrAHP, fpexc)
 }
 
 // jsConvert is FPToFixedJS: FJCVTZS, and the Z flag it sets.
 func (e *fpEnv) jsConvert(x uint64) (uint32, bool) {
-	f := fpDouble
-	a := unpackWith(f, x, e.fpcr&^fpcrAHP, e, !e.ah())
+	f := FpDouble
+	a := unpackWith(f, x, e.fpcr&^FpcrAHP, e, !e.ah())
 	z := true
 	if a.kind.nan() {
 		e.raise(fpInvalid)
@@ -1485,7 +1483,7 @@ func bfRound(x exact) uint32 {
 	return sign | uint32(biased)<<23 | uint32(mant)&(1<<23-1)
 }
 
-func (e *fpEnv) bfDefaultNaN() uint32 { return uint32(e.defaultNaN(fpSingle)) }
+func (e *fpEnv) bfDefaultNaN() uint32 { return uint32(e.defaultNaN(FpSingle)) }
 
 // bfMul is BFMul of two BFloat16 numbers, a single.
 func (e *fpEnv) bfMul(x, y uint16) uint32 {
@@ -1497,9 +1495,9 @@ func (e *fpEnv) bfMul(x, y uint16) uint32 {
 	case a.kind == kInf && b.kind == kZero || a.kind == kZero && b.kind == kInf:
 		return e.bfDefaultNaN()
 	case a.kind == kInf || b.kind == kInf:
-		return uint32(fpSingle.infinity(neg))
+		return uint32(FpSingle.infinity(neg))
 	case a.kind == kZero || b.kind == kZero:
-		return uint32(fpSingle.zero(neg))
+		return uint32(FpSingle.zero(neg))
 	}
 	return bfRound(product(a, b))
 }
@@ -1537,30 +1535,30 @@ func (e *fpEnv) bfConvert(x uint64) uint64 {
 	mode := e.mode()
 	fpexc := !e.ah()
 	if e.ah() {
-		fpcr |= fpcrFIZ | fpcrFZ
+		fpcr |= FpcrFIZ | FpcrFZ
 		mode = roundNearest
 	}
 	o := fpEnv{fpcr: fpcr}
 	defer func() { e.flags |= o.flags }()
-	a := unpackWith(fpSingle, x, fpcr&^fpcrAHP, &o, fpexc)
+	a := unpackWith(FpSingle, x, fpcr&^FpcrAHP, &o, fpexc)
 	switch {
 	case a.kind.nan():
 		var r uint64
-		if fpcr&fpcrDN != 0 {
-			r = o.defaultNaN(fpSingle)
+		if fpcr&FpcrDN != 0 {
+			r = o.defaultNaN(FpSingle)
 		} else {
-			r = convertNaN(fpSingle, fpSingle, x)
+			r = convertNaN(FpSingle, FpSingle, x)
 		}
 		if a.kind == kSNaN && fpexc {
 			o.raise(fpInvalid)
 		}
 		return r >> 16
 	case a.kind == kInf:
-		return fpSingle.infinity(a.neg) >> 16
+		return FpSingle.infinity(a.neg) >> 16
 	case a.kind == kZero:
-		return fpSingle.zero(a.neg) >> 16
+		return FpSingle.zero(a.neg) >> 16
 	}
-	return o.round(fpBF16, exactOf(a), mode, fpcr&^fpcrAHP, fpexc)
+	return o.round(fpBF16, exactOf(a), mode, fpcr&^FpcrAHP, fpexc)
 }
 
 // float64 of a double's bits, for the few places that need no rounding.

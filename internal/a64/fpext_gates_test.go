@@ -14,8 +14,8 @@ func TestFPExtensionGates(t *testing.T) {
 	c := m.ram[testCPU:]
 	run := func(code ...uint32) int {
 		m.code(codeVA, append(code, svc)...)
-		le.PutUint64(m.ram[testRegs+regPC:], codeVA)
-		le.PutUint64(c[cpuBudget:], uint64(len(code)+1))
+		le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+		le.PutUint64(c[CPUBudget:], uint64(len(code)+1))
 		return ref.Run(testCPU, testRegs, uint64(len(code)+1))
 	}
 	for _, w := range fpExtensionForms() {
@@ -30,18 +30,18 @@ func TestFPExtensionGates(t *testing.T) {
 			}
 		}
 		ref.SetISA(SupportedISA)
-		if ev := run(w); ev != evSyscall {
+		if ev := run(w); ev != EvSyscall {
 			t.Errorf("%#08x %s: event %d", w, v.name, ev)
 		}
 	}
-	const all = fpcrFIZ | fpcrAH | fpcrNEP | fpcrFZ16 | 0x07c00000
+	const all = FpcrFIZ | FpcrAH | FpcrNEP | FpcrFZ16 | 0x07c00000
 	for _, tc := range []struct {
 		without uint64
 		want    uint64
-	}{{0, all}, {isaFP16, all &^ fpcrFZ16}, {isaAFP, all &^ (fpcrFIZ | fpcrAH | fpcrNEP)}} {
+	}{{0, all}, {IsaFP16, all &^ FpcrFZ16}, {IsaAFP, all &^ (FpcrFIZ | FpcrAH | FpcrNEP)}} {
 		ref.SetISA(SupportedISA &^ tc.without)
 		m.setReg(0, ^uint64(0))
-		if ev := run(0xd51b4400, 0xd53b4401); ev != evSyscall || m.reg(1) != tc.want { // msr fpcr, x0; mrs x1, fpcr
+		if ev := run(0xd51b4400, 0xd53b4401); ev != EvSyscall || m.reg(1) != tc.want { // msr fpcr, x0; mrs x1, fpcr
 			t.Errorf("without %#x: FPCR %#x, want %#x", tc.without, m.reg(1), tc.want)
 		}
 	}

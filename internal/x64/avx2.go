@@ -12,7 +12,7 @@ import (
 func (c *CPU) avx2() bool {
 	i := c.inst
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
-	_, size, _ := vectorReg(a)
+	_, size, _ := VectorReg(a)
 	imm := func(arg x.Arg) int { return int(byte(c.read(arg, 1))) }
 	var out ymm
 	switch i.Op {
@@ -224,10 +224,10 @@ func (c *CPU) gather() bool {
 	i := c.inst
 	n := i.MemBytes // an element
 	mem := i.Args[1].(x.Mem)
-	idx, _, _ := vectorReg(mem.Index)
-	_, indexSize, _ := vectorReg(mem.Index)
-	dst, dstSize, _ := vectorReg(i.Args[0])
-	msk, _, _ := vectorReg(i.Args[2])
+	idx, _, _ := VectorReg(mem.Index)
+	_, indexSize, _ := VectorReg(mem.Index)
+	dst, dstSize, _ := VectorReg(i.Args[0])
+	msk, _, _ := VectorReg(i.Args[2])
 	w := 4 // an index
 	switch i.Op {
 	case x.VPGATHERQD, x.VPGATHERQQ, x.VGATHERQPS, x.VGATHERQPD:

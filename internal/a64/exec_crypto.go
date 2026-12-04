@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 import "math/bits"
@@ -8,7 +6,7 @@ import "math/bits"
 
 // The AES S-box and its inverse, computed from the field that defines
 // them: the multiplicative inverse in GF(2^8), then an affine map.
-var aesSbox, aesInvSbox [256]byte
+var AESSbox, AESInvSbox [256]byte
 
 func init() {
 	// p runs through the field's elements as powers of 3, and q through
@@ -26,14 +24,14 @@ func init() {
 		if q&0x80 != 0 {
 			q ^= 0x09
 		}
-		aesSbox[p] = q ^ bits.RotateLeft8(q, 1) ^ bits.RotateLeft8(q, 2) ^ bits.RotateLeft8(q, 3) ^ bits.RotateLeft8(q, 4) ^ 0x63
+		AESSbox[p] = q ^ bits.RotateLeft8(q, 1) ^ bits.RotateLeft8(q, 2) ^ bits.RotateLeft8(q, 3) ^ bits.RotateLeft8(q, 4) ^ 0x63
 		if p == 1 {
 			break
 		}
 	}
-	aesSbox[0] = 0x63
-	for k, v := range aesSbox {
-		aesInvSbox[v] = byte(k)
+	AESSbox[0] = 0x63
+	for k, v := range AESSbox {
+		AESInvSbox[v] = byte(k)
 	}
 }
 
@@ -70,10 +68,10 @@ func mixColumns(v vec, c [4]byte) (r vec) {
 
 // aes runs AESE, AESD, AESMC and AESIMC.
 func (s *Interpreter) aes(i uint32) bool {
-	if !s.has(isaAES) || i>>22&3 != 0 {
+	if !s.has(IsaAES) || i>>22&3 != 0 {
 		return false
 	}
-	d, n := rd(i), rn(i)
+	d, n := Rd(i), Rn(i)
 	src := s.r.v[n]
 	var r vec
 	switch i >> 12 & 31 {
@@ -85,9 +83,9 @@ func (s *Interpreter) aes(i uint32) bool {
 		for col := range 4 {
 			for row := range 4 {
 				if i>>12&1 == 0 {
-					r[4*col+row] = aesSbox[state[4*((col+row)%4)+row]]
+					r[4*col+row] = AESSbox[state[4*((col+row)%4)+row]]
 				} else {
-					r[4*col+row] = aesInvSbox[state[4*((col-row+4)%4)+row]]
+					r[4*col+row] = AESInvSbox[state[4*((col-row+4)%4)+row]]
 				}
 			}
 		}
@@ -123,11 +121,11 @@ func vecWords(w [4]uint32) (v vec) {
 func (s *Interpreter) sha3Reg(i uint32) bool {
 	op := i >> 12 & 7
 	switch {
-	case i>>22&3 != 0, op <= 3 && !s.has(isaSHA1), op >= 4 && op <= 6 && !s.has(isaSHA2), op == 7:
+	case i>>22&3 != 0, op <= 3 && !s.has(IsaSHA1), op >= 4 && op <= 6 && !s.has(IsaSHA2), op == 7:
 		return false
 	}
-	d := rd(i)
-	x, y, w := lanes32(s.r.v[d]), lanes32(s.r.v[rn(i)]), lanes32(s.r.v[rm(i)])
+	d := Rd(i)
+	x, y, w := lanes32(s.r.v[d]), lanes32(s.r.v[Rn(i)]), lanes32(s.r.v[Rm(i)])
 	switch op {
 	case 0, 1, 2: // SHA1C, SHA1P, SHA1M
 		f := [3]func(x, y, z uint32) uint32{shaChoose, shaParity, shaMajority}[op]
@@ -179,11 +177,11 @@ func (s *Interpreter) sha3Reg(i uint32) bool {
 func (s *Interpreter) sha2Reg(i uint32) bool {
 	op := i >> 12 & 31
 	switch {
-	case i>>22&3 != 0, op <= 1 && !s.has(isaSHA1), op == 2 && !s.has(isaSHA2), op > 2:
+	case i>>22&3 != 0, op <= 1 && !s.has(IsaSHA1), op == 2 && !s.has(IsaSHA2), op > 2:
 		return false
 	}
-	d := rd(i)
-	x, y := lanes32(s.r.v[d]), lanes32(s.r.v[rn(i)])
+	d := Rd(i)
+	x, y := lanes32(s.r.v[d]), lanes32(s.r.v[Rn(i)])
 	switch op {
 	case 0: // SHA1H
 		x = [4]uint32{bits.RotateLeft32(y[0], 30)}
@@ -207,9 +205,9 @@ func (s *Interpreter) sha2Reg(i uint32) bool {
 // cryptoWide runs SHA512H, SHA512H2, SHA512SU0, SHA512SU1, RAX1, EOR3,
 // BCAX and XAR.
 func (s *Interpreter) cryptoWide(i uint32) bool {
-	d, n, m := rd(i), rn(i), rm(i)
+	d, n, m := Rd(i), Rn(i), Rm(i)
 	vn, vm, vd := s.r.v[n], s.r.v[m], s.r.v[d]
-	sha512, sha3 := s.has(isaSHA512), s.has(isaSHA3)
+	sha512, sha3 := s.has(IsaSHA512), s.has(IsaSHA3)
 	ror := func(x uint64, k int) uint64 { return bits.RotateLeft64(x, -k) }
 	var lo, hi uint64
 	switch {
@@ -258,7 +256,7 @@ func (s *Interpreter) cryptoWide(i uint32) bool {
 		hi = vd.hi() + sig0(vn.lo())
 		lo = vd.lo() + sig0(vd.hi())
 	case i&0xff808000 == 0xce000000: // EOR3, BCAX
-		va := s.r.v[ra(i)]
+		va := s.r.v[Ra(i)]
 		switch {
 		case !sha3:
 			return false

@@ -119,7 +119,7 @@ func TestMaskedStoreSplitElement(t *testing.T) {
 		t.Fatal("faulting masked store changed the first page")
 	}
 	m.access[3] = 3
-	if ev := run(c, 1); ev != budget || le.Uint64(m.page[2][0xff8:]) != 0x5544332211000000 || le.Uint32(m.page[3][:]) != 0x00887766 {
+	if ev := run(c, 1); ev != EvBudget || le.Uint64(m.page[2][0xff8:]) != 0x5544332211000000 || le.Uint32(m.page[3][:]) != 0x00887766 {
 		t.Fatalf("restarted store: event %d, bytes %x %x", ev, m.page[2][0xff8:], m.page[3][:4])
 	}
 }
@@ -149,7 +149,7 @@ func TestMaskMovDQUFaultAndRestart(t *testing.T) {
 				for _, j := range []int{2, 7, 10, 15} {
 					r.ymm[2][j] = 0x80
 				}
-				wantFlags := uint64(0x202 | cf | pf | af | zf)
+				wantFlags := uint64(0x202 | CF | PF | AF | ZF)
 				if ev := run(c, 128); ev != fault || c.addr != 0x3002 || c.access != 1 || r.rip != 3 || r.flags != wantFlags {
 					t.Fatalf("event %d at %#x, access %d, RIP %#x, flags %#x (want %#x)", ev, c.addr, c.access, r.rip, r.flags, wantFlags)
 				}
@@ -184,7 +184,7 @@ func TestVPMOVMSKBByteOrder(t *testing.T) {
 	for i := range r.ymm[1] {
 		r.ymm[1][i] = 0x7f
 	}
-	for _, tc := range []struct{ limit, event uint64 }{{1, budget}, {128, gpf}} {
+	for _, tc := range []struct{ limit, event uint64 }{{1, EvBudget}, {128, gpf}} {
 		for i := range r.ymm[1] {
 			r.rip, r.gpr[0], r.ymm[1][i] = 0, ^uint64(0), 0x80
 			if ev := run(c, tc.limit); ev != tc.event || r.rip != 4 || r.gpr[0] != uint64(1)<<i {
@@ -209,7 +209,7 @@ func TestGatherCompletes(t *testing.T) {
 	setYMM(r, 0, 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444)
 	setYMM(r, 1, 0x00000000_80000000, 0x80000000_00000000, 7, 7)
 	setYMM(r, 2, 0, 1, 2, 0xffffffffffffffff)
-	if run(c, 1) != budget {
+	if run(c, 1) != EvBudget {
 		t.Fatal("vpgatherqd")
 	}
 	// The first and the last element, the last from index -1.
@@ -224,7 +224,7 @@ func TestGatherCompletes(t *testing.T) {
 	r.gpr[7] = 0x1_0000_2000
 	setYMM(r, 2, 0x10, 0, 0, 0)
 	setYMM(r, 4, ^uint64(0), ^uint64(0), 0, 0)
-	if run(c, 1) != budget || le.Uint32(r.ymm[3][:]) != le.Uint32(m.page[2][0x10:]) || le.Uint32(r.ymm[3][4:]) != le.Uint32(m.page[2][:]) {
+	if run(c, 1) != EvBudget || le.Uint32(r.ymm[3][:]) != le.Uint32(m.page[2][0x10:]) || le.Uint32(r.ymm[3][4:]) != le.Uint32(m.page[2][:]) {
 		t.Fatalf("addr32 vpgatherdd: %s", ymmText(r.ymm[3]))
 	}
 }

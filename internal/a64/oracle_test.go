@@ -365,21 +365,21 @@ func runInterpreter(t *testing.T, cases []oracleCase) []oracleResult {
 			le.PutUint64(regs[8*g:], x)
 		}
 		pc := oracleCode + 16*uint64(i)
-		le.PutUint64(regs[regSP:], c.SP)
-		le.PutUint64(regs[regPC:], pc)
-		le.PutUint32(regs[regNZCV:], c.NZCV)
-		le.PutUint32(regs[regFPCR:], c.FPCR)
-		le.PutUint32(regs[regFPSR:], c.FPSR)
+		le.PutUint64(regs[RegSP:], c.SP)
+		le.PutUint64(regs[RegPC:], pc)
+		le.PutUint32(regs[RegNZCV:], c.NZCV)
+		le.PutUint32(regs[RegFPCR:], c.FPCR)
+		le.PutUint32(regs[RegFPSR:], c.FPSR)
 		le.PutUint32(regs[regPSTATE:], 0)
 		for v := range c.V {
-			copy(regs[regV+16*v:], c.V[v][:])
+			copy(regs[RegV+16*v:], c.V[v][:])
 		}
-		le.PutUint64(cpu[cpuBudget:], 1)
+		le.PutUint64(cpu[CPUBudget:], 1)
 		ip.ClearReservation()
 		ev := ip.Run(testCPU, testRegs, 1)
 		o := &results[i]
 		switch ev {
-		case evBudget:
+		case EvBudget:
 		case evIllegal:
 			o.Sig, o.Code, o.Addr = 4, 1, pc
 		case evFault:
@@ -394,13 +394,13 @@ func runInterpreter(t *testing.T, cases []oracleCase) []oracleResult {
 		for g := range o.X {
 			o.X[g] = le.Uint64(regs[8*g:])
 		}
-		o.SP = le.Uint64(regs[regSP:])
-		o.PC = le.Uint64(regs[regPC:])
-		o.NZCV = le.Uint32(regs[regNZCV:])
-		o.FPCR = le.Uint32(regs[regFPCR:])
-		o.FPSR = le.Uint32(regs[regFPSR:])
+		o.SP = le.Uint64(regs[RegSP:])
+		o.PC = le.Uint64(regs[RegPC:])
+		o.NZCV = le.Uint32(regs[RegNZCV:])
+		o.FPCR = le.Uint32(regs[RegFPCR:])
+		o.FPSR = le.Uint32(regs[RegFPSR:])
 		for v := range o.V {
-			copy(o.V[v][:], regs[regV+16*v:])
+			copy(o.V[v][:], regs[RegV+16*v:])
 		}
 		if c.Flags&oracleMemory != 0 {
 			o.memory = append(append([]byte(nil), data[0]...), data[1]...)

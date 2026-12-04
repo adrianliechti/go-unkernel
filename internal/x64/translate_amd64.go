@@ -460,7 +460,7 @@ func regNumber(a x.Arg) int {
 	if !ok {
 		return -1
 	}
-	n, _, _ := regInfo(r)
+	n, _, _ := RegInfo(r)
 	return n
 }
 
@@ -472,7 +472,7 @@ func writes(ti *tinst, g uint8) bool {
 		return false
 	case ti.inst.Op == x.XCHG, ti.inst.Op == x.XADD:
 		return true
-	case ti.inst.Op == opMULX:
+	case ti.inst.Op == OpMULX:
 		// The two halves of the product.
 		return regNumber(ti.inst.Args[0]) == int(g) || regNumber(ti.inst.Args[1]) == int(g)
 	}
@@ -488,7 +488,7 @@ func reads(ti *tinst, g uint8) bool {
 		if !ok {
 			return true
 		}
-		n, size, _ := regInfo(r)
+		n, size, _ := RegInfo(r)
 		return n != int(g) || size < 4 || regNumber(ti.inst.Args[1]) == int(g)
 	}
 	return true
@@ -1049,6 +1049,23 @@ func (t *translator) translateOne(ti *tinst) (ok, end bool) {
 		t.addLate(late{kind: lateStep, at: t.jcc(ccNE), k: t.n, off: ti.off, wrapped: true})
 		t.unwrap()
 		t.encode(p, p.reg, xm(hA, 0))
+	case kFCW:
+		// FNSTCW and FLDCW: the control word of x87 is in the task's
+		// registers, where the interpreter computes with it, not in the
+		// host's processor, whose own stays as Go has it. C libraries read
+		// it for the rounding mode where they print a number.
+		t.ea(ti)
+		if p.reg == 7 {
+			t.check(ti, 2, true, false)
+			t.mov(true, hB, slot(slotRegs))
+			t.movzx16(hB, xm(hB, fcwOff))
+			t.ins(0x66, false, hB, xm(hA, 0), 0x89)
+		} else {
+			t.check(ti, 2, false, false)
+			t.movzx16(hA, xm(hA, 0))
+			t.mov(true, hB, slot(slotRegs))
+			t.ins(0x66, false, hA, xm(hB, fcwOff), 0x89)
+		}
 	case kTouch:
 		// CLFLUSH: the line has to be one that the guest may read. What
 		// it flushes is the host's to keep.

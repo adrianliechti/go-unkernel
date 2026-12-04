@@ -14,13 +14,13 @@ import (
 // and adds the second, 213 multiplies the second by the first and adds the
 // third, 231 multiplies the second by the third and adds the first.
 
-// An fmaShape says what an instruction of FMA computes.
-type fmaShape struct {
-	order          int  // 132, 213 or 231
-	negMul, negAdd bool // the product, the addend negated
-	alternate      int  // 1: ADDSUB, which subtracts in even elements; 2: SUBADD, in odd ones
-	n              int  // the bytes of a number
-	scalar         bool
+// An FMAShape says what an instruction of FMA computes.
+type FMAShape struct {
+	Order          int  // 132, 213 or 231
+	NegMul, NegAdd bool // the product, the addend negated
+	Alternate      int  // 1: ADDSUB, which subtracts in even elements; 2: SUBADD, in odd ones
+	N              int  // the bytes of a number
+	Scalar         bool
 }
 
 // fmaOps is the instructions of FMA.
@@ -37,31 +37,31 @@ var fmaOps = []x.Op{
 	x.VFMSUBADD132PS, x.VFMSUBADD132PD, x.VFMSUBADD213PS, x.VFMSUBADD213PD, x.VFMSUBADD231PS, x.VFMSUBADD231PD,
 }
 
-// fmaShapes has the shape of each instruction of FMA, from its name.
-var fmaShapes = func() map[x.Op]fmaShape {
-	m := map[x.Op]fmaShape{}
+// FMAShapes has the shape of each instruction of FMA, from its name.
+var FMAShapes = func() map[x.Op]FMAShape {
+	m := map[x.Op]FMAShape{}
 	for _, op := range fmaOps {
 		name := op.String()[2:] // without VF
-		var s fmaShape
+		var s FMAShape
 		switch {
 		case strings.HasPrefix(name, "MADDSUB"):
-			s.alternate = 1
+			s.Alternate = 1
 		case strings.HasPrefix(name, "MSUBADD"):
-			s.alternate = 2
+			s.Alternate = 2
 		case strings.HasPrefix(name, "NMADD"):
-			s.negMul = true
+			s.NegMul = true
 		case strings.HasPrefix(name, "NMSUB"):
-			s.negMul, s.negAdd = true, true
+			s.NegMul, s.NegAdd = true, true
 		case strings.HasPrefix(name, "MSUB"):
-			s.negAdd = true
+			s.NegAdd = true
 		}
 		k := strings.IndexAny(name, "123")
-		s.order = int(name[k]-'0')*100 + int(name[k+1]-'0')*10 + int(name[k+2]-'0')
-		s.n = 4
+		s.Order = int(name[k]-'0')*100 + int(name[k+1]-'0')*10 + int(name[k+2]-'0')
+		s.N = 4
 		if strings.HasSuffix(name, "D") {
-			s.n = 8
+			s.N = 8
 		}
-		s.scalar = name[len(name)-2] == 'S'
+		s.Scalar = name[len(name)-2] == 'S'
 		m[op] = s
 	}
 	return m
@@ -71,7 +71,7 @@ var fmaShapes = func() map[x.Op]fmaShape {
 func (c *CPU) fma() bool {
 	i := c.inst
 	a := i.Args
-	sh, ok := fmaShapes[i.Op]
+	sh, ok := FMAShapes[i.Op]
 	if !ok {
 		return false
 	}
@@ -81,16 +81,16 @@ func (c *CPU) fma() bool {
 	if !ok || !ok2 || !ok3 {
 		return false
 	}
-	n := sh.n
-	_, size, _ := vectorReg(a[0])
-	if sh.scalar {
+	n := sh.N
+	_, size, _ := VectorReg(a[0])
+	if sh.Scalar {
 		size = n
 	}
 	out := s1
 	var status uint32
 	for j := 0; j < size; j += n {
-		subtract := sh.negAdd
-		switch sh.alternate {
+		subtract := sh.NegAdd
+		switch sh.Alternate {
 		case 1:
 			subtract = j/n%2 == 0
 		case 2:
@@ -112,10 +112,10 @@ func (c *CPU) fma() bool {
 // then the second, then the added, as AMD's processors choose (a NaN that
 // signals has no precedence); an infinity times zero, or infinities of
 // opposite signs added, are invalid.
-func (c *CPU) fused(sh fmaShape, n int, s1, s2, s3 uint64, subtract bool) (uint64, uint32) {
+func (c *CPU) fused(sh FMAShape, n int, s1, s2, s3 uint64, subtract bool) (uint64, uint32) {
 	f := formatOf(n)
 	var a, b, d uint64 // multiplied, and added
-	switch sh.order {
+	switch sh.Order {
 	case 132:
 		a, b, d = s1, s3, s2
 	case 213:
@@ -142,7 +142,7 @@ func (c *CPU) fused(sh fmaShape, n int, s1, s2, s3 uint64, subtract bool) (uint6
 			}
 		}
 	}
-	productNegative := (a^b)&f.sign() != 0 != sh.negMul
+	productNegative := (a^b)&f.sign() != 0 != sh.NegMul
 	addNegative := d&f.sign() != 0 != subtract
 	switch {
 	case f.inf(a) && f.zero(b), f.zero(a) && f.inf(b):
@@ -163,7 +163,7 @@ func (c *CPU) fused(sh fmaShape, n int, s1, s2, s3 uint64, subtract bool) (uint6
 	}
 	const exact = 4400 // bits enough for any sum of a product and a number
 	p := new(big.Float).SetPrec(exact).Mul(f.value(a), f.value(b))
-	if sh.negMul {
+	if sh.NegMul {
 		p.Neg(p)
 	}
 	q := f.value(d)

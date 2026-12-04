@@ -7,14 +7,14 @@ import (
 )
 
 const (
-	cf              uint64 = 1
-	pf                     = 1 << 2
-	af                     = 1 << 4
-	zf                     = 1 << 6
-	sf                     = 1 << 7
-	df                     = 1 << 10
-	of                     = 1 << 11
-	arithmeticFlags        = cf | pf | af | zf | sf | of
+	CF              uint64 = 1
+	PF                     = 1 << 2
+	AF                     = 1 << 4
+	ZF                     = 1 << 6
+	SF                     = 1 << 7
+	DF                     = 1 << 10
+	OF                     = 1 << 11
+	ArithmeticFlags        = CF | PF | AF | ZF | SF | OF
 )
 
 func flag(on bool, bit uint64) uint64 {
@@ -25,60 +25,60 @@ func flag(on bool, bit uint64) uint64 {
 }
 
 func resultFlags(v uint64, n int) uint64 {
-	v &= mask(n)
-	return flag(v == 0, zf) | flag(v>>(8*n-1) != 0, sf) | flag(bits.OnesCount8(uint8(v))&1 == 0, pf)
+	v &= Mask(n)
+	return flag(v == 0, ZF) | flag(v>>(8*n-1) != 0, SF) | flag(bits.OnesCount8(uint8(v))&1 == 0, PF)
 }
 
 func addFlags(a, b, carry uint64, n int, sub bool) (uint64, uint64) {
-	m := mask(n)
+	m := Mask(n)
 	a, b = a&m, b&m
 	sign := uint64(1) << (8*n - 1)
 	var v, f uint64
 	if sub {
 		v = (a - b - carry) & m
-		f = flag(a < b || a == b && carry != 0, cf) | flag((a^b)&(a^v)&sign != 0, of)
+		f = flag(a < b || a == b && carry != 0, CF) | flag((a^b)&(a^v)&sign != 0, OF)
 	} else {
 		v = (a + b + carry) & m
-		f = flag(v < a || v == a && carry != 0, cf) | flag(^(a^b)&(a^v)&sign != 0, of)
+		f = flag(v < a || v == a && carry != 0, CF) | flag(^(a^b)&(a^v)&sign != 0, OF)
 	}
-	return v, f | resultFlags(v, n) | ((a ^ b ^ v) & af)
+	return v, f | resultFlags(v, n) | ((a ^ b ^ v) & AF)
 }
 
 func (c *CPU) condition(op x.Op) bool {
 	f := c.r.flags
 	switch op {
 	case x.JE, x.CMOVE, x.SETE:
-		return f&zf != 0
+		return f&ZF != 0
 	case x.JNE, x.CMOVNE, x.SETNE:
-		return f&zf == 0
+		return f&ZF == 0
 	case x.JS, x.CMOVS, x.SETS:
-		return f&sf != 0
+		return f&SF != 0
 	case x.JNS, x.CMOVNS, x.SETNS:
-		return f&sf == 0
+		return f&SF == 0
 	case x.JB, x.CMOVB, x.SETB:
-		return f&cf != 0
+		return f&CF != 0
 	case x.JAE, x.CMOVAE, x.SETAE:
-		return f&cf == 0
+		return f&CF == 0
 	case x.JBE, x.CMOVBE, x.SETBE:
-		return f&(cf|zf) != 0
+		return f&(CF|ZF) != 0
 	case x.JA, x.CMOVA, x.SETA:
-		return f&(cf|zf) == 0
+		return f&(CF|ZF) == 0
 	case x.JL, x.CMOVL, x.SETL:
-		return (f&sf != 0) != (f&of != 0)
+		return (f&SF != 0) != (f&OF != 0)
 	case x.JGE, x.CMOVGE, x.SETGE:
-		return (f&sf != 0) == (f&of != 0)
+		return (f&SF != 0) == (f&OF != 0)
 	case x.JLE, x.CMOVLE, x.SETLE:
-		return f&zf != 0 || (f&sf != 0) != (f&of != 0)
+		return f&ZF != 0 || (f&SF != 0) != (f&OF != 0)
 	case x.JG, x.CMOVG, x.SETG:
-		return f&zf == 0 && (f&sf != 0) == (f&of != 0)
+		return f&ZF == 0 && (f&SF != 0) == (f&OF != 0)
 	case x.JP, x.CMOVP, x.SETP:
-		return f&pf != 0
+		return f&PF != 0
 	case x.JNP, x.CMOVNP, x.SETNP:
-		return f&pf == 0
+		return f&PF == 0
 	case x.JO, x.CMOVO, x.SETO:
-		return f&of != 0
+		return f&OF != 0
 	case x.JNO, x.CMOVNO, x.SETNO:
-		return f&of == 0
+		return f&OF == 0
 	}
 	return false
 }
@@ -95,19 +95,19 @@ func (c *CPU) alu(op x.Op, dst, src x.Arg, n int) {
 	case x.ADD, x.XADD:
 		v, f = addFlags(a, b, 0, n, false)
 	case x.ADC:
-		v, f = addFlags(a, b, old&cf, n, false)
+		v, f = addFlags(a, b, old&CF, n, false)
 	case x.SUB, x.CMP:
 		v, f = addFlags(a, b, 0, n, true)
 	case x.SBB:
-		v, f = addFlags(a, b, old&cf, n, true)
+		v, f = addFlags(a, b, old&CF, n, true)
 	case x.NEG:
 		v, f = addFlags(0, a, 0, n, true)
 	case x.INC:
 		v, f = addFlags(a, 1, 0, n, false)
-		f = f&^cf | old&cf
+		f = f&^CF | old&CF
 	case x.DEC:
 		v, f = addFlags(a, 1, 0, n, true)
-		f = f&^cf | old&cf
+		f = f&^CF | old&CF
 	case x.OR:
 		v = a | b
 		f = resultFlags(v, n)
@@ -127,7 +127,7 @@ func (c *CPU) alu(op x.Op, dst, src x.Arg, n int) {
 	if op == x.XADD && dst != src {
 		c.write(src, n, a)
 	}
-	c.r.flags = old&^arithmeticFlags | f
+	c.r.flags = old&^ArithmeticFlags | f
 }
 
 func (c *CPU) shift(op x.Op, dst, src, count x.Arg, n int) {
@@ -151,25 +151,25 @@ func (c *CPU) shift(op x.Op, dst, src, count x.Arg, n int) {
 		return
 	}
 	width := uint(8 * n)
-	m := mask(n)
+	m := Mask(n)
 	var v, f uint64
 	rotate := false
 	switch op {
 	case x.SHL:
 		v = a << k
-		f = flag(k <= width && a&(1<<(width-k)) != 0, cf)
+		f = flag(k <= width && a&(1<<(width-k)) != 0, CF)
 	case x.SHR:
 		v = a >> k
-		f = flag(a&(1<<(k-1)) != 0, cf)
+		f = flag(a&(1<<(k-1)) != 0, CF)
 	case x.SAR:
 		v = uint64(signed(a, n) >> k)
-		f = flag(uint64(signed(a, n)>>(k-1))&1 != 0, cf)
+		f = flag(uint64(signed(a, n)>>(k-1))&1 != 0, CF)
 	case x.SHLD:
 		v = a<<k | b>>(width-k)
-		f = flag(a&(1<<(width-k)) != 0, cf)
+		f = flag(a&(1<<(width-k)) != 0, CF)
 	case x.SHRD:
 		v = a>>k | b<<(width-k)
-		f = flag(a&(1<<(k-1)) != 0, cf)
+		f = flag(a&(1<<(k-1)) != 0, CF)
 	case x.ROL:
 		rotate = true
 		k %= width
@@ -183,7 +183,7 @@ func (c *CPU) shift(op x.Op, dst, src, count x.Arg, n int) {
 	case x.RCL, x.RCR:
 		rotate = true
 		k %= width + 1
-		f = c.r.flags & cf
+		f = c.r.flags & CF
 		v = a
 		for range k {
 			if op == x.RCL {
@@ -196,21 +196,21 @@ func (c *CPU) shift(op x.Op, dst, src, count x.Arg, n int) {
 	if !c.write(dst, n, v) {
 		return
 	}
-	flags := c.r.flags&^(cf|of) | f
+	flags := c.r.flags&^(CF|OF) | f
 	if !rotate {
-		flags = flags&^(sf|zf|pf) | resultFlags(v, n)
+		flags = flags&^(SF|ZF|PF) | resultFlags(v, n)
 	}
 	if k == 1 {
 		sign := (v >> (width - 1)) & 1
 		switch op {
 		case x.SHL, x.SHLD, x.ROL, x.RCL:
-			flags |= flag(sign != f, of)
+			flags |= flag(sign != f, OF)
 		case x.SHR:
-			flags |= flag(a>>(width-1) != 0, of)
+			flags |= flag(a>>(width-1) != 0, OF)
 		case x.SHRD:
-			flags |= flag((a^v)>>(width-1)&1 != 0, of)
+			flags |= flag((a^v)>>(width-1)&1 != 0, OF)
 		case x.ROR, x.RCR:
-			flags |= flag(sign != (v>>(width-2))&1, of)
+			flags |= flag(sign != (v>>(width-2))&1, OF)
 		}
 	}
 	c.r.flags = flags
@@ -220,8 +220,8 @@ func (c *CPU) product(op x.Op, n int) {
 	a := c.inst.Args
 	var l, r uint64
 	if a[1] == nil {
-		l = c.r.gpr[0] & mask(n)
-		r = c.read(a[0], n) & mask(n)
+		l = c.r.gpr[0] & Mask(n)
+		r = c.read(a[0], n) & Mask(n)
 	} else if a[2] != nil {
 		l = c.read(a[1], n)
 		r = c.read(a[2], n)
@@ -244,25 +244,25 @@ func (c *CPU) product(op x.Op, n int) {
 		}
 	}
 	if n < 8 {
-		hi = lo >> (8 * n) & mask(n)
-		lo &= mask(n)
+		hi = lo >> (8 * n) & Mask(n)
+		lo &= Mask(n)
 	}
 	overflow := hi != 0
 	if op == x.IMUL {
-		overflow = hi != uint64(signed(lo, n)>>63)&mask(n)
+		overflow = hi != uint64(signed(lo, n)>>63)&Mask(n)
 	}
 	if a[1] != nil {
 		c.write(a[0], n, lo)
 	} else if n == 1 {
 		c.write(x.AX, 2, lo|hi<<8)
 	} else {
-		c.write(acc(n), n, lo)
-		c.write(high(n), n, hi)
+		c.write(Acc(n), n, lo)
+		c.write(High(n), n, hi)
 	}
-	c.r.flags = c.r.flags&^(cf|of) | flag(overflow, cf|of)
+	c.r.flags = c.r.flags&^(CF|OF) | flag(overflow, CF|OF)
 }
 
-func acc(n int) x.Reg {
+func Acc(n int) x.Reg {
 	switch n {
 	case 1:
 		return x.AL
@@ -273,7 +273,7 @@ func acc(n int) x.Reg {
 	}
 	return x.RAX
 }
-func high(n int) x.Reg {
+func High(n int) x.Reg {
 	switch n {
 	case 1:
 		return x.AH
@@ -286,12 +286,12 @@ func high(n int) x.Reg {
 }
 
 func (c *CPU) divide(op x.Op, n int) {
-	m := mask(n)
+	m := Mask(n)
 	d := c.read(c.inst.Args[0], n) & m
 	if c.event != running {
 		return
 	}
-	lo, hi := c.reg(acc(n)), c.reg(high(n))
+	lo, hi := c.reg(Acc(n)), c.reg(High(n))
 	negNum, negDiv := false, false
 	if op == x.IDIV {
 		negNum, negDiv = signed(hi, n) < 0, signed(d, n) < 0
@@ -327,6 +327,6 @@ func (c *CPU) divide(op x.Op, n int) {
 			r = -r
 		}
 	}
-	c.write(acc(n), n, q)
-	c.write(high(n), n, r)
+	c.write(Acc(n), n, q)
+	c.write(High(n), n, r)
 }

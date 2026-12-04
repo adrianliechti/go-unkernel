@@ -687,17 +687,17 @@ func (e *engine) jump(pc uint64, entry uintptr) {
 
 // decodeAt reads the instruction that starts code, if all of it is in
 // code. Decoding is most of what making a block costs, and the CPU
-// remembers instructions by their bytes (decodeBytes): the instruction is
+// remembers instructions by their bytes (DecodeBytes): the instruction is
 // the caller's until the next one is read.
 func (e *engine) decodeAt(code []byte) (*x.Inst, bool) {
 	if len(code) == 0 {
 		return nil, false
 	}
-	inst, err := e.c.decodeBytes(code)
+	inst, err := e.c.DecodeBytes(code)
 	if err != nil || inst.Op == 0 || inst.Len > len(code) {
 		return nil, false
 	}
-	if isVEX(inst) && !e.c.vexEnabled(inst) {
+	if IsVEX(inst) && !e.c.VEXEnabled(inst) {
 		return nil, false
 	}
 	for _, p := range inst.Prefix {
@@ -981,7 +981,7 @@ func (e *engine) fill(d *exitDesc) uintptr {
 func (e *engine) usable(r *registers) bool {
 	// Every exception of SSE masked, as translated code runs with, no
 	// single stepping, and strings that go forwards.
-	return e.c.isa == SupportedISA && e.st != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|df) == 0 && hostUsable(r)
+	return e.c.isa == SupportedISA && e.st != nil && r.compat == 0 && r.mxcsr&0x1f80 == 0x1f80 && r.flags&(0x100|DF) == 0 && hostUsable(r)
 }
 
 // run executes guest code from the frame's rip until an instruction is the
@@ -1103,7 +1103,7 @@ func (e *engine) noteStep(pc uint64) {
 		return
 	}
 	name := "page end"
-	if inst, err := decode(mem[pc&0xfff:]); err == nil && inst.Op != 0 && int(pc&0xfff)+inst.Len <= 1<<12 {
+	if inst, err := Decode(mem[pc&0xfff:]); err == nil && inst.Op != 0 && int(pc&0xfff)+inst.Len <= 1<<12 {
 		name = fmt.Sprintf("%-24x %v", mem[pc&0xfff:][:inst.Len], inst)
 	}
 	if len(e.stats.Steps) < 1<<14 {

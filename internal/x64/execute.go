@@ -67,7 +67,7 @@ func (c *CPU) step() bool {
 		if c.event != running {
 			return true
 		}
-		t := c.reg(acc(n))
+		t := c.reg(Acc(n))
 		_, f := addFlags(t, v, 0, n, true)
 		// A failed memory comparison is also a write cycle.
 		if t == v {
@@ -76,10 +76,10 @@ func (c *CPU) step() bool {
 			if _, ok := a.(x.Mem); ok && !c.write(a, n, v) {
 				return true
 			}
-			c.write(acc(n), n, v)
+			c.write(Acc(n), n, v)
 		}
 		if c.event == running {
-			c.r.flags = c.r.flags&^arithmeticFlags | f
+			c.r.flags = c.r.flags&^ArithmeticFlags | f
 		}
 	case x.CMPXCHG8B:
 		m := a.(x.Mem)
@@ -90,7 +90,7 @@ func (c *CPU) step() bool {
 			newValue = c.reg(x.ECX)<<32 | c.reg(x.EBX)
 		}
 		if c.write(m, 8, newValue) {
-			c.r.flags = c.r.flags&^zf | flag(match, zf)
+			c.r.flags = c.r.flags&^ZF | flag(match, ZF)
 			if !match {
 				c.write(x.EAX, 4, v)
 				c.write(x.EDX, 4, v>>32)
@@ -110,19 +110,19 @@ func (c *CPU) step() bool {
 	case x.BSF, x.BSR, x.TZCNT, x.LZCNT:
 		// REP BSF/BSR decode as TZCNT/LZCNT but use the baseline
 		// operation when BMI1/ABM are absent from CPUID.
-		v := c.read(b, n) & mask(n)
+		v := c.read(b, n) & Mask(n)
 		if c.event != running {
 			return true
 		}
-		if op == x.TZCNT && c.isa&isaBMI1 != 0 || op == x.LZCNT && c.isa&isaLZCNT != 0 {
+		if op == x.TZCNT && c.isa&IsaBMI1 != 0 || op == x.LZCNT && c.isa&IsaLZCNT != 0 {
 			count := min(n*8, bits.TrailingZeros64(v))
 			if op == x.LZCNT {
 				count = n*8 - bits.Len64(v)
 			}
-			c.r.flags = c.r.flags&^arithmeticFlags | flag(v == 0, cf) | flag(count == 0, zf)
+			c.r.flags = c.r.flags&^ArithmeticFlags | flag(v == 0, CF) | flag(count == 0, ZF)
 			return c.write(a, n, uint64(count))
 		}
-		c.r.flags = c.r.flags&^zf | flag(v == 0, zf)
+		c.r.flags = c.r.flags&^ZF | flag(v == 0, ZF)
 		if v != 0 {
 			index := bits.TrailingZeros64(v)
 			if op == x.BSR || op == x.LZCNT {
@@ -150,7 +150,7 @@ func (c *CPU) step() bool {
 			c.write(a, n, v^1<<bit)
 		}
 		if c.event == running {
-			c.r.flags = c.r.flags&^cf | f
+			c.r.flags = c.r.flags&^CF | f
 		}
 	case x.JMP:
 		c.next = c.read(a, 8)
@@ -165,14 +165,14 @@ func (c *CPU) step() bool {
 			c.r.gpr[4] = sp + 8 + c.read(a, 2)
 		}
 	case x.PUSH, x.PUSHF, x.PUSHFQ:
-		w := stackWidth(i)
+		w := StackWidth(i)
 		v := c.r.flags &^ uint64(1<<16|1<<17)
 		if op == x.PUSH {
 			v = c.read(a, w)
 		}
 		c.push(v, w)
 	case x.POP, x.POPF, x.POPFQ:
-		w := stackWidth(i)
+		w := StackWidth(i)
 		sp := c.r.gpr[4]
 		v := c.stack(sp, w)
 		if c.event != running {
@@ -185,16 +185,16 @@ func (c *CPU) step() bool {
 				return false
 			}
 		} else {
-			user := (arithmeticFlags | df | 1<<8 | 1<<18 | 1<<21) & mask(w)
+			user := (ArithmeticFlags | DF | 1<<8 | 1<<18 | 1<<21) & Mask(w)
 			c.r.flags = c.r.flags&^user | v&user | 2
 		}
 	case x.LEAVE:
 		bp := c.r.gpr[5]
-		w := stackWidth(i)
+		w := StackWidth(i)
 		v := c.stack(bp, w)
 		if c.event == running {
 			c.r.gpr[4] = bp + uint64(w)
-			c.r.gpr[5] = bp&^mask(w) | v
+			c.r.gpr[5] = bp&^Mask(w) | v
 		}
 	case x.JCXZ, x.JECXZ, x.JRCXZ, x.LOOP, x.LOOPE, x.LOOPNE:
 		r := x.RCX
@@ -205,23 +205,23 @@ func (c *CPU) step() bool {
 		take := v == 0
 		if op == x.LOOP || op == x.LOOPE || op == x.LOOPNE {
 			c.write(r, c.width(r), v-1)
-			take = c.reg(r) != 0 && (op == x.LOOP || (op == x.LOOPE) == (c.r.flags&zf != 0))
+			take = c.reg(r) != 0 && (op == x.LOOP || (op == x.LOOPE) == (c.r.flags&ZF != 0))
 		}
 		if take {
 			c.next = c.read(a, 8)
 		}
 	case x.CLC:
-		c.r.flags &^= cf
+		c.r.flags &^= CF
 	case x.CMC:
-		c.r.flags ^= cf
+		c.r.flags ^= CF
 	case x.STC:
-		c.r.flags |= cf
+		c.r.flags |= CF
 	case x.CLD:
-		c.r.flags &^= df
+		c.r.flags &^= DF
 	case x.STD:
-		c.r.flags |= df
+		c.r.flags |= DF
 	case x.LAHF, x.SAHF:
-		if c.isa&isaLAHF == 0 {
+		if c.isa&IsaLAHF == 0 {
 			return false
 		}
 		if op == x.LAHF {
@@ -276,7 +276,7 @@ func (c *CPU) step() bool {
 	return true
 }
 
-func stackWidth(i *x.Inst) int {
+func StackWidth(i *x.Inst) int {
 	if i.DataSize == 16 {
 		return 2
 	}
@@ -297,7 +297,7 @@ func (c *CPU) cpuid() {
 		d = 1<<0 | 1<<4 | 1<<8 | 1<<15 | 1<<19 | 1<<23 | 1<<24 | 1<<25 | 1<<26
 	case 7:
 		if uint32(c.r.gpr[1]) == 0 {
-			b = uint32(flag(c.isa&isaBMI1 != 0, 1<<3) | flag(c.isa&isaBMI2 != 0, 1<<8) | flag(c.isa&isaAVX2 != 0, 1<<5))
+			b = uint32(flag(c.isa&IsaBMI1 != 0, 1<<3) | flag(c.isa&IsaBMI2 != 0, 1<<8) | flag(c.isa&isaAVX2 != 0, 1<<5))
 		}
 	case 0xd:
 		a, b, e, d = c.xsaveLeaf(uint32(c.r.gpr[1]))
@@ -305,7 +305,7 @@ func (c *CPU) cpuid() {
 		a = 0x80000001
 	case 0x80000001:
 		d = 1<<11 | 1<<20 | 1<<27 | 1<<29
-		e = uint32(flag(c.isa&isaLAHF != 0, 1) | flag(c.isa&isaLZCNT != 0, 1<<5))
+		e = uint32(flag(c.isa&IsaLAHF != 0, 1) | flag(c.isa&IsaLZCNT != 0, 1<<5))
 	}
 	c.r.gpr[0], c.r.gpr[3], c.r.gpr[2], c.r.gpr[1] = uint64(a), uint64(b), uint64(d), uint64(e)
 }
@@ -334,7 +334,7 @@ func (c *CPU) stringOp() {
 	if rep != 0 && c.reg(count) == 0 {
 		return
 	}
-	if rep != 0 && i.AddrSize == 64 && c.r.flags&df == 0 && c.repeat(n) {
+	if rep != 0 && i.AddrSize == 64 && c.r.flags&DF == 0 && c.repeat(n) {
 		return
 	}
 	var changeSrc, changeDst, compare bool
@@ -344,10 +344,10 @@ func (c *CPU) stringOp() {
 		c.write(i.Args[0], n, v)
 		changeSrc, changeDst = true, true
 	case x.LODSB, x.LODSW, x.LODSD, x.LODSQ:
-		c.write(acc(n), n, c.read(i.Args[1], n))
+		c.write(Acc(n), n, c.read(i.Args[1], n))
 		changeSrc = true
 	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ:
-		c.write(i.Args[0], n, c.reg(acc(n)))
+		c.write(i.Args[0], n, c.reg(Acc(n)))
 		changeDst = true
 	default:
 		a, b := c.read(i.Args[0], n), c.read(i.Args[1], n)
@@ -355,7 +355,7 @@ func (c *CPU) stringOp() {
 			return
 		}
 		_, f := addFlags(a, b, 0, n, true)
-		c.r.flags = c.r.flags&^arithmeticFlags | f
+		c.r.flags = c.r.flags&^ArithmeticFlags | f
 		compare, changeDst = true, true
 		changeSrc = i.Op == x.CMPSB || i.Op == x.CMPSW || i.Op == x.CMPSD || i.Op == x.CMPSQ
 	}
@@ -363,7 +363,7 @@ func (c *CPU) stringOp() {
 		return
 	}
 	step := uint64(n)
-	if c.r.flags&df != 0 {
+	if c.r.flags&DF != 0 {
 		step = -step
 	}
 	if changeSrc {
@@ -374,7 +374,7 @@ func (c *CPU) stringOp() {
 	}
 	if rep != 0 {
 		c.write(count, c.width(count), c.reg(count)-1)
-		if c.reg(count) != 0 && (!compare || (rep == 0xf3) == (c.r.flags&zf != 0)) {
+		if c.reg(count) != 0 && (!compare || (rep == 0xf3) == (c.r.flags&ZF != 0)) {
 			c.next = c.r.rip
 		}
 	}

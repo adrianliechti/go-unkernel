@@ -479,8 +479,8 @@ func vexL(i *x.Inst) int       { return int(i.Opcode >> 2 & 1) }
 func vexW(i *x.Inst) bool      { return i.Opcode>>7&1 != 0 }
 func vexFeature(i *x.Inst) int { return int(i.Opcode >> 4 & 7) }
 
-// isVEX reports whether i is an instruction of AVX, AVX2, FMA or F16C.
-func isVEX(i *x.Inst) bool { return i.Opcode>>24 == 0xc4 }
+// IsVEX reports whether i is an instruction of AVX, AVX2, FMA or F16C.
+func IsVEX(i *x.Inst) bool { return i.Opcode>>24 == 0xc4 }
 
 // vexModRMBytes substitutes a MOV with the same addressing bytes for x86asm.
 // Adding delta to a MOV offset gives its position in the original instruction.

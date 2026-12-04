@@ -84,8 +84,8 @@ func (c *CPU) pcmpstr() bool {
 	case 3:
 		matches ^= (1 << nb) - 1
 	}
-	c.r.flags = c.r.flags&^arithmeticFlags | flag(matches != 0, cf) |
-		flag(na < count, sf) | flag(nb < count, zf) | flag(matches&1 != 0, of)
+	c.r.flags = c.r.flags&^ArithmeticFlags | flag(matches != 0, CF) |
+		flag(na < count, SF) | flag(nb < count, ZF) | flag(matches&1 != 0, OF)
 	if i.Op == x.PCMPESTRI || i.Op == x.PCMPISTRI {
 		index := count
 		if matches != 0 {
@@ -101,7 +101,7 @@ func (c *CPU) pcmpstr() bool {
 		le.PutUint16(result[:], uint16(matches))
 	} else {
 		for j := range count {
-			setLane(result[j*n:], n, flag(matches&(1<<j) != 0, mask(n)))
+			setLane(result[j*n:], n, flag(matches&(1<<j) != 0, Mask(n)))
 		}
 	}
 	return c.putVector(x.X0, result, 16)

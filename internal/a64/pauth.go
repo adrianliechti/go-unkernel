@@ -1,5 +1,3 @@
-//go:build amd64 || arm64
-
 package a64
 
 // Pointer authentication (FEAT_PAuth, without EPAC, PAuth2 or FPAC) with an

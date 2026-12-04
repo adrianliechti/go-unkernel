@@ -101,18 +101,18 @@ func (e *Engine) emitStubs() {
 	a.loadSlot(rT0, slotRegs)
 	a.emit(0xd53b4400 | rT1) // mrs x17, fpcr
 	a.storeSlot(rT1, slotFPCR)
-	a.ldrW(rT2, rT0, regFPCR)
+	a.ldrW(rT2, rT0, RegFPCR)
 	a.emit(0xeb00001f | rT2<<16 | rT1<<5) // cmp x17, x26
 	a.emit(0x54000040)                    // b.eq over the next
 	a.emit(0xd51b4400 | rT2)              // msr fpcr, x26
-	a.ldrW(rT1, rT0, regFPSR)
+	a.ldrW(rT1, rT0, RegFPSR)
 	a.emit(0xd51b4420 | rT1) // msr fpsr, x17
-	a.ldrW(rT1, rT0, regNZCV)
+	a.ldrW(rT1, rT0, RegNZCV)
 	a.emit(0xd51b4200 | rT1) // msr nzcv, x17
 	for i := uint32(0); i < 32; i += 2 {
-		a.ldpQ(i, i+1, rT0, regV+16*int64(i))
+		a.ldpQ(i, i+1, rT0, RegV+16*int64(i))
 	}
-	a.ldrX(rSP, rT0, regSP)
+	a.ldrX(rSP, rT0, RegSP)
 	pairs(func(g1, g2 uint32, off int64) { a.ldpX(g1, g2, rT0, off) }, func(g, off uint32) { a.ldrX(g, rT0, off) })
 	a.loadSlot(rBudget, slotBudget)
 	a.loadSlot(rT1, slotResume)
@@ -124,16 +124,16 @@ func (e *Engine) emitStubs() {
 	a.storeSlot(rBudget, slotBudget)
 	a.loadSlot(rT1, slotRegs)
 	pairs(func(g1, g2 uint32, off int64) { a.stpX(g1, g2, rT1, off) }, func(g, off uint32) { a.strX(g, rT1, off) })
-	a.strX(rSP, rT1, regSP)
+	a.strX(rSP, rT1, RegSP)
 	for i := uint32(0); i < 32; i += 2 {
-		a.stpQ(i, i+1, rT1, regV+16*int64(i))
+		a.stpQ(i, i+1, rT1, RegV+16*int64(i))
 	}
 	a.emit(0xd53b4200 | rT0) // mrs x16, nzcv
-	a.strW(rT0, rT1, regNZCV)
+	a.strW(rT0, rT1, RegNZCV)
 	a.emit(0xd53b4420 | rT0) // mrs x16, fpsr
-	a.strW(rT0, rT1, regFPSR)
+	a.strW(rT0, rT1, RegFPSR)
 	a.emit(0xd53b4400 | rT0) // mrs x16, fpcr
-	a.strW(rT0, rT1, regFPCR)
+	a.strW(rT0, rT1, RegFPCR)
 	a.loadSlot(rT2, slotFPCR)
 	a.emit(0xeb00001f | rT2<<16 | rT0<<5) // cmp x16, x26
 	a.emit(0x54000040)                    // b.eq over the next
@@ -150,7 +150,7 @@ func (e *Engine) emitStubs() {
 func (e *Engine) reg(regs []byte, g uint8) uint64 {
 	switch {
 	case g == 31:
-		return binary.LittleEndian.Uint64(regs[regSP:])
+		return binary.LittleEndian.Uint64(regs[RegSP:])
 	case gmap[g]&isMem != 0:
 		return e.st.pre[memSlot(gmap[g])]
 	}
@@ -175,14 +175,14 @@ func (e *Engine) syncIn(regs []byte) {
 	for i, g := range memRegs {
 		e.st.pre[slotMem0-i] = binary.LittleEndian.Uint64(regs[8*int(g):])
 	}
-	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[regTPIDR:])
+	e.st.pre[slotTPIDR] = binary.LittleEndian.Uint64(regs[RegTPIDR:])
 }
 
 func (e *Engine) syncOut(regs []byte) {
 	for i, g := range memRegs {
 		binary.LittleEndian.PutUint64(regs[8*int(g):], e.st.pre[slotMem0-i])
 	}
-	binary.LittleEndian.PutUint64(regs[regTPIDR:], e.st.pre[slotTPIDR])
+	binary.LittleEndian.PutUint64(regs[RegTPIDR:], e.st.pre[slotTPIDR])
 }
 
 // patch makes the branch at site go to target.

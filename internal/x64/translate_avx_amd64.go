@@ -1,0 +1,132 @@
+package x64
+
+import (
+	"slices"
+
+	x "golang.org/x/arch/x86/x86asm"
+	"golang.org/x/sys/cpu"
+)
+
+// The instructions of AVX and AVX2 run as the guest wrote them, with the
+// host's registers for the guest's general registers and the host's
+// address for a memory operand. The XMM and YMM registers are the guest's
+// own while translated code runs (emitStubs). What the interpreter does
+// not run is the interpreter's here too, so that an instruction gives the
+// same whichever runs it; and so are the instructions that reach memory
+// at several addresses or at none that the operand says: gathers, masked
+// loads and stores, and VMASKMOVDQU, which stores at RDI.
+
+func init() {
+	all := slices.Clone(vexOwn)
+	for op := range VEXSSE {
+		all = append(all, op)
+	}
+	for _, op := range all {
+		info := opInfo{kind: kAVX}
+		switch op {
+		case x.VPGATHERDD, x.VPGATHERDQ, x.VPGATHERQD, x.VPGATHERQQ, x.VGATHERDPS, x.VGATHERDPD, x.VGATHERQPS, x.VGATHERQPD,
+			x.VMASKMOVPS, x.VMASKMOVPD, x.VPMASKMOVD, x.VPMASKMOVQ, x.VMASKMOVDQU, x.VLDMXCSR:
+			continue
+		case x.VDPPS, x.VDPPD:
+			if !hostDotAsInterpreter {
+				continue
+			}
+		case x.VPTEST, x.VTESTPS, x.VTESTPD, x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM,
+			x.VUCOMISS, x.VUCOMISD, x.VCOMISS, x.VCOMISD:
+			info.kills = fAll
+		case x.VMOVAPS, x.VMOVAPD, x.VMOVDQA, x.VMOVNTPS, x.VMOVNTPD, x.VMOVNTDQ, x.VMOVNTDQA:
+			info.align = true
+		}
+		ops[op] = info
+	}
+}
+
+// classifyAVX checks an instruction of AVX for the translator: one with a
+// memory operand has it in its ModRM byte, and writes it if it is the
+// first. What the host has no instruction for is the interpreter's.
+func classifyAVX(i *x.Inst, p *parsed, info opInfo, mem bool) opInfo {
+	if !p.vex || !IsVEX(i) || !hostYMM() || p.modrm != vexHasModRM(byte(i.Opcode>>16), byte(i.Opcode>>8)) {
+		return opInfo{}
+	}
+	switch vexFeature(i) {
+	case vexAVX2:
+		if !cpu.X86.HasAVX2 {
+			return opInfo{}
+		}
+	case vexFMA:
+		if !cpu.X86.HasFMA {
+			return opInfo{}
+		}
+	case vexF16C:
+		if !hostF16C() {
+			return opInfo{}
+		}
+	}
+	if mem {
+		info.size = uint8(i.MemBytes)
+		_, info.store = i.Args[0].(x.Mem)
+	}
+	return info
+}
+
+// vexGPR says which of the fields of ModRM of a VEX instruction name a
+// general register: reg, or rm when it names a register.
+func vexGPR(i *x.Inst) (reg, rm bool) {
+	switch i.Op {
+	case x.VMOVMSKPS, x.VMOVMSKPD, x.VPMOVMSKB, x.VCVTSS2SI, x.VCVTSD2SI, x.VCVTTSS2SI, x.VCVTTSD2SI:
+		return true, false
+	case x.VPEXTRW:
+		if i.Opcode>>16&0xff == 1 {
+			return true, false
+		}
+	}
+	for _, a := range i.Args {
+		if r, ok := a.(x.Reg); ok && r >= x.AL && r <= x.R15 {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// avx translates an instruction of AVX or AVX2. Its prefix is always the
+// long one, which can say anything about the host's registers.
+func (t *translator) avx(ti *tinst) bool {
+	p, info := &ti.p, ti.info
+	if !p.modrm {
+		// VZEROUPPER and VZEROALL.
+		t.raw(0xc4, 0xe0|p.esc, p.rex&8<<4|0x78|p.vexLP, p.op)
+		return true
+	}
+	regGPR, rmGPR := vexGPR(&ti.inst)
+	var rm opnd
+	mem := p.mod != 3
+	if mem {
+		if g := t.member(); g != nil {
+			rm = t.grouped(ti, g)
+		} else {
+			t.ea(ti)
+			t.check(ti, int(info.size), info.store, info.align)
+			rm = xm(hA, 0)
+		}
+	}
+	var store [2]back
+	backs := store[:0]
+	reg := p.regField()
+	if regGPR {
+		reg, backs = t.field(ti, reg, hB, backs)
+	}
+	if !mem {
+		rm = xr(p.rmField())
+		if rmGPR {
+			var h uint8
+			h, backs = t.field(ti, p.rmField(), hA, backs)
+			rm = xr(h)
+		}
+	}
+	t.vexIns(p.esc, p.vexLP, p.rex&8 != 0, p.vvvv, reg, rm, p.op)
+	t.raw(p.b[p.imm:]...)
+	for _, b := range backs {
+		t.movTo(true, b.to, b.from)
+	}
+	return true
+}

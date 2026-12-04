@@ -248,10 +248,10 @@ var exceptionCases = []exceptionCase{
 	{name: "cmpnlesd qnan", code: cmpsd(6), mxcsr: masked, a: scalar(qnan), b: scalar(one), flags: invalidFlag, want: scalar(^uint64(0))},
 	{name: "cmpltpd snan, unmasked", code: cmppd(1), mxcsr: noInvalid, a: lanes(one, snan), b: lanes(two, one), flags: invalidFlag, fault: fltInv},
 
-	{name: "comisd qnan", code: comisd, mxcsr: masked, a: scalar(qnan), b: scalar(one), flags: invalidFlag, want: scalar(zf | pf | cf), out: 'f'},
-	{name: "ucomisd qnan", code: ucomisd, mxcsr: masked, a: scalar(qnan), b: scalar(one), want: scalar(zf | pf | cf), out: 'f'},
-	{name: "ucomisd snan", code: ucomisd, mxcsr: masked, a: scalar(snan), b: scalar(one), flags: invalidFlag, want: scalar(zf | pf | cf), out: 'f'},
-	{name: "comisd denormal", code: comisd, mxcsr: masked, a: scalar(tiniest), b: scalar(one), flags: denormalFlag, want: scalar(cf), out: 'f'},
+	{name: "comisd qnan", code: comisd, mxcsr: masked, a: scalar(qnan), b: scalar(one), flags: invalidFlag, want: scalar(ZF | PF | CF), out: 'f'},
+	{name: "ucomisd qnan", code: ucomisd, mxcsr: masked, a: scalar(qnan), b: scalar(one), want: scalar(ZF | PF | CF), out: 'f'},
+	{name: "ucomisd snan", code: ucomisd, mxcsr: masked, a: scalar(snan), b: scalar(one), flags: invalidFlag, want: scalar(ZF | PF | CF), out: 'f'},
+	{name: "comisd denormal", code: comisd, mxcsr: masked, a: scalar(tiniest), b: scalar(one), flags: denormalFlag, want: scalar(CF), out: 'f'},
 	{name: "comisd qnan, unmasked", code: comisd, mxcsr: noInvalid, a: scalar(qnan), b: scalar(one), flags: invalidFlag, fault: fltInv},
 	{name: "ucomiss denormal", code: ucomiss, mxcsr: masked, a: scalar(1), b: scalar(0), flags: denormalFlag, want: scalar(0), out: 'f'},
 
@@ -342,7 +342,7 @@ func TestSSEExceptions(t *testing.T) {
 			}
 			continue
 		}
-		if ev != budget {
+		if ev != EvBudget {
 			t.Errorf("%s: event %d at %#x", tc.name, ev, r.rip)
 			continue
 		}
@@ -351,7 +351,7 @@ func TestSSEExceptions(t *testing.T) {
 		case 'r':
 			got = [2]uint64{r.gpr[0]}
 		case 'f':
-			got = [2]uint64{r.flags & (zf | pf | cf)}
+			got = [2]uint64{r.flags & (ZF | PF | CF)}
 		}
 		if got != tc.want {
 			t.Errorf("%s: %#x, want %#x", tc.name, got, tc.want)
@@ -406,7 +406,7 @@ func benchmarkSSE(b *testing.B, single bool, values [16]float64) {
 	b.ResetTimer()
 	for left := uint64(b.N); left > 0; {
 		n := min(left, 1<<20)
-		if ev := run(c, n); ev != budget {
+		if ev := run(c, n); ev != EvBudget {
 			b.Fatalf("event %d at %#x", ev, r.rip)
 		}
 		left -= n

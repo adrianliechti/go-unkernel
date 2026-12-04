@@ -4,6 +4,7 @@
 //
 //	go run ./examples/bench
 //	go run ./examples/bench cpu                  # only the workloads of one group
+//	go run ./examples/bench loop sha256          # or those of these names
 //	go run ./examples/bench -sync ordered disk   # with another Disk.Sync mode
 //	go run ./examples/bench -busybox bb-amd64 cpu  # with another busybox
 //
@@ -76,6 +77,12 @@ $B mount -t ext4 /dev/wdb /mnt || echo "no data disk"
 echo "@@ boot"
 `
 
+// selected says whether the arguments choose the workload: by its group or
+// by its name, or all of them if there are none.
+func selected(args []string, w workload) bool {
+	return len(args) == 0 || slices.Contains(args, w.group) || slices.Contains(args, w.name)
+}
+
 func main() {
 	modes := map[string]roomette.SyncMode{"full": roomette.SyncFull, "ordered": roomette.SyncOrdered, "none": roomette.SyncNone}
 	name := flag.String("sync", "full", "what a guest flush does to the disks: full, ordered or none")
@@ -104,7 +111,7 @@ func run(groups []string, mode roomette.SyncMode, busybox string) error {
 	var script strings.Builder
 	fmt.Fprintf(&script, prelude, shell)
 	for i, w := range workloads {
-		if len(groups) == 0 || slices.Contains(groups, w.group) {
+		if selected(groups, w) {
 			fmt.Fprintf(&script, "echo '@@ start %d'\n%s\necho '@@ end %d'\n", i, w.command, i)
 		}
 	}

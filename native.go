@@ -47,7 +47,7 @@ func newTier(ram []byte) (*native, error) {
 		}
 	}
 	n.ref = a64.NewInterpreter(ram, n.fast)
-	n.x86 = x64.New(ram, n.ref)
+	n.x86 = x64.New(ram, n.ref.Space())
 	if n.fast != nil {
 		n.x86.EnableNative()
 		n.x86.Timed(n.timed, os.Getenv("ROOMETTE_NATIVE_STATS") == "2")

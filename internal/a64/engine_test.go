@@ -70,7 +70,7 @@ func (m *machine) pteAt(va uint64) uint64 {
 }
 
 func (m *machine) phys(va uint64) uint64 {
-	ppn, ok := m.e.walk(va, pteV)
+	ppn, ok := m.e.Walk(va, pteV)
 	if !ok {
 		m.t.Fatalf("%#x is not mapped", va)
 	}
@@ -80,7 +80,7 @@ func (m *machine) phys(va uint64) uint64 {
 func (m *machine) setReg(g int, v uint64) {
 	off := 8 * g
 	if g == 31 {
-		off = regSP
+		off = RegSP
 	}
 	binary.LittleEndian.PutUint64(m.ram[testRegs+off:], v)
 }
@@ -88,28 +88,28 @@ func (m *machine) setReg(g int, v uint64) {
 func (m *machine) reg(g int) uint64 {
 	off := 8 * g
 	if g == 31 {
-		off = regSP
+		off = RegSP
 	}
 	return binary.LittleEndian.Uint64(m.ram[testRegs+off:])
 }
 
-func (m *machine) pc() uint64 { return binary.LittleEndian.Uint64(m.ram[testRegs+regPC:]) }
+func (m *machine) pc() uint64 { return binary.LittleEndian.Uint64(m.ram[testRegs+RegPC:]) }
 
 // run executes the program until its system call and returns the
 // instructions it retired before that.
 func (m *machine) run(code ...uint32) uint64 {
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	at := m.phys(codeVA)
 	for i, w := range code {
 		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
 	}
 	const budget = 1 << 20
-	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
-	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
-	if _, event := m.e.Run(testCPU, testRegs, true); event != evSyscall {
+	binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], budget)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+	if _, event := m.e.Run(testCPU, testRegs, true); event != EvSyscall {
 		m.t.Fatalf("event %d at %#x", event, m.pc())
 	}
-	return budget - binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:]) - 1
+	return budget - binary.LittleEndian.Uint64(m.ram[testCPU+CPUBudget:]) - 1
 }
 
 func (m *machine) want(what string, got, want uint64) {
@@ -133,10 +133,10 @@ func TestBranchThroughLinkRegister(t *testing.T) {
 				m.want("retired before svc", m.run(code...), 3)
 			} else {
 				m.code(codeVA, code...)
-				le.PutUint64(m.ram[testRegs+regPC:], codeVA)
-				le.PutUint64(m.ram[testCPU+cpuBudget:], 4)
+				le.PutUint64(m.ram[testRegs+RegPC:], codeVA)
+				le.PutUint64(m.ram[testCPU+CPUBudget:], 4)
 				ref := NewInterpreter(m.ram, m.e)
-				if ev := ref.Run(testCPU, testRegs, 4); ev != evSyscall {
+				if ev := ref.Run(testCPU, testRegs, 4); ev != EvSyscall {
 					t.Fatalf("event %d at %#x", ev, m.pc())
 				}
 			}
@@ -243,14 +243,14 @@ func TestNullPage(t *testing.T) {
 		"jump":  {0xd61f0020, 0x10, -1, 0},                      // br x1
 	} {
 		m := newMachine(t)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range []uint32{0xd2800201, c.inst, svc} { // mov x1, #0x10
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
 		}
 		const budget = 1 << 20
-		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
-		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], budget)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], codeVA)
 		_, event := m.e.Run(testCPU, testRegs, true)
 		if event != c.event || m.pc() != c.pc {
 			t.Errorf("%s: event %d at %#x, want %d at %#x", name, event, m.pc(), c.event, c.pc)
@@ -258,12 +258,12 @@ func TestNullPage(t *testing.T) {
 		if event != evFault {
 			continue
 		}
-		ev := m.ram[testCPU+cpuEvent:]
+		ev := m.ram[testCPU+CPUEvent:]
 		if kind, access, addr := binary.LittleEndian.Uint32(ev), binary.LittleEndian.Uint32(ev[4:]), binary.LittleEndian.Uint64(ev[8:]); kind != evFault || access != c.access || addr != 0x10 {
 			t.Errorf("%s: the event is of kind %d, access %d at %#x", name, kind, access, addr)
 		}
 		// The instruction that faults is not one that ran.
-		if left := binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:]); left != budget-1 {
+		if left := binary.LittleEndian.Uint64(m.ram[testCPU+CPUBudget:]); left != budget-1 {
 			t.Errorf("%s: %d instructions counted, want 1", name, budget-left)
 		}
 	}
@@ -277,7 +277,7 @@ func TestWriteFault(t *testing.T) {
 		m := newMachine(t)
 		const va = dataVA + 0x5000
 		phys := m.mapPage(va, flags)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range []uint32{
 			0xd2800ee0, // mov x0, #0x77
@@ -287,10 +287,10 @@ func TestWriteFault(t *testing.T) {
 			svc} {
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
 		}
-		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
-		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], 1<<20)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], codeVA)
 		_, event := m.e.Run(testCPU, testRegs, true)
-		ev := m.ram[testCPU+cpuEvent:]
+		ev := m.ram[testCPU+CPUEvent:]
 		if access, addr := binary.LittleEndian.Uint32(ev[4:]), binary.LittleEndian.Uint64(ev[8:]); event != evFault || m.pc() != codeVA+12 || access != accessWrite || addr != va+8 {
 			t.Fatalf("%s: event %d at %#x, access %d at %#x", name, event, m.pc(), access, addr)
 		}
@@ -298,7 +298,7 @@ func TestWriteFault(t *testing.T) {
 		table := m.pteAt(va)
 		binary.LittleEndian.PutUint64(m.ram[table:], binary.LittleEndian.Uint64(m.ram[table:])|pteW|pteD)
 		m.e.Flush(va, va+0x1000)
-		if _, event := m.e.Run(testCPU, testRegs, true); event != evSyscall {
+		if _, event := m.e.Run(testCPU, testRegs, true); event != EvSyscall {
 			t.Fatalf("%s: event %d at %#x after the page was made writable", name, event, m.pc())
 		}
 		m.want(name+": the stored value", binary.LittleEndian.Uint64(m.ram[phys+8:]), 0x77)
@@ -314,18 +314,18 @@ func TestBudget(t *testing.T) {
 		0x17fffffe} // b loop
 	for _, budget := range []uint64{4095, 4096, 5096, 7} {
 		m := newMachine(t)
-		m.e.pgd = testPGD
+		m.e.PGD = testPGD
 		at := m.phys(codeVA)
 		for i, w := range loop {
 			binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
 		}
-		binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], budget)
-		binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+		binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], budget)
+		binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], codeVA)
 		steps, event := m.e.Run(testCPU, testRegs, true)
-		left := binary.LittleEndian.Uint64(m.ram[testCPU+cpuBudget:])
-		count := binary.LittleEndian.Uint64(m.ram[testCPU+cpuICount:])
+		left := binary.LittleEndian.Uint64(m.ram[testCPU+CPUBudget:])
+		count := binary.LittleEndian.Uint64(m.ram[testCPU+CPUICount:])
 		ran := m.reg(0) + m.reg(1) + m.reg(0) // two adds and a branch each turn, the branch with the first
-		if count+left != budget || (event == evBudget && left != 0) || (event < 0 && (steps != left || steps == 0)) {
+		if count+left != budget || (event == EvBudget && left != 0) || (event < 0 && (steps != left || steps == 0)) {
 			t.Errorf("budget %d: event %d at %#x, %d left, %d counted, %d for the interpreter", budget, event, m.pc(), left, count, steps)
 		}
 		if count != ran && count != ran-1 && count != ran+1 {
@@ -338,7 +338,7 @@ func TestBudget(t *testing.T) {
 // moved on.
 func TestStraddleStructures(t *testing.T) {
 	m := newMachine(t)
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	m.mapPage(dataVA+0x1000, pteR|pteW|pteD)
 	lo, hi := m.phys(dataVA), m.phys(dataVA+0x1000)
 	for i := range 0x1000 {
@@ -362,7 +362,7 @@ func TestStraddleStructures(t *testing.T) {
 		}
 	}
 	for i := range 4 {
-		if got := m.ram[testRegs+regV+16*i:][:16]; string(got) != string(want[16*i:][:16]) {
+		if got := m.ram[testRegs+RegV+16*i:][:16]; string(got) != string(want[16*i:][:16]) {
 			t.Errorf("v%d = %x, want %x", i, got, want[16*i:][:16])
 		}
 	}
@@ -445,7 +445,7 @@ func movW11(inst uint32) []uint32 {
 
 // code writes instructions where the guest has va, as the kernel would.
 func (m *machine) code(va uint64, code ...uint32) {
-	m.e.pgd = testPGD
+	m.e.PGD = testPGD
 	at := m.phys(va)
 	for i, w := range code {
 		binary.LittleEndian.PutUint32(m.ram[at+4*uint64(i):], w)
@@ -457,12 +457,12 @@ func (m *machine) code(va uint64, code ...uint32) {
 // no reference here, so step makes it.
 func (m *machine) start(pc uint64) {
 	m.t.Helper()
-	m.e.pgd = testPGD
-	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuBudget:], 1<<20)
-	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], pc)
+	m.e.PGD = testPGD
+	binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], 1<<20)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], pc)
 	for i := 0; ; i++ {
 		_, event := m.e.Run(testCPU, testRegs, i == 0)
-		if event == evSyscall {
+		if event == EvSyscall {
 			return
 		}
 		if i == 100 || !m.step() {
@@ -481,7 +481,7 @@ func (m *machine) step() bool {
 	}
 	to := m.reg(int(inst>>5&31)) + uint64(inst>>10&0xfff)*4
 	binary.LittleEndian.PutUint32(m.ram[m.phys(to):], uint32(m.reg(int(inst&31))))
-	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], pc+4)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], pc+4)
 	return true
 }
 
@@ -644,7 +644,7 @@ func TestCacheInstructions(t *testing.T) {
 	// An address that is not mapped: the reference's fault to raise.
 	m.code(codeVA, 0xd2a02009, dcCvauX9, svc) // mov x9, #0x1000000: nothing is there
 	m.e.Flush(codeVA, codeVA+0x1000)
-	binary.LittleEndian.PutUint64(m.ram[testRegs+regPC:], codeVA)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], codeVA)
 	if _, event := m.e.Run(testCPU, testRegs, true); event >= 0 || m.pc() != codeVA+4 {
 		t.Errorf("dc cvau of an address that is not mapped: event %d at %#x", event, m.pc())
 	}

@@ -7,7 +7,7 @@ import (
 // The instructions of AVX and AVX2 that the interpreter runs, decoded by
 // vex.go. Most of them are an instruction of SSE on each 128-bit lane of
 // their operands, with a first source in VEX.vvvv instead of the
-// destination: vexSSE lists those, and sse runs the instruction of SSE on
+// destination: VEXSSE lists those, and sse runs the instruction of SSE on
 // each lane. What has no such instruction is here.
 //
 // A VEX instruction that writes an XMM register clears the upper half of
@@ -18,9 +18,9 @@ import (
 // ymm is a value of a VEX operand. One of 128 bits is in the low half.
 type ymm [32]byte
 
-// vectorReg is the number of the XMM or YMM register that a names, and its
+// VectorReg is the number of the XMM or YMM register that a names, and its
 // size in bytes.
-func vectorReg(a x.Arg) (n, size int, ok bool) {
+func VectorReg(a x.Arg) (n, size int, ok bool) {
 	r, isReg := a.(x.Reg)
 	switch {
 	case !isReg:
@@ -32,9 +32,9 @@ func vectorReg(a x.Arg) (n, size int, ok bool) {
 	return 0, 0, false
 }
 
-// vexEnabled reports whether the guest CPU offers the instruction's
+// VEXEnabled reports whether the guest CPU offers the instruction's
 // extension. isaClosure ensures that every VEX extension requires AVX.
-func (c *CPU) vexEnabled(i *x.Inst) bool {
+func (c *CPU) VEXEnabled(i *x.Inst) bool {
 	switch vexFeature(i) {
 	case vexAVX2:
 		return c.isa&isaAVX2 != 0
@@ -55,11 +55,11 @@ func (c *CPU) vread(a x.Arg) (v ymm, ok bool) {
 	}
 	switch t := a.(type) {
 	case x.Reg:
-		if n, size, ok := vectorReg(t); ok {
+		if n, size, ok := VectorReg(t); ok {
 			copy(v[:size], c.r.ymm[n][:size])
 			return v, true
 		}
-		if _, w, _ := regInfo(t); w != 0 {
+		if _, w, _ := RegInfo(t); w != 0 {
 			le.PutUint64(v[:], c.reg(t))
 			return v, true
 		}
@@ -91,14 +91,14 @@ func (c *CPU) vwrite(a x.Arg, v ymm) bool {
 	}
 	switch t := a.(type) {
 	case x.Reg:
-		if n, size, ok := vectorReg(t); ok {
+		if n, size, ok := VectorReg(t); ok {
 			c.r.ymm[n] = [32]byte(v)
 			if size == 16 {
 				clear(c.r.ymm[n][16:])
 			}
 			return true
 		}
-		if _, w, _ := regInfo(t); w != 0 {
+		if _, w, _ := RegInfo(t); w != 0 {
 			return c.write(t, w, le.Uint64(v[:]))
 		}
 	case x.Mem:
@@ -111,72 +111,72 @@ func (c *CPU) vwrite(a x.Arg, v ymm) bool {
 // vexSize is how many bytes the vector operand a has: a register's, or
 // what the instruction says of memory.
 func (c *CPU) vexSize(a x.Arg) int {
-	if _, size, ok := vectorReg(a); ok {
+	if _, size, ok := VectorReg(a); ok {
 		return size
 	}
 	return c.inst.MemBytes
 }
 
-// An sseForm is the instruction of SSE that a VEX instruction is on each
+// An SSEForm is the instruction of SSE that a VEX instruction is on each
 // lane. shift is how far its constant moves right for the second lane,
 // where it has a bit for each element of the whole.
-type sseForm struct {
-	op    x.Op
-	shift uint8
+type SSEForm struct {
+	Op    x.Op
+	Shift uint8
 }
 
-var vexSSE = map[x.Op]sseForm{
-	x.VPADDB: {op: x.PADDB}, x.VPADDW: {op: x.PADDW}, x.VPADDD: {op: x.PADDD}, x.VPADDQ: {op: x.PADDQ},
-	x.VPSUBB: {op: x.PSUBB}, x.VPSUBW: {op: x.PSUBW}, x.VPSUBD: {op: x.PSUBD}, x.VPSUBQ: {op: x.PSUBQ},
-	x.VPADDSB: {op: x.PADDSB}, x.VPADDSW: {op: x.PADDSW}, x.VPADDUSB: {op: x.PADDUSB}, x.VPADDUSW: {op: x.PADDUSW},
-	x.VPSUBSB: {op: x.PSUBSB}, x.VPSUBSW: {op: x.PSUBSW}, x.VPSUBUSB: {op: x.PSUBUSB}, x.VPSUBUSW: {op: x.PSUBUSW},
-	x.VPMULLW: {op: x.PMULLW}, x.VPMULHW: {op: x.PMULHW}, x.VPMULHUW: {op: x.PMULHUW}, x.VPMULUDQ: {op: x.PMULUDQ},
-	x.VPMADDWD: {op: x.PMADDWD}, x.VPSADBW: {op: x.PSADBW}, x.VPAVGB: {op: x.PAVGB}, x.VPAVGW: {op: x.PAVGW},
-	x.VPMINUB: {op: x.PMINUB}, x.VPMAXUB: {op: x.PMAXUB}, x.VPMINSW: {op: x.PMINSW}, x.VPMAXSW: {op: x.PMAXSW},
-	x.VPCMPEQB: {op: x.PCMPEQB}, x.VPCMPEQW: {op: x.PCMPEQW}, x.VPCMPEQD: {op: x.PCMPEQD},
-	x.VPCMPGTB: {op: x.PCMPGTB}, x.VPCMPGTW: {op: x.PCMPGTW}, x.VPCMPGTD: {op: x.PCMPGTD},
-	x.VPAND: {op: x.PAND}, x.VPANDN: {op: x.PANDN}, x.VPOR: {op: x.POR}, x.VPXOR: {op: x.PXOR},
-	x.VPUNPCKLBW: {op: x.PUNPCKLBW}, x.VPUNPCKLWD: {op: x.PUNPCKLWD}, x.VPUNPCKLDQ: {op: x.PUNPCKLDQ}, x.VPUNPCKLQDQ: {op: x.PUNPCKLQDQ},
-	x.VPUNPCKHBW: {op: x.PUNPCKHBW}, x.VPUNPCKHWD: {op: x.PUNPCKHWD}, x.VPUNPCKHDQ: {op: x.PUNPCKHDQ}, x.VPUNPCKHQDQ: {op: x.PUNPCKHQDQ},
-	x.VPACKSSWB: {op: x.PACKSSWB}, x.VPACKSSDW: {op: x.PACKSSDW}, x.VPACKUSWB: {op: x.PACKUSWB}, x.VPACKUSDW: {op: x.PACKUSDW},
-	x.VPSHUFD: {op: x.PSHUFD}, x.VPSHUFHW: {op: x.PSHUFHW}, x.VPSHUFLW: {op: x.PSHUFLW},
-	x.VPSLLW: {op: x.PSLLW}, x.VPSLLD: {op: x.PSLLD}, x.VPSLLQ: {op: x.PSLLQ}, x.VPSRLW: {op: x.PSRLW},
-	x.VPSRLD: {op: x.PSRLD}, x.VPSRLQ: {op: x.PSRLQ}, x.VPSRAW: {op: x.PSRAW}, x.VPSRAD: {op: x.PSRAD},
-	x.VPSLLDQ: {op: x.PSLLDQ}, x.VPSRLDQ: {op: x.PSRLDQ},
-	x.VPSHUFB: {op: x.PSHUFB}, x.VPHADDW: {op: x.PHADDW}, x.VPHADDD: {op: x.PHADDD}, x.VPHADDSW: {op: x.PHADDSW},
-	x.VPHSUBW: {op: x.PHSUBW}, x.VPHSUBD: {op: x.PHSUBD}, x.VPHSUBSW: {op: x.PHSUBSW}, x.VPMADDUBSW: {op: x.PMADDUBSW},
-	x.VPMULHRSW: {op: x.PMULHRSW}, x.VPSIGNB: {op: x.PSIGNB}, x.VPSIGNW: {op: x.PSIGNW}, x.VPSIGND: {op: x.PSIGND},
-	x.VPABSB: {op: x.PABSB}, x.VPABSW: {op: x.PABSW}, x.VPABSD: {op: x.PABSD}, x.VPALIGNR: {op: x.PALIGNR},
-	x.VPBLENDW: {op: x.PBLENDW}, x.VPBLENDVB: {op: x.PBLENDVB},
-	x.VPMINSB: {op: x.PMINSB}, x.VPMINSD: {op: x.PMINSD}, x.VPMINUW: {op: x.PMINUW}, x.VPMINUD: {op: x.PMINUD},
-	x.VPMAXSB: {op: x.PMAXSB}, x.VPMAXSD: {op: x.PMAXSD}, x.VPMAXUW: {op: x.PMAXUW}, x.VPMAXUD: {op: x.PMAXUD},
-	x.VPMULDQ: {op: x.PMULDQ}, x.VPMULLD: {op: x.PMULLD}, x.VPCMPEQQ: {op: x.PCMPEQQ}, x.VPCMPGTQ: {op: x.PCMPGTQ},
-	x.VMPSADBW: {op: x.MPSADBW, shift: 3}, x.VPHMINPOSUW: {op: x.PHMINPOSUW},
+var VEXSSE = map[x.Op]SSEForm{
+	x.VPADDB: {Op: x.PADDB}, x.VPADDW: {Op: x.PADDW}, x.VPADDD: {Op: x.PADDD}, x.VPADDQ: {Op: x.PADDQ},
+	x.VPSUBB: {Op: x.PSUBB}, x.VPSUBW: {Op: x.PSUBW}, x.VPSUBD: {Op: x.PSUBD}, x.VPSUBQ: {Op: x.PSUBQ},
+	x.VPADDSB: {Op: x.PADDSB}, x.VPADDSW: {Op: x.PADDSW}, x.VPADDUSB: {Op: x.PADDUSB}, x.VPADDUSW: {Op: x.PADDUSW},
+	x.VPSUBSB: {Op: x.PSUBSB}, x.VPSUBSW: {Op: x.PSUBSW}, x.VPSUBUSB: {Op: x.PSUBUSB}, x.VPSUBUSW: {Op: x.PSUBUSW},
+	x.VPMULLW: {Op: x.PMULLW}, x.VPMULHW: {Op: x.PMULHW}, x.VPMULHUW: {Op: x.PMULHUW}, x.VPMULUDQ: {Op: x.PMULUDQ},
+	x.VPMADDWD: {Op: x.PMADDWD}, x.VPSADBW: {Op: x.PSADBW}, x.VPAVGB: {Op: x.PAVGB}, x.VPAVGW: {Op: x.PAVGW},
+	x.VPMINUB: {Op: x.PMINUB}, x.VPMAXUB: {Op: x.PMAXUB}, x.VPMINSW: {Op: x.PMINSW}, x.VPMAXSW: {Op: x.PMAXSW},
+	x.VPCMPEQB: {Op: x.PCMPEQB}, x.VPCMPEQW: {Op: x.PCMPEQW}, x.VPCMPEQD: {Op: x.PCMPEQD},
+	x.VPCMPGTB: {Op: x.PCMPGTB}, x.VPCMPGTW: {Op: x.PCMPGTW}, x.VPCMPGTD: {Op: x.PCMPGTD},
+	x.VPAND: {Op: x.PAND}, x.VPANDN: {Op: x.PANDN}, x.VPOR: {Op: x.POR}, x.VPXOR: {Op: x.PXOR},
+	x.VPUNPCKLBW: {Op: x.PUNPCKLBW}, x.VPUNPCKLWD: {Op: x.PUNPCKLWD}, x.VPUNPCKLDQ: {Op: x.PUNPCKLDQ}, x.VPUNPCKLQDQ: {Op: x.PUNPCKLQDQ},
+	x.VPUNPCKHBW: {Op: x.PUNPCKHBW}, x.VPUNPCKHWD: {Op: x.PUNPCKHWD}, x.VPUNPCKHDQ: {Op: x.PUNPCKHDQ}, x.VPUNPCKHQDQ: {Op: x.PUNPCKHQDQ},
+	x.VPACKSSWB: {Op: x.PACKSSWB}, x.VPACKSSDW: {Op: x.PACKSSDW}, x.VPACKUSWB: {Op: x.PACKUSWB}, x.VPACKUSDW: {Op: x.PACKUSDW},
+	x.VPSHUFD: {Op: x.PSHUFD}, x.VPSHUFHW: {Op: x.PSHUFHW}, x.VPSHUFLW: {Op: x.PSHUFLW},
+	x.VPSLLW: {Op: x.PSLLW}, x.VPSLLD: {Op: x.PSLLD}, x.VPSLLQ: {Op: x.PSLLQ}, x.VPSRLW: {Op: x.PSRLW},
+	x.VPSRLD: {Op: x.PSRLD}, x.VPSRLQ: {Op: x.PSRLQ}, x.VPSRAW: {Op: x.PSRAW}, x.VPSRAD: {Op: x.PSRAD},
+	x.VPSLLDQ: {Op: x.PSLLDQ}, x.VPSRLDQ: {Op: x.PSRLDQ},
+	x.VPSHUFB: {Op: x.PSHUFB}, x.VPHADDW: {Op: x.PHADDW}, x.VPHADDD: {Op: x.PHADDD}, x.VPHADDSW: {Op: x.PHADDSW},
+	x.VPHSUBW: {Op: x.PHSUBW}, x.VPHSUBD: {Op: x.PHSUBD}, x.VPHSUBSW: {Op: x.PHSUBSW}, x.VPMADDUBSW: {Op: x.PMADDUBSW},
+	x.VPMULHRSW: {Op: x.PMULHRSW}, x.VPSIGNB: {Op: x.PSIGNB}, x.VPSIGNW: {Op: x.PSIGNW}, x.VPSIGND: {Op: x.PSIGND},
+	x.VPABSB: {Op: x.PABSB}, x.VPABSW: {Op: x.PABSW}, x.VPABSD: {Op: x.PABSD}, x.VPALIGNR: {Op: x.PALIGNR},
+	x.VPBLENDW: {Op: x.PBLENDW}, x.VPBLENDVB: {Op: x.PBLENDVB},
+	x.VPMINSB: {Op: x.PMINSB}, x.VPMINSD: {Op: x.PMINSD}, x.VPMINUW: {Op: x.PMINUW}, x.VPMINUD: {Op: x.PMINUD},
+	x.VPMAXSB: {Op: x.PMAXSB}, x.VPMAXSD: {Op: x.PMAXSD}, x.VPMAXUW: {Op: x.PMAXUW}, x.VPMAXUD: {Op: x.PMAXUD},
+	x.VPMULDQ: {Op: x.PMULDQ}, x.VPMULLD: {Op: x.PMULLD}, x.VPCMPEQQ: {Op: x.PCMPEQQ}, x.VPCMPGTQ: {Op: x.PCMPGTQ},
+	x.VMPSADBW: {Op: x.MPSADBW, Shift: 3}, x.VPHMINPOSUW: {Op: x.PHMINPOSUW},
 	// Logic, shuffles, blends and moves of floating-point data, which
 	// compute nothing.
-	x.VANDPS: {op: x.ANDPS}, x.VANDPD: {op: x.ANDPD}, x.VANDNPS: {op: x.ANDNPS}, x.VANDNPD: {op: x.ANDNPD},
-	x.VORPS: {op: x.ORPS}, x.VORPD: {op: x.ORPD}, x.VXORPS: {op: x.XORPS}, x.VXORPD: {op: x.XORPD},
-	x.VUNPCKLPS: {op: x.UNPCKLPS}, x.VUNPCKLPD: {op: x.UNPCKLPD}, x.VUNPCKHPS: {op: x.UNPCKHPS}, x.VUNPCKHPD: {op: x.UNPCKHPD},
-	x.VSHUFPS: {op: x.SHUFPS}, x.VSHUFPD: {op: x.SHUFPD, shift: 2},
-	x.VBLENDPS: {op: x.BLENDPS, shift: 4}, x.VBLENDPD: {op: x.BLENDPD, shift: 2},
-	x.VBLENDVPS: {op: x.BLENDVPS}, x.VBLENDVPD: {op: x.BLENDVPD},
-	x.VMOVSLDUP: {op: x.MOVSLDUP}, x.VMOVSHDUP: {op: x.MOVSHDUP}, x.VMOVDDUP: {op: x.MOVDDUP},
+	x.VANDPS: {Op: x.ANDPS}, x.VANDPD: {Op: x.ANDPD}, x.VANDNPS: {Op: x.ANDNPS}, x.VANDNPD: {Op: x.ANDNPD},
+	x.VORPS: {Op: x.ORPS}, x.VORPD: {Op: x.ORPD}, x.VXORPS: {Op: x.XORPS}, x.VXORPD: {Op: x.XORPD},
+	x.VUNPCKLPS: {Op: x.UNPCKLPS}, x.VUNPCKLPD: {Op: x.UNPCKLPD}, x.VUNPCKHPS: {Op: x.UNPCKHPS}, x.VUNPCKHPD: {Op: x.UNPCKHPD},
+	x.VSHUFPS: {Op: x.SHUFPS}, x.VSHUFPD: {Op: x.SHUFPD, Shift: 2},
+	x.VBLENDPS: {Op: x.BLENDPS, Shift: 4}, x.VBLENDPD: {Op: x.BLENDPD, Shift: 2},
+	x.VBLENDVPS: {Op: x.BLENDVPS}, x.VBLENDVPD: {Op: x.BLENDVPD},
+	x.VMOVSLDUP: {Op: x.MOVSLDUP}, x.VMOVSHDUP: {Op: x.MOVSHDUP}, x.VMOVDDUP: {Op: x.MOVDDUP},
 	// Floating point, as SSE computes it on each lane, and the scalar
 	// forms, whose first source gives the rest of the destination.
-	x.VADDPS: {op: x.ADDPS}, x.VADDPD: {op: x.ADDPD}, x.VSUBPS: {op: x.SUBPS}, x.VSUBPD: {op: x.SUBPD},
-	x.VMULPS: {op: x.MULPS}, x.VMULPD: {op: x.MULPD}, x.VDIVPS: {op: x.DIVPS}, x.VDIVPD: {op: x.DIVPD},
-	x.VMINPS: {op: x.MINPS}, x.VMINPD: {op: x.MINPD}, x.VMAXPS: {op: x.MAXPS}, x.VMAXPD: {op: x.MAXPD},
-	x.VSQRTPS: {op: x.SQRTPS}, x.VSQRTPD: {op: x.SQRTPD}, x.VRSQRTPS: {op: x.RSQRTPS}, x.VRCPPS: {op: x.RCPPS},
-	x.VHADDPS: {op: x.HADDPS}, x.VHADDPD: {op: x.HADDPD}, x.VHSUBPS: {op: x.HSUBPS}, x.VHSUBPD: {op: x.HSUBPD},
-	x.VADDSUBPS: {op: x.ADDSUBPS}, x.VADDSUBPD: {op: x.ADDSUBPD},
-	x.VROUNDPS: {op: x.ROUNDPS}, x.VROUNDPD: {op: x.ROUNDPD},
-	x.VCVTDQ2PS: {op: x.CVTDQ2PS}, x.VCVTPS2DQ: {op: x.CVTPS2DQ}, x.VCVTTPS2DQ: {op: x.CVTTPS2DQ},
-	x.VADDSS: {op: x.ADDSS}, x.VADDSD: {op: x.ADDSD}, x.VSUBSS: {op: x.SUBSS}, x.VSUBSD: {op: x.SUBSD},
-	x.VMULSS: {op: x.MULSS}, x.VMULSD: {op: x.MULSD}, x.VDIVSS: {op: x.DIVSS}, x.VDIVSD: {op: x.DIVSD},
-	x.VMINSS: {op: x.MINSS}, x.VMINSD: {op: x.MINSD}, x.VMAXSS: {op: x.MAXSS}, x.VMAXSD: {op: x.MAXSD},
-	x.VSQRTSS: {op: x.SQRTSS}, x.VSQRTSD: {op: x.SQRTSD}, x.VRSQRTSS: {op: x.RSQRTSS}, x.VRCPSS: {op: x.RCPSS},
-	x.VROUNDSS: {op: x.ROUNDSS}, x.VROUNDSD: {op: x.ROUNDSD}, x.VCVTSS2SD: {op: x.CVTSS2SD}, x.VCVTSD2SS: {op: x.CVTSD2SS},
-	x.VCOMISS: {op: x.COMISS}, x.VCOMISD: {op: x.COMISD}, x.VUCOMISS: {op: x.UCOMISS}, x.VUCOMISD: {op: x.UCOMISD},
+	x.VADDPS: {Op: x.ADDPS}, x.VADDPD: {Op: x.ADDPD}, x.VSUBPS: {Op: x.SUBPS}, x.VSUBPD: {Op: x.SUBPD},
+	x.VMULPS: {Op: x.MULPS}, x.VMULPD: {Op: x.MULPD}, x.VDIVPS: {Op: x.DIVPS}, x.VDIVPD: {Op: x.DIVPD},
+	x.VMINPS: {Op: x.MINPS}, x.VMINPD: {Op: x.MINPD}, x.VMAXPS: {Op: x.MAXPS}, x.VMAXPD: {Op: x.MAXPD},
+	x.VSQRTPS: {Op: x.SQRTPS}, x.VSQRTPD: {Op: x.SQRTPD}, x.VRSQRTPS: {Op: x.RSQRTPS}, x.VRCPPS: {Op: x.RCPPS},
+	x.VHADDPS: {Op: x.HADDPS}, x.VHADDPD: {Op: x.HADDPD}, x.VHSUBPS: {Op: x.HSUBPS}, x.VHSUBPD: {Op: x.HSUBPD},
+	x.VADDSUBPS: {Op: x.ADDSUBPS}, x.VADDSUBPD: {Op: x.ADDSUBPD},
+	x.VROUNDPS: {Op: x.ROUNDPS}, x.VROUNDPD: {Op: x.ROUNDPD},
+	x.VCVTDQ2PS: {Op: x.CVTDQ2PS}, x.VCVTPS2DQ: {Op: x.CVTPS2DQ}, x.VCVTTPS2DQ: {Op: x.CVTTPS2DQ},
+	x.VADDSS: {Op: x.ADDSS}, x.VADDSD: {Op: x.ADDSD}, x.VSUBSS: {Op: x.SUBSS}, x.VSUBSD: {Op: x.SUBSD},
+	x.VMULSS: {Op: x.MULSS}, x.VMULSD: {Op: x.MULSD}, x.VDIVSS: {Op: x.DIVSS}, x.VDIVSD: {Op: x.DIVSD},
+	x.VMINSS: {Op: x.MINSS}, x.VMINSD: {Op: x.MINSD}, x.VMAXSS: {Op: x.MAXSS}, x.VMAXSD: {Op: x.MAXSD},
+	x.VSQRTSS: {Op: x.SQRTSS}, x.VSQRTSD: {Op: x.SQRTSD}, x.VRSQRTSS: {Op: x.RSQRTSS}, x.VRCPSS: {Op: x.RCPSS},
+	x.VROUNDSS: {Op: x.ROUNDSS}, x.VROUNDSD: {Op: x.ROUNDSD}, x.VCVTSS2SD: {Op: x.CVTSS2SD}, x.VCVTSD2SS: {Op: x.CVTSD2SS},
+	x.VCOMISS: {Op: x.COMISS}, x.VCOMISD: {Op: x.COMISD}, x.VUCOMISS: {Op: x.UCOMISS}, x.VUCOMISD: {Op: x.UCOMISD},
 }
 
 // vexOwn is the VEX instructions that avx and avx2 run without an
@@ -203,7 +203,7 @@ var vexOwn = append([]x.Op{
 // op. What it does not run yet the guest cannot be offered, and the
 // translator does not run either.
 func vexInterpreted(op x.Op) bool {
-	if _, ok := vexSSE[op]; ok {
+	if _, ok := VEXSSE[op]; ok {
 		return true
 	}
 	return vexOwnSet[op]
@@ -265,15 +265,15 @@ func (c *CPU) sse(op x.Op, lanes int, d, s, m *ymm, imm func(lane int) x.Arg, al
 	return out, true
 }
 
-// vexLanes runs an instruction of vexSSE. Its operands are a destination
+// vexLanes runs an instruction of VEXSSE. Its operands are a destination
 // and a first and second source (V H W), or a destination and a source
 // (V W), each with a constant or a register in place of one (L) after
 // them, or, for a shift by a constant, a destination and the register
 // that it shifts (H U I).
-func (c *CPU) vexLanes(f sseForm) bool {
+func (c *CPU) vexLanes(f SSEForm) bool {
 	i := c.inst
 	a := i.Args
-	_, size, _ := vectorReg(a[0])
+	_, size, _ := VectorReg(a[0])
 	lanes := size / 16
 	var d, s, m ymm
 	var mask *ymm
@@ -281,7 +281,7 @@ func (c *CPU) vexLanes(f sseForm) bool {
 	last := a[2]
 	_, constant := a[2].(x.Imm)
 	shift, compare := false, false
-	switch f.op {
+	switch f.Op {
 	case x.PSLLW, x.PSLLD, x.PSLLQ, x.PSRLW, x.PSRLD, x.PSRLQ, x.PSRAW, x.PSRAD, x.PSLLDQ, x.PSRLDQ:
 		shift = true
 	case x.COMISS, x.COMISD, x.UCOMISS, x.UCOMISD:
@@ -316,14 +316,14 @@ func (c *CPU) vexLanes(f sseForm) bool {
 	var imm func(int) x.Arg
 	switch t := last.(type) {
 	case x.Imm:
-		imm = func(lane int) x.Arg { return x.Imm(byte(t) >> (uint(f.shift) * uint(lane))) }
+		imm = func(lane int) x.Arg { return x.Imm(byte(t) >> (uint(f.Shift) * uint(lane))) }
 	case x.Reg:
 		if m, ok = c.vread(t); !ok {
 			return false
 		}
 		mask = &m
 	}
-	out, ok := c.sse(f.op, lanes, &d, &s, mask, imm, shift && constant)
+	out, ok := c.sse(f.Op, lanes, &d, &s, mask, imm, shift && constant)
 	if !ok || compare {
 		return ok || c.event != running
 	}
@@ -333,11 +333,11 @@ func (c *CPU) vexLanes(f sseForm) bool {
 // avx runs a VEX instruction, or reports that it has none such.
 func (c *CPU) avx() bool {
 	i := c.inst
-	if !c.vexEnabled(i) || c.r.xcr0&6 != 6 {
+	if !c.VEXEnabled(i) || c.r.xcr0&6 != 6 {
 		return false
 	}
 	a, b, d := i.Args[0], i.Args[1], i.Args[2]
-	if f, ok := vexSSE[i.Op]; ok {
+	if f, ok := VEXSSE[i.Op]; ok {
 		return c.vexLanes(f)
 	}
 	switch i.Op {
@@ -388,7 +388,7 @@ func (c *CPU) avx() bool {
 			return false
 		}
 		clear(v[n:])
-		if _, vec, _ := vectorReg(a); vec == 0 {
+		if _, vec, _ := VectorReg(a); vec == 0 {
 			if _, mem := a.(x.Mem); !mem {
 				return c.write(a, n, le.Uint64(v[:]))
 			}
@@ -472,7 +472,7 @@ func (c *CPU) avx() bool {
 			and |= l[j] & r[j] & bit
 			andn |= ^l[j] & r[j] & bit
 		}
-		c.r.flags = c.r.flags&^arithmeticFlags | flag(and == 0, zf) | flag(andn == 0, cf)
+		c.r.flags = c.r.flags&^ArithmeticFlags | flag(and == 0, ZF) | flag(andn == 0, CF)
 	case x.VPMOVSXBW, x.VPMOVSXBD, x.VPMOVSXBQ, x.VPMOVSXWD, x.VPMOVSXWQ, x.VPMOVSXDQ,
 		x.VPMOVZXBW, x.VPMOVZXBD, x.VPMOVZXBQ, x.VPMOVZXWD, x.VPMOVZXWQ, x.VPMOVZXDQ:
 		return c.vexWiden()
@@ -513,7 +513,7 @@ func (c *CPU) avx() bool {
 	case x.VCVTPH2PS, x.VCVTPS2PH:
 		return c.vexHalf()
 	default:
-		if _, ok := fmaShapes[i.Op]; ok {
+		if _, ok := FMAShapes[i.Op]; ok {
 			return c.fma()
 		}
 		return c.avx2()
@@ -582,7 +582,7 @@ func (c *CPU) vexWiden() bool {
 		sign = false
 	}
 	var out ymm
-	_, size, _ := vectorReg(i.Args[0])
+	_, size, _ := VectorReg(i.Args[0])
 	for j := 0; j < size/to; j++ {
 		v := lane(s[j*from:], from)
 		if sign {
