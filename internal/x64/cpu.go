@@ -1,4 +1,9 @@
-// Package x64 executes 64-bit user instructions against the Wasm Linux MMU.
+// Package x64 runs x86-64 Linux user code against the kernel's page tables:
+// an interpreter of every x86-64-v3 instruction (CPU), and on arm64 and
+// amd64 hosts an engine that translates blocks to the host's code
+// (engine*.go, translate_*.go) and leaves the rest to the interpreter. The
+// translator to WebAssembly is the package wasm below this one: what it
+// shares with the interpreter is exported for it.
 package x64
 
 import (

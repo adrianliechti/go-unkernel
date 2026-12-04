@@ -13,7 +13,7 @@ import (
 
 // xmm returns the vector register of an XMM operand. The guest's are X0
 // to X15; X24 to X31 are the scratch vectors of VEX instructions
-// (vex_arm64.go), which run the translations here on them.
+// (translate_vex_arm64.go), which run the translations here on them.
 func xmm(a x.Arg) (uint32, bool) {
 	r, ok := a.(x.Reg)
 	if !ok || r < x.X0 || r > x.X15 && (r < x.X24 || r > x.X31) {

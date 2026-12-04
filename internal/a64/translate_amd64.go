@@ -448,7 +448,7 @@ func (t *translator) mem(inst uint32, m memOp) bool {
 
 // atomic translates the exclusive and ordered loads and stores, compare and
 // swap, and the atomic memory operations, for the one CPU that runs at a
-// time: see atomic_arm64.go for why plain accesses do.
+// time: see translate_atomic_arm64.go for why plain accesses do.
 func (t *translator) atomic(inst uint32) bool {
 	m, ok := access(inst)
 	if !ok {

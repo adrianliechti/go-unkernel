@@ -28,7 +28,7 @@ const (
 	kDiv
 	kRep
 	kVex   // general registers in three places, behind a VEX prefix
-	kAVX   // an instruction of AVX or AVX2 (avx_amd64.go)
+	kAVX   // an instruction of AVX or AVX2 (translate_avx_amd64.go)
 	kTouch // reaches for memory and does nothing with it
 	kMXCSR // loads the control and status of SSE
 	kFCW   // stores or loads the control word of x87, which the state has

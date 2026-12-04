@@ -14,7 +14,7 @@ import (
 // loaded from the frame and that of its result stored there; one of 128
 // bits clears the upper half of its destination in the frame. Most of them
 // are an instruction of SSE on each half, and the translation of that
-// instruction (vector_arm64.go) is what each half runs, on scratch
+// instruction (translate_vector_arm64.go) is what each half runs, on scratch
 // registers: what an instruction writes is written when all of it is
 // computed, so that an instruction that starts again on the interpreter
 // finds its operands as they were.
@@ -167,7 +167,7 @@ var vexOwnArm64 = func() map[x.Op]bool {
 	return m
 }()
 
-// sseArm64 reports whether vector_arm64.go may have a translation of the
+// sseArm64 reports whether translate_vector_arm64.go may have a translation of the
 // instruction of SSE op on registers.
 func sseArm64(op x.Op) bool {
 	if _, ok := packedOps[op]; ok {

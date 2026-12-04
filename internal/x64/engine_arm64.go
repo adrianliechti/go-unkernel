@@ -56,7 +56,7 @@ const (
 	// bytes less the guest's. Translated code has group 0's in hG.
 	slotGroup
 	slotDivFlags = slotGroup + groupSlots // the flags while divide128 runs
-	// From slotStrConst (pcmpstr_arm64.go) on: constants of the packed
+	// From slotStrConst (translate_pcmpstr_arm64.go) on: constants of the packed
 	// string comparisons.
 	nSlots = 32
 
