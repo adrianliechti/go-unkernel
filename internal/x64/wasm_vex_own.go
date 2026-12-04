@@ -5,10 +5,265 @@ import (
 	x "golang.org/x/arch/x86/x86asm"
 )
 
-// The rest of the VEX instructions that the translator to WebAssembly
-// takes: conversions, inserts and extracts of elements, which run SSE's on
-// a lane; and moves of halves, widenings, permutes, shifts by a count for
-// each element, VTESTPS and VTESTPD, of their own.
+// The VEX instructions that are no instruction of SSE on each lane:
+// broadcasts, inserts, extracts and permutes across lanes, masks and tests,
+// conversions and the inserts and extracts of elements, which run SSE's on
+// a lane; moves of halves, widenings and shifts by a count for each
+// element.
+
+// vexOwn translates the VEX instructions of their own that it takes.
+func (t *xwtr) vexOwn() bool {
+	c := &t.c
+	i := &t.inst
+	a, b, d := i.Args[0], i.Args[1], i.Args[2]
+	imm := 0
+	for _, arg := range i.Args[1:] {
+		if v, ok := arg.(x.Imm); ok {
+			imm = int(byte(v))
+		}
+	}
+	_, size, _ := vectorReg(a)
+	zero := func() { c.V128Const([16]byte{}) }
+	switch i.Op {
+	case x.VLDMXCSR, x.VSTMXCSR:
+		return t.mxcsr()
+	case x.VZEROALL:
+		for n := range 16 {
+			for k := uint32(0); k < 32; k += 16 {
+				c.LocalGet(xlRegs)
+				zero()
+				c.V128Store(0, ymmOff(n)+k)
+			}
+		}
+		return true
+	case x.VMOVSS, x.VMOVSD:
+		n := 4
+		if i.Op == x.VMOVSD {
+			n = 8
+		}
+		if d == nil {
+			src, _, ok := t.vexOperand(b)
+			if !ok {
+				return false
+			}
+			lo := t.v128Local(src[0])
+			if _, mem := b.(x.Mem); !mem {
+				var keep [16]byte
+				for k := range n {
+					keep[k] = 0xff
+				}
+				c.LocalGet(lo)
+				c.V128Const(keep)
+				c.SIMD(w.V128And)
+				c.LocalSet(lo)
+			}
+			hi := t.v128Local(zero)
+			return t.vexWrite(a, lo, hi)
+		}
+		hv, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		lv, _, ok := t.vexOperand(d)
+		if !ok {
+			return false
+		}
+		var lanes [16]byte
+		for k := range lanes {
+			lanes[k] = byte(k)
+			if k < n {
+				lanes[k] = byte(16 + k)
+			}
+		}
+		lo := t.v128Local(func() { hv[0](); lv[0](); c.Shuffle(lanes) })
+		return t.vexWrite(a, lo, lo)
+	case x.VMOVD, x.VMOVQ:
+		n := 4
+		if i.Op == x.VMOVQ {
+			n = 8
+		}
+		var value func()
+		if _, _, isV := vectorReg(b); isV || isMem(b) {
+			src, _, ok := t.vexOperand(b)
+			if !ok {
+				return false
+			}
+			l := t.v128Local(src[0])
+			value = func() { c.LocalGet(l); c.SIMDLane(sI64Extract, 0) }
+		} else if r, isReg := b.(x.Reg); isReg {
+			if _, rn, _ := regInfo(r); rn != n {
+				return false
+			}
+			value = func() { t.readReg(r) }
+		} else {
+			return false
+		}
+		v := t.local(w.I64)
+		value()
+		if n == 4 {
+			t.mask(4)
+		}
+		c.LocalSet(v)
+		if r, isReg := a.(x.Reg); isReg {
+			if _, _, isV := vectorReg(r); !isV {
+				return t.writeReg(r, func() { c.LocalGet(v) })
+			}
+		}
+		lo := t.v128Local(func() { zero(); c.LocalGet(v); c.SIMDLane(sI64Replace, 0) })
+		return t.vexWrite(a, lo, lo)
+	case x.VPBROADCASTB, x.VPBROADCASTW, x.VPBROADCASTD, x.VPBROADCASTQ, x.VBROADCASTSS, x.VBROADCASTSD,
+		x.VBROADCASTF128, x.VBROADCASTI128:
+		n := map[x.Op]int{x.VBROADCASTSS: 4, x.VBROADCASTSD: 8, x.VPBROADCASTB: 1, x.VPBROADCASTW: 2,
+			x.VPBROADCASTD: 4, x.VPBROADCASTQ: 8, x.VBROADCASTF128: 16, x.VBROADCASTI128: 16}[i.Op]
+		src, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		var lanes [16]byte
+		for k := range lanes {
+			lanes[k] = byte(k % n)
+		}
+		l := t.v128Local(func() { src[0](); src[0](); c.Shuffle(lanes) })
+		return t.vexWrite(a, l, l)
+	case x.VINSERTF128, x.VINSERTI128:
+		h, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		s, _, ok := t.vexOperand(d)
+		if !ok {
+			return false
+		}
+		out := [2]uint32{t.v128Local(h[0]), t.v128Local(h[1])}
+		out[imm&1] = t.v128Local(s[0])
+		return t.vexWrite(a, out[0], out[1])
+	case x.VEXTRACTF128, x.VEXTRACTI128:
+		s, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		l := t.v128Local(s[imm&1])
+		hi := t.v128Local(zero)
+		return t.vexWrite(a, l, hi)
+	case x.VPERM2F128, x.VPERM2I128:
+		h, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		s, _, ok := t.vexOperand(d)
+		if !ok {
+			return false
+		}
+		from := [4]uint32{t.v128Local(h[0]), t.v128Local(h[1]), t.v128Local(s[0]), t.v128Local(s[1])}
+		var out [2]uint32
+		for half := range 2 {
+			sel := imm >> (4 * half)
+			if sel&8 != 0 {
+				out[half] = t.v128Local(zero)
+			} else {
+				out[half] = from[sel&3]
+			}
+		}
+		return t.vexWrite(a, out[0], out[1])
+	case x.VPERMQ, x.VPERMPD:
+		s, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		lo, hi := t.v128Local(s[0]), t.v128Local(s[1])
+		var out [2]uint32
+		for half := range 2 {
+			var lanes [16]byte
+			for j := range 2 {
+				q := imm >> (2 * (2*half + j)) & 3
+				for k := range 8 {
+					lanes[8*j+k] = byte(8*q + k)
+				}
+			}
+			out[half] = t.v128Local(func() { c.LocalGet(lo); c.LocalGet(hi); c.Shuffle(lanes) })
+		}
+		return t.vexWrite(a, out[0], out[1])
+	case x.VPBLENDD:
+		h, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		s, _, ok := t.vexOperand(d)
+		if !ok {
+			return false
+		}
+		var out [2]uint32
+		for half := range 2 {
+			var lanes [16]byte
+			for j := range 4 {
+				from := 4 * j
+				if imm>>(4*half+j)&1 != 0 {
+					from += 16
+				}
+				for k := range 4 {
+					lanes[4*j+k] = byte(from + k)
+				}
+			}
+			out[half] = t.v128Local(func() { h[half](); s[half](); c.Shuffle(lanes) })
+		}
+		return t.vexWrite(a, out[0], out[1])
+	case x.VPMOVMSKB, x.VMOVMSKPS, x.VMOVMSKPD:
+		r, isReg := a.(x.Reg)
+		s, ssize, ok := t.vexOperand(b)
+		if !isReg || !ok {
+			return false
+		}
+		mask := map[x.Op]uint32{x.VPMOVMSKB: 0x64, x.VMOVMSKPS: 0xa4, x.VMOVMSKPD: 0xc4}[i.Op]
+		per := map[x.Op]int{x.VPMOVMSKB: 16, x.VMOVMSKPS: 4, x.VMOVMSKPD: 2}[i.Op]
+		return t.writeReg(r, func() {
+			s[0]()
+			c.SIMD(mask)
+			if ssize == 32 {
+				s[1]()
+				c.SIMD(mask)
+				c.I32Const(int32(per))
+				c.Op(w.I32Shl, w.I32Or)
+			}
+			c.Op(w.I64ExtendI32U)
+		})
+	case x.VPTEST:
+		l, _, ok := t.vexOperand(a)
+		if !ok {
+			return false
+		}
+		r, _, ok := t.vexOperand(b)
+		if !ok {
+			return false
+		}
+		halves := size / 16
+		t.setFlagsTo(^xArith, func() {
+			for k := range halves {
+				l[k]()
+				r[k]()
+				c.SIMD(w.V128And)
+				if k > 0 {
+					c.SIMD(w.V128Or)
+				}
+			}
+			c.SIMD(sAnyTrue)
+			c.Op(w.I32Eqz, w.I64ExtendI32U)
+			c.I64Const(6)
+			c.Op(w.I64Shl)
+			for k := range halves {
+				r[k]()
+				l[k]()
+				c.SIMD(w.V128AndNot)
+				if k > 0 {
+					c.SIMD(w.V128Or)
+				}
+			}
+			c.SIMD(sAnyTrue)
+			c.Op(w.I32Eqz, w.I64ExtendI32U, w.I64Or)
+		})
+		return true
+	}
+	return false
+}
 
 var vexOther = map[x.Op]bool{
 	x.VCVTPS2PD: true, x.VCVTDQ2PD: true, x.VCVTPD2PS: true, x.VCVTPD2DQ: true, x.VCVTTPD2DQ: true,

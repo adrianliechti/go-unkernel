@@ -238,6 +238,9 @@ func (c *Code) Truncate(n, depth int) { c.b, c.depth = c.b[:n], depth }
 // Len is how many bytes the code has.
 func (c *Code) Len() int { return len(c.b) }
 
+// Bytes is the code so far, which the next instruction may change.
+func (c *Code) Bytes() []byte { return c.b }
+
 // Append appends the code of o.
 func (c *Code) Append(o *Code) { c.b = append(c.b, o.b...) }
 

@@ -87,3 +87,49 @@ func TestWasmTakesOnlyLegal(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkWasmTranslate translates a block of integer instructions, one
+// with a load and a store, and one of floating point and AdvSIMD.
+func BenchmarkWasmTranslate(b *testing.B) {
+	for _, c := range []struct {
+		name  string
+		words []uint32
+	}{
+		{"integer", []uint32{
+			0xaa0103e2, // mov x2, x1
+			0x9b017c42, // mul x2, x2, x1
+			0x8b020000, // add x0, x0, x2
+			0x91000421, // add x1, x1, #1
+			0xeb07003f, // cmp x1, x7
+			0xf9000660, // str x0, [x19, #8]
+			0xf9400a61, // ldr x1, [x19, #16]
+			0x91000400, // add x0, x0, #1
+			0xca020042, // eor x2, x2, x2
+			0xd65f03c0, // ret
+		}},
+		{"simd", []uint32{
+			0x4e21d400, // fadd v0.4s, v0.4s, v1.4s
+			0x6e63dc42, // fmul v2.2d, v2.2d, v3.2d
+			0x4e010000, // tbl v0.16b, {v0.16b}, v1.16b
+			0x4ea18400, // add v0.4s, v0.4s, v1.4s
+			0x4ea16c00, // smin v0.4s, v0.4s, v1.4s
+			0x1e22c020, // fcvt d0, s1
+			0x1e61c020, // fsqrt d0, d1
+			0x0e61b400, // sqdmulh v0.4h, v0.4h, v1.4h
+			0xd65f03c0, // ret
+		}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			page := make([]byte, 4096)
+			for i, v := range c.words {
+				le.PutUint32(page[4*i:], v)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, n, _ := translateWasm(page, 0, SupportedISA, 0); n == 0 {
+					b.Fatal("not translated")
+				}
+			}
+		})
+	}
+}

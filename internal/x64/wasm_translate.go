@@ -1,11 +1,14 @@
 package x64
 
 import (
+	"math/bits"
+	"slices"
+	"sync"
+
+	"github.com/adrianliechti/roomette/internal/wasmfp"
 	w "github.com/adrianliechti/roomette/internal/wasmgen"
 	"github.com/adrianliechti/roomette/internal/wasmjit"
 	x "golang.org/x/arch/x86/x86asm"
-	"slices"
-	"sync"
 )
 
 // The translator to WebAssembly makes a function of each block of x86-64
@@ -46,8 +49,11 @@ const xMaxBlock = 64
 type xwtr struct {
 	// lane, when not nil, has the v128 locals that are XMM0, XMM1 and
 	// XMM2 while a VEX instruction runs as one of SSE on a lane of its
-	// operands (wasm_avx.go).
+	// operands (wasm_vex.go).
 	lane *[3]uint32
+	// em emits the floating point, for all the blocks that the translator
+	// makes.
+	em *wasmfp.Emitter
 
 	c      w.Code
 	locals []byte
@@ -96,7 +102,10 @@ var xwtrs = sync.Pool{New: func() any { return new(xwtr) }}
 
 func newXwtr(cpu *CPU, page []byte, off uint64) *xwtr {
 	t := xwtrs.Get().(*xwtr)
-	*t = xwtr{c: t.c, locals: t.locals[:0], at: t.at[:0], refunds: t.refunds[:0], nAt: t.nAt[:0], cpu: cpu, page: page, off: off}
+	*t = xwtr{c: t.c, locals: t.locals[:0], at: t.at[:0], refunds: t.refunds[:0], nAt: t.nAt[:0], cpu: cpu, page: page, off: off, em: t.em}
+	if t.em == nil {
+		t.em = &wasmfp.Emitter{C: &t.c, Temp: t.local, Bail: t.bail, Inexact: t.precision, Denormal: true}
+	}
 	t.c.Truncate(0, 0)
 	t.c.Grow(4096)
 	for _, l := range []*uint32{&t.fa, &t.fb, &t.fr, &t.fc, &t.fl, &t.fz, &t.va, &t.t0, &t.t1, &t.t2, &t.t3, &t.xpc, &t.xrefund} {
@@ -250,6 +259,13 @@ func (t *xwtr) next() uint64 { return t.at[t.k+1] }
 
 const xArith = cf | pf | af | zf | sf | of
 
+// xSubCond is the comparison of the operands of a subtraction that
+// condition cc is: of B, E, BE, L, LE and their negations.
+var xSubCond = [16]byte{
+	2: w.I64LtU, 3: w.I64GeU, 4: w.I64Eq, 5: w.I64Ne, 6: w.I64LeU, 7: w.I64GtU,
+	12: w.I64LtS, 13: w.I64GeS, 14: w.I64LeS, 15: w.I64GtS,
+}
+
 // bitsOf is v as an immediate of i64.const.
 func bitsOf(v uint64) int64 { return int64(v) }
 
@@ -374,13 +390,6 @@ func (t *xwtr) cond(cc uint32) {
 	case xfSub:
 		switch cc >> 1 {
 		case 1, 2, 3, 6, 7: // B, E, BE, L, LE and their negations
-			ops := map[uint32][2]byte{
-				2: {w.I64LtU, w.I64GeU}, 3: {w.I64GeU, w.I64LtU},
-				4: {w.I64Eq, w.I64Ne}, 5: {w.I64Ne, w.I64Eq},
-				6: {w.I64LeU, w.I64GtU}, 7: {w.I64GtU, w.I64LeU},
-				12: {w.I64LtS, w.I64GeS}, 13: {w.I64GeS, w.I64LtS},
-				14: {w.I64LeS, w.I64GtS}, 15: {w.I64GtS, w.I64LeS},
-			}[cc]
 			if cc>>1 >= 6 {
 				signed(t.fa)
 				signed(t.fb)
@@ -388,7 +397,7 @@ func (t *xwtr) cond(cc uint32) {
 				c.LocalGet(t.fa)
 				c.LocalGet(t.fb)
 			}
-			c.Op(ops[0])
+			c.Op(xSubCond[cc])
 			return
 		case 4: // S
 			signed(t.fr)
@@ -501,8 +510,7 @@ func (t *xwtr) flagKind() uint32 {
 	case t.fk == xfLocal:
 		return 1
 	}
-	log := map[int]uint32{1: 0, 2: 1, 4: 2, 8: 3}[t.fn]
-	return uint32(t.fk)<<2 | log
+	return uint32(t.fk)<<2 | uint32(bits.TrailingZeros(uint(t.fn)))
 }
 
 func (t *xwtr) leave(pc func(), code int32, refund func()) {
@@ -643,12 +651,30 @@ func (t *xwtr) lookup(n int, access int) {
 	t.c.LocalSet(t.h)
 }
 
+// xload and xstore are the instructions that load and store n bytes of an
+// i64.
 func xload(n int) byte {
-	return map[int]byte{1: w.I64Load8U, 2: w.I64Load16U, 4: w.I64Load32U, 8: w.I64Load}[n]
+	switch n {
+	case 1:
+		return w.I64Load8U
+	case 2:
+		return w.I64Load16U
+	case 4:
+		return w.I64Load32U
+	}
+	return w.I64Load
 }
 
 func xstore(n int) byte {
-	return map[int]byte{1: w.I64Store8, 2: w.I64Store16, 4: w.I64Store32, 8: w.I64Store}[n]
+	switch n {
+	case 1:
+		return w.I64Store8
+	case 2:
+		return w.I64Store16
+	case 4:
+		return w.I64Store32
+	}
+	return w.I64Store
 }
 
 // loadH pushes the n bytes at h.
@@ -680,12 +706,39 @@ func (t *xwtr) width(a x.Arg) int {
 	return t.inst.DataSize / 8
 }
 
-// An operand of an instruction, made ready: its value is pushed by get,
-// and set writes it (after any memory it reaches was looked up for a
-// write).
+// An operand of an instruction, made ready: get pushes its value, and set
+// writes it (after any memory it reaches was looked up for a write).
 type xopnd struct {
-	get func()
-	set func(v func())
+	t   *xwtr
+	n   int    // bytes
+	reg x.Reg  // a register, if not zero
+	imm int64  // a constant, if mem is not set
+	h   uint32 // the local of the kernel's address of memory
+	mem bool
+}
+
+func (o xopnd) get() {
+	c := &o.t.c
+	switch {
+	case o.reg != 0:
+		o.t.readReg(o.reg)
+	case o.mem:
+		c.LocalGet(o.h)
+		c.Mem(xload(o.n), 0, 0, 0)
+	default:
+		c.I64Const(o.imm)
+	}
+}
+
+func (o xopnd) set(v func()) {
+	c := &o.t.c
+	if o.reg != 0 {
+		o.t.writeReg(o.reg, v)
+		return
+	}
+	c.LocalGet(o.h)
+	v()
+	c.Mem(xstore(o.n), 0, 0, 0)
 }
 
 // operand prepares a, n bytes wide, to be read (access wasmjit.Load),
@@ -699,12 +752,12 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 		if i, rn, _ := regInfo(v); i < 0 || rn != n {
 			return o, false
 		}
-		return xopnd{get: func() { t.readReg(v) }, set: func(f func()) { t.writeReg(v, f) }}, true
+		return xopnd{t: t, n: n, reg: v}, true
 	case x.Imm:
 		if write {
 			return o, false
 		}
-		return xopnd{get: func() { c.I64Const(int64(uint64(v) & mask(n))) }}, true
+		return xopnd{t: t, n: n, imm: int64(uint64(v) & mask(n))}, true
 	case x.Mem:
 		if !t.address(v, true) {
 			return o, false
@@ -713,10 +766,7 @@ func (t *xwtr) operand(a x.Arg, n int, access int) (o xopnd, ok bool) {
 		h := t.local(w.I32)
 		c.LocalGet(t.h)
 		c.LocalSet(h)
-		return xopnd{
-			get: func() { c.LocalGet(h); c.Mem(xload(n), 0, 0, 0) },
-			set: func(f func()) { c.LocalGet(h); f(); c.Mem(xstore(n), 0, 0, 0) },
-		}, true
+		return xopnd{t: t, n: n, h: h, mem: true}, true
 	}
 	return o, false
 }
@@ -826,681 +876,48 @@ func (t *xwtr) decode(at uint64) (x.Inst, bool) {
 	return inst, true
 }
 
-// one translates the instruction t.inst.
+// one translates the instruction t.inst with the handlers of its op, in
+// their order: the first that takes it.
 func (t *xwtr) one() (ok, end bool) {
-	c := &t.c
 	i := &t.inst
-	a, b := i.Args[0], i.Args[1]
-	n := t.width(a)
-	switch op := i.Op; op {
-	case x.NOP, x.PAUSE, x.LFENCE, x.MFENCE, x.SFENCE, x.PREFETCHT0, x.PREFETCHT1, x.PREFETCHT2, x.PREFETCHNTA, x.PREFETCHW:
-		return true, false
-	case x.MOV:
-		for _, arg := range i.Args[:2] {
-			if r, ok := arg.(x.Reg); ok && (r >= x.CR0 && r <= x.TR7 || r >= x.ES && r <= x.GS) {
-				return false, false
-			}
+	for _, arg := range i.Args[:2] {
+		if r, isReg := arg.(x.Reg); isReg && r >= x.M0 && r <= x.M7 {
+			return false, false // MMX
 		}
-		src, ok := t.operand(b, n, wasmjit.Load)
-		if !ok {
-			return false, false
-		}
-		if _, mem := a.(x.Mem); mem {
-			src.get()
-			c.LocalSet(t.t0)
-			dst, ok := t.operand(a, n, wasmjit.Store)
-			if !ok {
-				return false, false
-			}
-			dst.set(func() { c.LocalGet(t.t0) })
-			return true, false
-		}
-		dst, ok := t.operand(a, n, wasmjit.Store)
-		if !ok {
-			return false, false
-		}
-		dst.set(src.get)
-		return true, false
-	case x.MOVZX, x.MOVSX, x.MOVSXD:
-		sw := t.width(b)
-		src, ok := t.operand(b, sw, wasmjit.Load)
-		if !ok {
-			return false, false
-		}
-		dst, ok := t.operand(a, n, wasmjit.Store)
-		if !ok {
-			return false, false
-		}
-		dst.set(func() {
-			src.get()
-			if op != x.MOVZX {
-				t.sext(sw)
-			}
-			t.mask(n)
-		})
-		return true, false
-	case x.LEA:
-		m, ok := b.(x.Mem)
-		if !ok || !t.address(m, false) {
-			return false, false
-		}
-		c.LocalSet(t.t0)
-		return t.writeReg(a.(x.Reg), func() { c.LocalGet(t.t0); t.mask(n) }), false
-	case x.ADD, x.SUB, x.CMP, x.AND, x.OR, x.XOR, x.TEST:
-		write := op != x.CMP && op != x.TEST
-		access := wasmjit.Load
-		if write {
-			access = wasmjit.Modify
-		}
-		dst, ok := t.operand(a, n, access)
-		if !ok {
-			return false, false
-		}
-		src, ok := t.operand(b, n, wasmjit.Load)
-		if !ok {
-			return false, false
-		}
-		dst.get()
-		c.LocalSet(t.fa)
-		src.get()
-		c.LocalSet(t.fb)
-		c.LocalGet(t.fa)
-		c.LocalGet(t.fb)
-		k := uint8(xfLogic)
-		switch op {
-		case x.ADD:
-			c.Op(w.I64Add)
-			k = xfAdd
-		case x.SUB, x.CMP:
-			c.Op(w.I64Sub)
-			k = xfSub
-		case x.AND, x.TEST:
-			c.Op(w.I64And)
-		case x.OR:
-			c.Op(w.I64Or)
-		case x.XOR:
-			c.Op(w.I64Xor)
-		}
-		t.mask(n)
-		c.LocalSet(t.fr)
-		t.setFlags(k, n)
-		if write {
-			dst.set(func() { c.LocalGet(t.fr) })
-		}
-		return true, false
-	case x.INC, x.DEC, x.NEG, x.NOT:
-		dst, ok := t.operand(a, n, wasmjit.Modify)
-		if !ok {
-			return false, false
-		}
-		if op == x.NOT {
-			dst.set(func() { dst.get(); c.I64Const(-1); c.Op(w.I64Xor); t.mask(n) })
-			return true, false
-		}
-		if op != x.NEG {
-			t.carry()
-			c.LocalSet(t.fc)
-		}
-		dst.get()
-		c.LocalSet(t.fa)
-		c.I64Const(1)
-		c.LocalSet(t.fb)
-		k := uint8(xfInc)
-		switch op {
-		case x.INC:
-			c.LocalGet(t.fa)
-			c.I64Const(1)
-			c.Op(w.I64Add)
-		case x.DEC:
-			c.LocalGet(t.fa)
-			c.I64Const(1)
-			c.Op(w.I64Sub)
-			k = xfDec
-		case x.NEG:
-			c.LocalGet(t.fa)
-			c.LocalSet(t.fb)
-			c.I64Const(0)
-			c.LocalSet(t.fa)
-			c.I64Const(0)
-			c.LocalGet(t.fb)
-			c.Op(w.I64Sub)
-			k = xfSub
-		}
-		t.mask(n)
-		c.LocalSet(t.fr)
-		t.setFlags(k, n)
-		dst.set(func() { c.LocalGet(t.fr) })
-		return true, false
-	case x.SHL, x.SHR, x.SAR:
-		if b == x.CL {
-			return t.shiftCL(op, a, n), false
-		}
-		return t.shift(op, a, b, n), false
-	case x.IMUL:
-		if i.Args[1] == nil {
-			return t.mul1(op, a, n), false
-		}
-		return t.imul(n), false
-	case x.MUL:
-		return t.mul1(op, a, n), false
-	case x.BSWAP:
-		return t.bswap(a), false
-	case x.BSF, x.BSR:
-		return t.bitScan(op, a, b, n), false
-	case x.BT, x.BTS, x.BTR, x.BTC:
-		return t.bitTest(op, a, b, n), false
-	case x.ADC, x.SBB:
-		return t.carryArith(op, a, b, n), false
-	case x.CBW, x.CWDE, x.CDQE:
-		regs := map[x.Op][2]x.Reg{x.CBW: {x.AL, x.AX}, x.CWDE: {x.AX, x.EAX}, x.CDQE: {x.EAX, x.RAX}}[op]
-		_, from, _ := regInfo(regs[0])
-		_, to, _ := regInfo(regs[1])
-		return t.writeReg(regs[1], func() { t.readReg(regs[0]); t.sext(from); t.mask(to) }), false
-	case x.CWD, x.CDQ, x.CQO:
-		regs := map[x.Op][2]x.Reg{x.CWD: {x.AX, x.DX}, x.CDQ: {x.EAX, x.EDX}, x.CQO: {x.RAX, x.RDX}}[op]
-		_, w2, _ := regInfo(regs[0])
-		return t.writeReg(regs[1], func() {
-			t.readReg(regs[0])
-			t.sext(w2)
-			c.I64Const(63)
-			c.Op(w.I64ShrS)
-			t.mask(w2)
-		}), false
-	case x.DIV, x.IDIV:
-		return t.div(op, a, n), false
-	case x.ROL, x.ROR, x.RCL, x.RCR:
-		return t.rotShift(op, a, nil, b, n), false
-	case x.SHLD, x.SHRD:
-		return t.rotShift(op, a, b, i.Args[2], n), false
-	case x.POPCNT, x.LZCNT, x.TZCNT:
-		return t.bitCount(op, a, b, n), false
-	case x.MOVBE:
-		return t.movbe(a, b, n), false
-	case x.CLC, x.STC, x.CMC, x.CLD, x.STD, x.LAHF, x.SAHF:
-		return t.flagOp(op), false
-	case opANDN, opBEXTR, opBLSI, opBLSMSK, opBLSR, opBZHI, opMULX, opPDEP, opPEXT, opRORX, opSARX, opSHLX, opSHRX:
-		return t.bmi(op), false
-	case x.CRC32:
-		return t.crc32(a, b), false
-	case x.CMPXCHG16B:
-		return t.cmpxchg16b(a), false
-	case x.CMPXCHG8B:
-		return t.cmpxchg8b(a), false
-	case x.LDMXCSR, x.STMXCSR:
-		return t.mxcsr(op, a), false
-	case x.PUSHFQ, x.POPFQ:
-		return t.pushPopFlags(op), false
-	case x.STOSB, x.STOSW, x.STOSD, x.STOSQ, x.MOVSB, x.MOVSW, x.MOVSD, x.MOVSQ, x.LODSB, x.LODSW, x.LODSD, x.LODSQ,
-		x.SCASB, x.SCASW, x.SCASD, x.SCASQ, x.CMPSB, x.CMPSW, x.CMPSD, x.CMPSQ:
-		return t.stringOp(op), false
-	case x.XADD:
-		return t.xadd(a, b, n), false
-	case x.CMPXCHG:
-		return t.cmpxchg(a, b, n), false
-	case x.XCHG:
-		ra, oka := a.(x.Reg)
-		rb, okb := b.(x.Reg)
-		if oka != okb {
-			return t.xchgMem(a, b, n), false
-		}
-		if !oka || !okb {
-			return false, false
-		}
-		if !t.readReg(ra) {
-			return false, false
-		}
-		c.LocalSet(t.t0)
-		if !t.readReg(rb) {
-			return false, false
-		}
-		c.LocalSet(t.t1)
-		t.writeReg(ra, func() { c.LocalGet(t.t1) })
-		t.writeReg(rb, func() { c.LocalGet(t.t0) })
-		return true, false
-	case x.PUSH:
-		if stackWidth(i) != 8 {
-			return false, false
-		}
-		var src xopnd
-		switch b := a.(type) {
-		case x.Reg, x.Imm:
-			src, ok = t.operand(b, 8, wasmjit.Load)
-			if !ok {
-				return false, false
-			}
-		default:
-			return false, false
-		}
-		src.get()
-		c.LocalSet(t.t0)
-		t.get(4)
-		c.I64Const(8)
-		c.Op(w.I64Sub)
-		c.LocalTee(t.t1)
-		t.lookup(8, wasmjit.Store)
-		t.storeH(8, func() { c.LocalGet(t.t0) })
-		c.LocalGet(t.t1)
-		t.set(4)
-		return true, false
-	case x.POP:
-		r, isReg := a.(x.Reg)
-		if !isReg || stackWidth(i) != 8 {
-			return false, false
-		}
-		if _, rn, _ := regInfo(r); rn != 8 {
-			return false, false
-		}
-		t.get(4)
-		t.lookup(8, wasmjit.Load)
-		t.loadH(8)
-		c.LocalSet(t.t0)
-		t.get(4)
-		c.I64Const(8)
-		c.Op(w.I64Add)
-		t.set(4)
-		t.writeReg(r, func() { c.LocalGet(t.t0) })
-		return true, false
-	case x.LEAVE:
-		if stackWidth(i) != 8 {
-			return false, false
-		}
-		t.get(5)
-		c.LocalTee(t.t1)
-		t.lookup(8, wasmjit.Load)
-		t.loadH(8)
-		c.LocalSet(t.t0)
-		c.LocalGet(t.t1)
-		c.I64Const(8)
-		c.Op(w.I64Add)
-		t.set(4)
-		c.LocalGet(t.t0)
-		t.set(5)
-		return true, false
-	case x.CALL:
-		// The target first, then the return address on the stack.
-		if !t.branchTarget(a) {
-			return false, false
-		}
-		c.LocalSet(t.t0)
-		t.get(4)
-		c.I64Const(8)
-		c.Op(w.I64Sub)
-		c.LocalTee(t.t1)
-		t.lookup(8, wasmjit.Store)
-		t.storeH(8, func() { t.pushPC(t.next()) })
-		c.LocalGet(t.t1)
-		t.set(4)
-		t.target(t.next())
-		t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
-		return true, true
-	case x.RET:
-		t.get(4)
-		c.LocalTee(t.t1)
-		t.lookup(8, wasmjit.Load)
-		t.loadH(8)
-		c.LocalSet(t.t0)
-		c.LocalGet(t.t1)
-		var pop int64
-		if imm, ok := a.(x.Imm); ok {
-			pop = int64(uint64(imm) & 0xffff)
-		}
-		c.I64Const(8 + pop)
-		c.Op(w.I64Add)
-		t.set(4)
-		t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
-		return true, true
-	case x.JMP:
-		if rel, ok := a.(x.Rel); ok {
-			to := int64(t.next()) + int64(rel)
-			if t.again(to) {
-				return true, true
-			}
-			// Ahead in the page: the block goes on there.
-			if wasmFollow && to > int64(t.at[t.k]) && to < 4096 && t.k+1 < xMaxBlock {
-				t.follow = to
-				return true, false
-			}
-		}
-		if !t.branchTarget(a) {
-			return false, false
-		}
-		c.LocalSet(t.t0)
-		t.exitEnd(func() { c.LocalGet(t.t0) }, wasmjit.ResultContinue)
-		return true, true
-	case x.SYSCALL:
-		t.materialize()
-		t.pushPC(t.next())
-		t.set(1)
-		c.LocalGet(xlRegs)
-		c.Mem(w.I64Load, 0, 3, xrFlags)
-		c.I64Const(bitsOf(^xArith))
-		c.Op(w.I64And)
-		c.LocalGet(t.fl)
-		c.Op(w.I64Or)
-		t.set(11)
-		next := t.next()
-		t.target(next)
-		t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultSyscall)
-		return true, true
 	}
-	if t.sse() || t.avx() || t.try(t.vex) {
-		return true, false
-	}
-	switch op := i.Op; {
-	case op >= x.CMOVA && op <= x.CMOVS:
-		cc, _ := ccOf(op)
-		src, ok := t.operand(b, n, wasmjit.Load)
-		if !ok {
-			return false, false
+	return t.dispatch()
+}
+
+// dispatch has the handlers of t.inst's op translate it, in their order:
+// the first that takes it. What the last began of one that it does not
+// take is for the caller to forget.
+func (t *xwtr) dispatch() (ok, end bool) {
+	hs := xHandlers(t.inst.Op)
+	for k, h := range hs {
+		if k+1 == len(hs) {
+			return h(t)
 		}
-		r, isReg := a.(x.Reg)
-		if !isReg {
-			return false, false
+		s := t.save()
+		if ok, end = h(t); ok {
+			return ok, end
 		}
-		src.get()
-		c.LocalSet(t.t0)
-		return t.writeReg(r, func() {
-			c.LocalGet(t.t0)
-			t.readReg(r)
-			t.cond(cc)
-			c.Select()
-		}), false
-	case op >= x.SETA && op <= x.SETS:
-		cc, _ := ccOf(op)
-		dst, ok := t.operand(a, 1, wasmjit.Store)
-		if !ok {
-			return false, false
-		}
-		dst.set(func() { t.cond(cc); c.Op(w.I64ExtendI32U) })
-		return true, false
-	case op == x.LOOP || op == x.LOOPE || op == x.LOOPNE || op == x.JRCXZ || op == x.JECXZ ||
-		op >= x.JA && op <= x.JS:
-		rel, ok := a.(x.Rel)
-		if !ok {
-			return false, false
-		}
-		to := int64(t.next()) + int64(rel)
-		switch op {
-		case x.LOOP, x.LOOPE, x.LOOPNE, x.JRCXZ, x.JECXZ:
-			// RCX, or ECX, counted down by LOOP, and whether it is zero.
-			r := x.RCX
-			if i.AddrSize == 32 {
-				r = x.ECX
-			}
-			loop := op != x.JRCXZ && op != x.JECXZ
-			t.readReg(r)
-			if loop {
-				c.I64Const(1)
-				c.Op(w.I64Sub)
-				c.LocalSet(t.t0)
-				t.writeReg(r, func() { c.LocalGet(t.t0) })
-				t.readReg(r)
-			}
-			c.Op(w.I64Eqz)
-			if loop {
-				c.Op(w.I32Eqz)
-			}
-			switch op {
-			case x.LOOPE, x.LOOPNE:
-				cc, _ := ccOf(map[x.Op]x.Op{x.LOOPE: x.JE, x.LOOPNE: x.JNE}[op])
-				t.cond(cc)
-				c.Op(w.I32And)
-			}
-		default:
-			cc, _ := ccOf(op)
-			t.cond(cc)
-		}
-		c.If(w.Void)
-		if !t.again(to) {
-			t.exit(t.k+1, func() { t.pushPC(uint64(to)) }, wasmjit.ResultContinue)
-		}
-		c.End()
-		if to >= 0 {
-			t.target(uint64(to))
-		}
-		if to == int64(t.off) {
-			// A branch back to the start ends the block, which is then a
-			// loop of WebAssembly.
-			next := t.next()
-			t.exitEnd(func() { t.pushPC(next) }, wasmjit.ResultContinue)
-			t.target(next)
-			return true, true
-		}
-		return true, false
+		t.restore(s)
 	}
 	return false, false
 }
 
-// branchTarget pushes where a jump or call to a goes.
-func (t *xwtr) branchTarget(a x.Arg) bool {
-	switch v := a.(type) {
-	case x.Rel:
-		to := int64(t.next()) + int64(v)
-		t.pushPC(uint64(to))
-		if to >= 0 {
-			t.target(uint64(to))
-		}
-		return true
-	case x.Reg:
-		if _, n, _ := regInfo(v); n != 8 {
-			return false
-		}
-		return t.readReg(v)
-	case x.Mem:
-		if !t.address(v, true) {
-			return false
-		}
-		t.lookup(8, wasmjit.Load)
-		t.loadH(8)
-		return true
-	}
-	return false
+// sse translates t.inst, an instruction of SSE on a lane of a VEX one's
+// operands (wasm_vex.go).
+func (t *xwtr) sse() bool {
+	ok, _ := t.dispatch()
+	return ok
 }
 
-// shift translates SHL, SHR and SAR by a constant less than the operand's
-// width.
-func (t *xwtr) shift(op x.Op, a, b x.Arg, n int) bool {
-	c := &t.c
-	imm, ok := b.(x.Imm)
-	if !ok {
-		return false
-	}
-	k := int64(uint64(imm) & 31)
-	if n == 8 {
-		k = int64(uint64(imm) & 63)
-	}
-	bits := int64(8 * n)
-	if k >= bits {
-		return false
-	}
-	dst, ok := t.operand(a, n, wasmjit.Modify)
-	if !ok {
-		return false
-	}
-	if k == 0 {
-		dst.set(dst.get)
-		return true
-	}
-	t.materialize()
-	dst.get()
-	c.LocalSet(t.t0)
-	// The result in t1, the carry in t2.
-	switch op {
-	case x.SHL:
-		c.LocalGet(t.t0)
-		c.I64Const(k)
-		c.Op(w.I64Shl)
-		t.mask(n)
-		c.LocalSet(t.t1)
-		c.LocalGet(t.t0)
-		c.I64Const(bits - k)
-		c.Op(w.I64ShrU)
-	case x.SHR:
-		c.LocalGet(t.t0)
-		c.I64Const(k)
-		c.Op(w.I64ShrU)
-		c.LocalSet(t.t1)
-		c.LocalGet(t.t0)
-		c.I64Const(k - 1)
-		c.Op(w.I64ShrU)
-	case x.SAR:
-		c.LocalGet(t.t0)
-		t.sext(n)
-		c.I64Const(k)
-		c.Op(w.I64ShrS)
-		t.mask(n)
-		c.LocalSet(t.t1)
-		c.LocalGet(t.t0)
-		t.sext(n)
-		c.I64Const(k - 1)
-		c.Op(w.I64ShrS)
-	}
-	c.I64Const(1)
-	c.Op(w.I64And)
-	c.LocalSet(t.t2)
-	// The flags: CF, OF for a shift by one, SF, ZF and PF of the result,
-	// AF as it was.
-	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of | sf | zf | pf)))
-	c.Op(w.I64And)
-	c.LocalGet(t.t2)
-	c.Op(w.I64Or)
-	if k == 1 {
-		switch op {
-		case x.SHL: // the sign of the result is not the carry
-			c.LocalGet(t.t1)
-			c.I64Const(bits - 1)
-			c.Op(w.I64ShrU)
-			c.LocalGet(t.t2)
-			c.Op(w.I64Xor)
-		case x.SHR: // the sign of the operand
-			c.LocalGet(t.t0)
-			c.I64Const(bits - 1)
-			c.Op(w.I64ShrU)
-		default:
-			c.I64Const(0)
-		}
-		c.I64Const(1)
-		c.Op(w.I64And)
-		c.I64Const(11)
-		c.Op(w.I64Shl, w.I64Or)
-	}
-	// SF, ZF, PF as the logical kinds have them.
-	c.LocalGet(t.t1)
-	c.LocalSet(t.fr)
-	saved := [2]uint8{t.fk, uint8(t.fn)}
-	t.fk, t.fn = xfLogic, n
-	t.flags()
-	t.fk, t.fn = saved[0], int(saved[1])
-	c.Op(w.I64Or)
-	c.LocalSet(t.fl)
-	t.fdirty = true
-	dst.set(func() { c.LocalGet(t.t1) })
-	return true
-}
-
-// imul translates IMUL of two and three operands: only CF and OF change.
-func (t *xwtr) imul(n int) bool {
-	c := &t.c
-	args := t.inst.Args
-	if args[1] == nil {
-		return false
-	}
-	l, r := args[0], args[1]
-	if args[2] != nil {
-		l, r = args[1], args[2]
-	}
-	dst, isReg := args[0].(x.Reg)
-	if !isReg {
-		return false
-	}
-	lo, ok := t.operand(l, n, wasmjit.Load)
-	if !ok {
-		return false
-	}
-	ro, ok := t.operand(r, n, wasmjit.Load)
-	if !ok {
-		return false
-	}
-	t.materialize()
-	lo.get()
-	t.sext(n)
-	c.LocalSet(t.t0)
-	ro.get()
-	t.sext(n)
-	c.LocalSet(t.t1)
-	c.LocalGet(t.t0)
-	c.LocalGet(t.t1)
-	c.Op(w.I64Mul)
-	c.LocalSet(t.t2) // the product's low 64 bits
-	// Whether it overflows n bytes, in t3.
-	if n < 8 {
-		c.LocalGet(t.t2)
-		t.mask(n)
-		t.sext(n)
-		c.LocalGet(t.t2)
-		c.Op(w.I64Ne, w.I64ExtendI32U)
-	} else {
-		// The signed high half: of the unsigned product, less the
-		// corrections for negative operands.
-		const m = 0xffffffff
-		half := func(l uint32, hi bool) {
-			c.LocalGet(l)
-			if hi {
-				c.I64Const(32)
-				c.Op(w.I64ShrU)
-			} else {
-				c.I64Const(m)
-				c.Op(w.I64And)
-			}
-		}
-		half(t.t0, true)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		half(t.t0, false)
-		half(t.t1, false)
-		c.Op(w.I64Mul)
-		c.I64Const(32)
-		c.Op(w.I64ShrU, w.I64Add)
-		c.LocalSet(t.t3)
-		half(t.t0, false)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t3, false)
-		c.Op(w.I64Add)
-		c.LocalSet(t.fz)
-		half(t.t0, true)
-		half(t.t1, true)
-		c.Op(w.I64Mul)
-		half(t.t3, true)
-		c.Op(w.I64Add)
-		half(t.fz, true)
-		c.Op(w.I64Add)
-		c.LocalGet(t.t0)
-		c.I64Const(63)
-		c.Op(w.I64ShrS)
-		c.LocalGet(t.t1)
-		c.Op(w.I64And, w.I64Sub)
-		c.LocalGet(t.t1)
-		c.I64Const(63)
-		c.Op(w.I64ShrS)
-		c.LocalGet(t.t0)
-		c.Op(w.I64And, w.I64Sub)
-		c.LocalGet(t.t2)
-		c.I64Const(63)
-		c.Op(w.I64ShrS)
-		c.Op(w.I64Ne, w.I64ExtendI32U)
-	}
-	c.LocalSet(t.t3)
-	c.LocalGet(t.fl)
-	c.I64Const(bitsOf(^(cf | of)))
-	c.Op(w.I64And)
-	c.LocalGet(t.t3)
-	c.I64Const(int64(cf | of))
-	c.Op(w.I64Mul, w.I64Or)
-	c.LocalSet(t.fl)
-	t.fdirty = true
-	return t.writeReg(dst, func() { c.LocalGet(t.t2); t.mask(n) })
+// args are the instruction's op, its first two operands and the width of
+// the first.
+func (t *xwtr) args() (op x.Op, a, b x.Arg, n int) {
+	i := &t.inst
+	return i.Op, i.Args[0], i.Args[1], t.width(i.Args[0])
 }
 
 // translateWasm translates the block at offset off of page.
@@ -1567,3 +984,48 @@ var wasmLoops, wasmFollow = true, true
 // SetWasmOptions turns the translator's loops and its following branches
 // on or off.
 func SetWasmOptions(loops, follow bool) { wasmLoops, wasmFollow = loops, follow }
+
+// logicFlags pushes PF, ZF and SF of the value in local v, of n bytes.
+func (t *xwtr) logicFlags(v uint32, n int) {
+	saved := [3]int{int(t.fk), t.fn, 0}
+	t.c.LocalGet(v)
+	t.c.LocalSet(t.fr)
+	t.fk, t.fn = xfLogic, n
+	t.flags()
+	t.fk, t.fn = uint8(saved[0]), saved[1]
+}
+
+// newI64 is a fresh i64 local.
+func (t *xwtr) newI64() uint32 { return t.local(w.I64) }
+
+// setFlagsTo sets the arithmetic flags to (fl & keep) | the i64 that f
+// pushes.
+func (t *xwtr) setFlagsTo(keep uint64, f func()) {
+	c := &t.c
+	t.materialize()
+	c.LocalGet(t.fl)
+	c.I64Const(bitsOf(keep))
+	c.Op(w.I64And)
+	f()
+	c.Op(w.I64Or)
+	c.LocalSet(t.fl)
+	t.fdirty = true
+}
+
+// bail pops an i32 and leaves the block for the interpreter if it is not
+// zero.
+func (t *xwtr) bail() {
+	t.c.If(w.Void)
+	t.exitHere()
+	t.c.End()
+}
+
+// try runs a translation, and forgets what it began if it fails.
+func (t *xwtr) try(f func() bool) bool {
+	s := t.save()
+	if f() {
+		return true
+	}
+	t.restore(s)
+	return false
+}
