@@ -1,6 +1,9 @@
 package a64
 
-import w "github.com/adrianliechti/roomette/internal/wasmgen"
+import (
+	w "github.com/adrianliechti/roomette/internal/wasmgen"
+	"github.com/adrianliechti/roomette/internal/wasmjit"
+)
 
 // aligned leaves the block for the interpreter, which judges, if the address
 // in va is not aligned to bytes.
@@ -141,4 +144,111 @@ func (t *wtr) compareSwap(bytes int, rs, rt uint32) {
 	c.End()
 	c.LocalGet(t.t0)
 	t.sx(rs)
+}
+
+// exclusivePair translates LDXP and STXP, and their acquire and release
+// forms, of two registers of el bytes, as exclusive2 runs them.
+func (t *wtr) exclusivePair(el int, load bool, r, r2, status uint32) {
+	c := &t.c
+	total := 2 * el
+	t.aligned(total)
+	key := int64(exclKey(0, uint8(total)))
+	if total == 16 {
+		key = 4 << 60
+	}
+	setMonitor := func(v func()) {
+		c.I32Const(0)
+		v()
+		c.Mem(w.I64Store, 1, 3, wasmjit.MonitorAt)
+	}
+	none := func() { c.I64Const(-1) }
+	if load {
+		t.host(total, false)
+		c.LocalSet(t.h)
+		c.LocalGet(t.h)
+		c.Mem(loadOp(el, extZero), 0, 0, 0)
+		c.LocalSet(t.t0)
+		c.LocalGet(t.h)
+		c.Mem(loadOp(el, extZero), 0, 0, uint32(el))
+		c.LocalSet(t.t1)
+		setMonitor(func() {
+			c.LocalGet(t.va)
+			c.I64Const(key)
+			c.Op(w.I64Or)
+		})
+		c.LocalGet(t.t0)
+		t.sx(r)
+		c.LocalGet(t.t1)
+		t.sx(r2)
+		return
+	}
+	// The registers first: a register is loaded the first time it is read,
+	// which must not be on only one of the paths.
+	t.gx(r)
+	c.LocalSet(t.t0)
+	t.gx(r2)
+	c.LocalSet(t.t1)
+	c.I32Const(0)
+	c.Mem(w.I64Load, 1, 3, wasmjit.MonitorAt)
+	c.LocalGet(t.va)
+	c.I64Const(key)
+	c.Op(w.I64Or, w.I64Ne)
+	c.If(w.I64)
+	setMonitor(none)
+	c.I64Const(1)
+	c.Else()
+	t.host(total, true)
+	c.LocalSet(t.h)
+	c.LocalGet(t.h)
+	c.LocalGet(t.t0)
+	c.Mem(storeOp(el), 0, 0, 0)
+	c.LocalGet(t.h)
+	c.LocalGet(t.t1)
+	c.Mem(storeOp(el), 0, 0, uint32(el))
+	setMonitor(none)
+	c.I64Const(0)
+	c.End()
+	t.sx(status)
+}
+
+// compareSwapPair translates CASP: the pair Rs, Rs+1 against the two
+// elements of el bytes at the address in va; if they are equal, Rt, Rt+1
+// go there. Rs, Rs+1 get what was there.
+func (t *wtr) compareSwapPair(el int, rs, rt uint32) {
+	c := &t.c
+	t.aligned(2 * el)
+	vals := [4]uint32{t.t0, t.t1, t.t2, t.t3} // Rt, Rt+1, Rs, Rs+1
+	for k, reg := range [4]uint32{rt, rt + 1, rs, rs + 1} {
+		t.gx(reg)
+		c.LocalSet(vals[k])
+	}
+	t.host(2*el, true)
+	c.LocalSet(t.h)
+	old := [2]uint32{t.base, t.va} // the address is in h now
+	for k := range old {
+		c.LocalGet(t.h)
+		c.Mem(loadOp(el, extZero), 0, 0, uint32(k*el))
+		c.LocalSet(old[k])
+	}
+	for k := range old {
+		c.LocalGet(old[k])
+		c.LocalGet(vals[2+k])
+		if el < 8 {
+			c.I64Const(int64(1)<<(8*el) - 1)
+			c.Op(w.I64And)
+		}
+		c.Op(w.I64Eq)
+	}
+	c.Op(w.I32And)
+	c.If(w.Void)
+	for k := range old {
+		c.LocalGet(t.h)
+		c.LocalGet(vals[k])
+		c.Mem(storeOp(el), 0, 0, uint32(k*el))
+	}
+	c.End()
+	c.LocalGet(old[0])
+	t.sx(rs)
+	c.LocalGet(old[1])
+	t.sx(rs + 1)
 }

@@ -129,16 +129,38 @@ func (t *wtr) mixColumns(v, r uint32, coef [4]byte) {
 // elements are not interleaved (exec_mem.go's structures).
 func (t *wtr) structures(inst uint32) bool {
 	c := &t.c
-	q, load := inst>>30&1, inst>>22&1 != 0
-	rpt := map[uint32]int{7: 1, 10: 2, 6: 3, 2: 4}[inst>>12&15]
-	if rpt == 0 {
+	q, load, size := inst>>30&1, inst>>22&1 != 0, inst>>10&3
+	var rpt, selem int
+	switch inst >> 12 & 15 {
+	case 0:
+		rpt, selem = 1, 4
+	case 2:
+		rpt, selem = 4, 1
+	case 4:
+		rpt, selem = 1, 3
+	case 6:
+		rpt, selem = 3, 1
+	case 7:
+		rpt, selem = 1, 1
+	case 8:
+		rpt, selem = 1, 2
+	case 10:
+		rpt, selem = 2, 1
+	default:
+		return false
+	}
+	if size == 3 && q == 0 && selem != 1 {
 		return false
 	}
 	regBytes := 8 << q
-	total := rpt * regBytes
+	total := rpt * selem * regBytes
+	reg := func(k int) uint32 { return (rd(inst) + uint32(k)) % 32 }
+	if selem > 1 {
+		return t.structAccess(inst, total, load, func(h uint32) { t.interleaved(h, reg, selem, 1<<size, q, load) })
+	}
 	return t.structAccess(inst, total, load, func(h uint32) {
 		for r := range rpt {
-			v := vOff((rd(inst) + uint32(r)) % 32)
+			v := vOff(reg(r))
 			at := uint32(r * regBytes)
 			for half := uint32(0); half < uint32(regBytes); half += 8 {
 				if load {
@@ -162,14 +184,134 @@ func (t *wtr) structures(inst uint32) bool {
 	})
 }
 
-// structure translates LD1 and ST1 of one element, and LD1R (exec_mem.go's
-// structure), of one register.
+// interleaved moves the structures of selem elements of eb bytes between
+// memory at h and the registers reg(0) to reg(selem-1), 8<<q bytes each:
+// element e of register k is at (e*selem + k)*eb. Memory is in chunks of 16
+// bytes, the last perhaps of 8, and a register or a chunk is made of the
+// others with a shuffle of each one it takes bytes from.
+func (t *wtr) interleaved(h uint32, reg func(int) uint32, selem, eb int, q uint32, load bool) {
+	c := &t.c
+	regBytes := 8 << q
+	total := selem * regBytes
+	chunks := (total + 15) / 16
+	// gather makes from the inputs, which push, the 16 bytes whose sources
+	// src gives: an input and its byte, or -1 for a byte not wanted.
+	gather := func(ins []func(), src func(j int) (int, int)) {
+		var from [16][2]int
+		for j := range from {
+			from[j][0], from[j][1] = src(j)
+		}
+		first := true
+		for in := range ins {
+			used := false
+			for j := range from {
+				used = used || from[j][0] == in
+			}
+			if !used {
+				continue
+			}
+			var lanes [16]byte
+			if first {
+				// The first two inputs that it takes from, or one twice.
+				next := in
+				for n := in + 1; n < len(ins); n++ {
+					for j := range from {
+						if from[j][0] == n && next == in {
+							next = n
+						}
+					}
+				}
+				for j := range lanes {
+					switch from[j][0] {
+					case in:
+						lanes[j] = byte(from[j][1])
+					case next:
+						lanes[j] = byte(16 + from[j][1])
+					}
+				}
+				ins[in]()
+				ins[next]()
+				c.Shuffle(lanes)
+				first = false
+				for j := range from {
+					if from[j][0] == next {
+						from[j][0] = -2 // done
+					}
+				}
+				continue
+			}
+			for j := range lanes {
+				lanes[j] = byte(j)
+				if from[j][0] == in {
+					lanes[j] = byte(16 + from[j][1])
+				}
+			}
+			ins[in]()
+			c.Shuffle(lanes)
+		}
+		if first {
+			c.V128Const([16]byte{})
+		}
+	}
+	if load {
+		var ins []func()
+		for k := range chunks {
+			l := t.vtmp(4 + k)
+			c.LocalGet(h)
+			if 16*(k+1) <= total {
+				c.V128Load(0, uint32(16*k))
+			} else {
+				c.Mem(w.I64Load, 0, 0, uint32(16*k))
+				c.SIMD(0x12) // i64x2.splat
+			}
+			c.LocalSet(l)
+			ins = append(ins, func() { c.LocalGet(l) })
+		}
+		for k := range selem {
+			gather(ins, func(j int) (int, int) {
+				if j >= regBytes {
+					return -1, 0
+				}
+				at := (j/eb*selem+k)*eb + j%eb
+				return at / 16, at % 16
+			})
+			t.vput(reg(k), q)
+		}
+		return
+	}
+	var ins []func()
+	for k := range selem {
+		r := reg(k)
+		ins = append(ins, func() { t.vget(r) })
+	}
+	for ch := range chunks {
+		gather(ins, func(j int) (int, int) {
+			at := 16*ch + j
+			if at >= total {
+				return -1, 0
+			}
+			unit := at / eb
+			return unit % selem, unit/selem*eb + at%eb
+		})
+		l := t.vtmp(4)
+		c.LocalSet(l)
+		c.LocalGet(h)
+		c.LocalGet(l)
+		if 16*(ch+1) <= total {
+			c.V128Store(0, uint32(16*ch))
+		} else {
+			c.SIMDLane(0x1d, 0) // i64x2.extract_lane
+			c.Mem(w.I64Store, 0, 0, uint32(16*ch))
+		}
+	}
+}
+
+// structure translates LD1 to LD4 and ST1 to ST4 of one element, and LD1R
+// to LD4R (exec_mem.go's structure).
 func (t *wtr) structure(inst uint32) bool {
 	c := &t.c
 	q, load, size, sbit := inst>>30&1, inst>>22&1 != 0, inst>>10&3, inst>>12&1
-	if inst>>13&1 != 0 || inst>>21&1 != 0 {
-		return false // more than one register
-	}
+	selem := int(inst>>13&1<<1|inst>>21&1) + 1
 	scale := inst >> 14 & 3
 	var index uint32
 	replicate := false
@@ -199,25 +341,29 @@ func (t *wtr) structure(inst uint32) bool {
 		scale, replicate = size, true
 	}
 	ebytes := 1 << scale
-	v := vOff(rd(inst))
-	return t.structAccess(inst, ebytes, load, func(h uint32) {
-		switch {
-		case replicate:
-			c.LocalGet(h)
-			c.Mem(loadOp(ebytes, extZero), 0, 0, 0)
-			t.splat(scale)
-			c.LocalSet(t.t0)
-			t.putV(rd(inst), q, func() { c.LocalGet(t.t0) }, func() { c.LocalGet(t.t0) })
-		case load:
-			c.LocalGet(lRegs)
-			c.LocalGet(h)
-			c.Mem(loadOp(ebytes, extZero), 0, 0, 0)
-			c.Mem(storeOp(ebytes), 0, 0, v+index*uint32(ebytes))
-		default:
-			c.LocalGet(h)
-			c.LocalGet(lRegs)
-			c.Mem(loadOp(ebytes, extZero), 0, 0, v+index*uint32(ebytes))
-			c.Mem(storeOp(ebytes), 0, 0, 0)
+	return t.structAccess(inst, selem*ebytes, load, func(h uint32) {
+		for k := range selem {
+			r := (rd(inst) + uint32(k)) % 32
+			v := vOff(r)
+			at := uint32(k * ebytes)
+			switch {
+			case replicate:
+				c.LocalGet(h)
+				c.Mem(loadOp(ebytes, extZero), 0, 0, at)
+				t.splat(scale)
+				c.LocalSet(t.t0)
+				t.putV(r, q, func() { c.LocalGet(t.t0) }, func() { c.LocalGet(t.t0) })
+			case load:
+				c.LocalGet(lRegs)
+				c.LocalGet(h)
+				c.Mem(loadOp(ebytes, extZero), 0, 0, at)
+				c.Mem(storeOp(ebytes), 0, 0, v+index*uint32(ebytes))
+			default:
+				c.LocalGet(h)
+				c.LocalGet(lRegs)
+				c.Mem(loadOp(ebytes, extZero), 0, 0, v+index*uint32(ebytes))
+				c.Mem(storeOp(ebytes), 0, 0, at)
+			}
 		}
 	})
 }

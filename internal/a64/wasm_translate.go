@@ -98,7 +98,7 @@ type wtr struct {
 	xk     uint32
 	packed bool
 
-	vl  [4]uint32
+	vl  [8]uint32
 	il  []uint32
 	iln int
 	fl  [2][]uint32 // f32 and f64 ones, as il
@@ -1813,6 +1813,21 @@ func (t *wtr) mem(inst uint32) bool {
 		return t.structure(inst)
 	case inst&0x3f200c00 == 0x38200000:
 		return t.atomic(inst)
+	case inst&0x3f200c00 == 0x38000800 && !(inst>>22&3 == 2 && inst>>30 == 3):
+		// LDTR, STTR and their kin: at EL0, LDUR and STUR.
+		return t.mem(inst &^ (3 << 10))
+	case inst&0x3f200c00 == 0x19000000:
+		// LDAPUR and STLUR: LDUR and STUR, aligned.
+		word, ok := rcpcWord(inst)
+		if !ok || t.isa&isaLRCPC2 == 0 {
+			return false
+		}
+		t.gsp(rn(inst))
+		c.I64Const(sext(inst>>12&0x1ff, 9))
+		c.Op(w.I64Add)
+		c.LocalSet(t.va)
+		t.aligned(1 << (inst >> 30))
+		return t.mem(word)
 	}
 	m, ok := decodeMem(inst)
 	if !ok {
@@ -1952,6 +1967,21 @@ func (t *wtr) exclusive(inst uint32) bool {
 	n, r, st, r2 := rn(inst), rd(inst), rm(inst), ra(inst)
 	excl := o2 == 0 && o1 == 0
 	cas := o2 == 1 && o1 == 1 && r2 == 31 && t.isa&isaLSE != 0
+	switch {
+	case o2 == 0 && o1 == 1 && size >= 2: // LDXP, STXP and their acquire and release forms
+		t.gsp(n)
+		c.LocalSet(t.va)
+		t.exclusivePair(1<<size, load, r, r2, st)
+		return true
+	case o2 == 0 && o1 == 1: // CASP
+		if r2 != 31 || t.isa&isaLSE == 0 || st&1 != 0 || r&1 != 0 {
+			return false
+		}
+		t.gsp(n)
+		c.LocalSet(t.va)
+		t.compareSwapPair(4<<size, st, r)
+		return true
+	}
 	if !excl && !cas && !(o2 == 1 && o1 == 0 && o0 == 1 && st == 31 && r2 == 31) {
 		return false
 	}

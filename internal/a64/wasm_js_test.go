@@ -405,7 +405,25 @@ func branchWord(r *rand.Rand) uint32 {
 	return 0x14000002
 }
 
+// memWord is a load or store that the interpreter takes: with no memory to
+// reach, one it takes panics.
 func memWord(r *rand.Rand) uint32 {
+	for {
+		w := anyMemWord(r)
+		if func() (ok bool) {
+			defer func() {
+				if recover() != nil {
+					ok = true
+				}
+			}()
+			return legal(w)
+		}() {
+			return w
+		}
+	}
+}
+
+func anyMemWord(r *rand.Rand) uint32 {
 	rt := uint32(5 + r.Intn(11))
 	if r.Intn(8) == 0 {
 		rt = 31
@@ -433,20 +451,32 @@ func memWord(r *rand.Rand) uint32 {
 	}
 	switch r.Intn(6) {
 	case 4: // LD1, ST1 of one to four registers
-		q, op := uint32(r.Intn(2)), []uint32{7, 10, 6, 2}[r.Intn(4)]
+		q, op := uint32(r.Intn(2)), []uint32{7, 10, 6, 2, 0, 4, 8}[r.Intn(7)]
 		w := 0x0c000000 | q<<30 | uint32(r.Intn(2))<<22 | op<<12 | uint32(r.Intn(4))<<10 | base<<5 | uint32(r.Intn(32))
 		if r.Intn(2) == 0 {
 			w |= 1<<23 | []uint32{31, 4}[r.Intn(2)]<<16 // post-indexed
 		}
 		return w
 	case 5: // LD1, ST1 of one element; LD1R
-		w := 0x0d000000 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<22 | uint32([]int{0, 2, 4, 6}[r.Intn(4)])<<13 |
+		w := 0x0d000000 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<22 | uint32(r.Intn(2))<<21 | uint32(r.Intn(8))<<13 |
 			uint32(r.Intn(2))<<12 | uint32(r.Intn(4))<<10 | base<<5 | uint32(r.Intn(32))
 		if r.Intn(2) == 0 {
 			w |= 1<<23 | []uint32{31, 4}[r.Intn(2)]<<16
 		}
 		return w
 	case 0:
+		switch r.Intn(5) {
+		case 0: // LDTR, STTR and their kin
+			return 0x38000800 | size<<30 | opc<<22 | uint32(r.Intn(512))<<12 | base<<5 | rt
+		case 1: // LDAPUR, STLUR
+			return 0x19000000 | size<<30 | opc<<22 | uint32(r.Intn(512))<<12 | base<<5 | rt
+		case 2: // LDXP, STXP and their acquire and release forms
+			return 0x88200000 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<22 | uint32(5+r.Intn(11))<<16 |
+				uint32(r.Intn(2))<<15 | uint32(5+r.Intn(11))<<10 | base<<5 | rt
+		case 3: // CASP
+			return 0x08207c00 | uint32(r.Intn(2))<<30 | uint32(r.Intn(2))<<22 | uint32(6+2*r.Intn(5))<<16 |
+				uint32(r.Intn(2))<<15 | base<<5 | uint32(6+2*r.Intn(5))
+		}
 		return 0xd50b7420 | base // DC ZVA
 	case 3: // the atomic memory operations, SWP and LDAPR; CAS
 		ar := uint32(r.Intn(4))
