@@ -3,7 +3,7 @@ package roomette
 import (
 	"hash/crc32"
 
-	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
 // The kernel computes CRC32C, which ext4 and its journal take of every block
@@ -16,9 +16,9 @@ const (
 )
 
 // crcType says whether t is the type of crc32c(crc, data, len).
-func crcType(t wasm.FuncType) bool {
-	return len(t.Params) == 3 && t.Params[0] == wasm.I32 && t.Params[1] == wasm.I64 && t.Params[2] == wasm.I64 &&
-		len(t.Results) == 1 && t.Results[0] == wasm.I32
+func crcType(t kernel.FuncType) bool {
+	return len(t.Params) == 3 && t.Params[0] == kernel.I32 && t.Params[1] == kernel.I64 && t.Params[2] == kernel.I64 &&
+		len(t.Results) == 1 && t.Results[0] == kernel.I32
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)

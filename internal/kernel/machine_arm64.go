@@ -1,4 +1,4 @@
-package wasm
+package kernel
 
 import "math/bits"
 

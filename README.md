@@ -133,7 +133,7 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 | Layer | What Roomette does |
 | --- | --- |
-| Kernel execution | [`internal/wasm`](internal/wasm) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Networking uses gVisor through gvisor-tap-vsock. |
+| Kernel execution | [`internal/kernel`](internal/kernel) compiles the kernel's WebAssembly to native code, provides linear memory, switches kernel stacks and implements the host calls for clocks, console, disk I/O and networking. Networking uses gVisor through gvisor-tap-vsock. |
 | Guest CPUs | [`internal/a64`](internal/a64) and [`internal/x64`](internal/x64) translate AArch64 and x86-64 user code to ARM64 or x86-64 host code. Each has a Go interpreter for whatever its translators hand back. Both reach the guest's memory through the kernel's page tables with [`internal/mmu`](internal/mmu). |
 | User MMU | Roomette walks each address space's four-level page tables, checks user permissions, caches translations and reports faults. Linux owns the tables, maps pages, does copy-on-write and handles the faults. |
 | Linux and boot | [`tools/kernel`](tools/kernel) holds the `arch/wasm` port and other Linux patches, the CPU ABI and adapter, the initramfs, the disk template and the bundle writer. Upstream Linux supplies system calls, processes, signals, scheduling, file systems and TCP/IP. |

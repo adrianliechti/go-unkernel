@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/roomette/internal/jitmem"
-	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
 
@@ -164,17 +164,17 @@ func (w *wasi) call(name string, s []uint64) uint32 {
 // guest reports failure.
 //
 // The kernel is a WebAssembly module. Run compiles it to the host's machine
-// code (internal/wasm) and serves what it imports: the devices, the clock
+// code (internal/kernel) and serves what it imports: the devices, the clock
 // and the switch between Linux tasks.
 func Run(parent context.Context, c Config) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	mod, err := wasm.Decode(c.Kernel)
+	mod, err := kernel.Decode(c.Kernel)
 	if err != nil {
 		return fmt.Errorf("roomette: %w", err)
 	}
-	if !slices.ContainsFunc(mod.Imports, func(i wasm.Import) bool {
-		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == wasm.KindFunc
+	if !slices.ContainsFunc(mod.Imports, func(i kernel.Import) bool {
+		return i.Module == "roomette" && i.Name == "cpu_run" && i.Kind == kernel.KindFunc
 	}) {
 		return errors.New("kernel is missing the host CPU import")
 	}
@@ -208,13 +208,13 @@ func Run(parent context.Context, c Config) error {
 		m.diskTime = make([][3]hostTime, len(c.Disks))
 		defer reportHostTime(spent, m.diskTime)
 	}
-	timed := func(name string, h wasm.HostFunc) wasm.HostFunc {
+	timed := func(name string, h kernel.HostFunc) kernel.HostFunc {
 		if spent == nil || h == nil {
 			return h
 		}
 		total := &hostTime{}
 		spent[name] = total
-		return func(t *wasm.Task, a []uint64) bool {
+		return func(t *kernel.Task, a []uint64) bool {
 			start := time.Now()
 			defer func() { total.calls, total.d = total.calls+1, total.d+time.Since(start) }()
 			return h(t, a)
@@ -222,13 +222,13 @@ func Run(parent context.Context, c Config) error {
 	}
 	// An import sees its arguments in order, the 32-bit ones without
 	// whatever else their registers held.
-	adapt := func(ft wasm.FuncType, f func(s []uint64)) wasm.HostFunc {
-		for _, t := range append(append([]wasm.ValType{}, ft.Params...), ft.Results...) {
-			if t != wasm.I32 && t != wasm.I64 {
+	adapt := func(ft kernel.FuncType, f func(s []uint64)) kernel.HostFunc {
+		for _, t := range append(append([]kernel.ValType{}, ft.Params...), ft.Results...) {
+			if t != kernel.I32 && t != kernel.I64 {
 				return nil
 			}
 		}
-		return func(t *wasm.Task, a []uint64) bool {
+		return func(t *kernel.Task, a []uint64) bool {
 			var buf [16]uint64
 			s := buf[:max(len(ft.Params), 1)]
 			for i, typ := range ft.Params {
@@ -238,7 +238,7 @@ func Run(parent context.Context, c Config) error {
 				} else {
 					v = t.StackArg(i - 8)
 				}
-				if typ == wasm.I32 {
+				if typ == kernel.I32 {
 					v = uint64(uint32(v))
 				}
 				s[i] = v
@@ -246,7 +246,7 @@ func Run(parent context.Context, c Config) error {
 			f(s)
 			if len(ft.Results) == 1 {
 				a[0] = s[0]
-				if ft.Results[0] == wasm.I32 {
+				if ft.Results[0] == kernel.I32 {
 					a[0] = uint64(uint32(s[0]))
 				}
 			}
@@ -258,17 +258,17 @@ func Run(parent context.Context, c Config) error {
 	// wasm_switch_to(prev, next, fresh, dead), is a switch of stacks. The
 	// task that comes back from it gets the task that switched to it.
 	var (
-		inst   *wasm.Instance
+		inst   *kernel.Instance
 		fork   int
-		parked = map[uint64]*wasm.Task{}
-		spare  []*wasm.Task // of tasks that ended: a few stacks for the next that begin
+		parked = map[uint64]*kernel.Task{}
+		spare  []*kernel.Task // of tasks that ended: a few stacks for the next that begin
 	)
-	retire := func(t *wasm.Task) {
+	retire := func(t *kernel.Task) {
 		if len(spare) < 16 {
 			spare = append(spare, t)
 		}
 	}
-	switchTo := func(t *wasm.Task, a []uint64) bool {
+	switchTo := func(t *kernel.Task, a []uint64) bool {
 		if ctx.Err() != nil {
 			runtime.Goexit()
 		}
@@ -309,7 +309,7 @@ func Run(parent context.Context, c Config) error {
 	if os.Getenv("ROOMETTE_MIRROR") == "1" {
 		mt = newMirrorTier(mem)
 	}
-	imports := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
+	imports := func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 		if module != "roomette" && module != "wasi_snapshot_preview1" {
 			return nil
 		}
@@ -419,9 +419,9 @@ func Run(parent context.Context, c Config) error {
 	// The kernel computes CRC32C a byte at a time; the host's processor
 	// has instructions for it (crc.go). A kernel whose crc32c is not the
 	// function this expects computes its own.
-	hooks := map[string]wasm.HookFunc{}
-	if e, ok := mod.Exports[crcExport]; ok && e.Kind == wasm.KindFunc && int(e.Index) >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[e.Index]]) {
-		hooks[crcExport] = wasm.HookFunc{CanReturn: true, Arg: 2, AtLeast: crcHostBytes, Func: func(_ *wasm.Task, a []uint64) bool {
+	hooks := map[string]kernel.HookFunc{}
+	if e, ok := mod.Exports[crcExport]; ok && e.Kind == kernel.KindFunc && int(e.Index) >= mod.ImportedFuncs && crcType(mod.Types[mod.Funcs[e.Index]]) {
+		hooks[crcExport] = kernel.HookFunc{CanReturn: true, Arg: 2, AtLeast: crcHostBytes, Func: func(_ *kernel.Task, a []uint64) bool {
 			if a[2] < crcHostBytes || a[1] > math.MaxUint32 || a[2] > math.MaxUint32 {
 				return false
 			}
@@ -434,10 +434,10 @@ func Run(parent context.Context, c Config) error {
 		}}
 	}
 
-	resolve := func(module, name string, ft wasm.FuncType) wasm.HostFunc {
+	resolve := func(module, name string, ft kernel.FuncType) kernel.HostFunc {
 		return timed(name, imports(module, name, ft))
 	}
-	inst, err = wasm.Instantiate(mod, wasm.Options{Memory: mem, Import: resolve, Hooks: hooks})
+	inst, err = kernel.Instantiate(mod, kernel.Options{Memory: mem, Import: resolve, Hooks: hooks})
 	if err != nil {
 		return fmt.Errorf("compile guest kernel: %w", err)
 	}

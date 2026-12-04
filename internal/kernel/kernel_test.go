@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package wasm
+package kernel
 
 import (
 	"bytes"

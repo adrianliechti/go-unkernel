@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package wasm
+package kernel
 
 import (
 	"encoding/binary"
@@ -240,7 +240,7 @@ func (c *compiler) module() (st stubs, err error) {
 		}
 	}
 	if p := c.problem(); p != "" {
-		return st, errors.New("wasm: " + p)
+		return st, errors.New("kernel: " + p)
 	}
 	for _, f := range c.calls {
 		switch f.target {
@@ -258,7 +258,7 @@ func (c *compiler) module() (st stubs, err error) {
 
 func (c *compiler) fail(format string, args ...any) {
 	if c.err == nil {
-		c.err = fmt.Errorf("wasm: function %d at %d: %s", c.fn, c.pc, fmt.Sprintf(format, args...))
+		c.err = fmt.Errorf("kernel: function %d at %d: %s", c.fn, c.pc, fmt.Sprintf(format, args...))
 	}
 }
 

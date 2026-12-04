@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/adrianliechti/roomette/internal/wasm"
+	"github.com/adrianliechti/roomette/internal/kernel"
 )
 
 // The standard check value of CRC-32C is the CRC of "123456789" with both
@@ -22,12 +22,12 @@ func TestCRC32C(t *testing.T) {
 
 // The bundled kernel has the crc32c that Run answers for.
 func TestCRC32CExport(t *testing.T) {
-	mod, err := wasm.Decode(Bundle)
+	mod, err := kernel.Decode(Bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e, ok := mod.Exports[crcExport]
-	if !ok || e.Kind != wasm.KindFunc || !crcType(mod.Types[mod.Funcs[e.Index]]) {
+	if !ok || e.Kind != kernel.KindFunc || !crcType(mod.Types[mod.Funcs[e.Index]]) {
 		t.Fatal("the bundled kernel has no crc32c of the expected type")
 	}
 }

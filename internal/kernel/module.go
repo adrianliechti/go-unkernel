@@ -1,9 +1,10 @@
-// Package wasm reads WebAssembly modules and compiles them to the host's
-// machine code. It covers what Roomette's kernel uses: the first
+// Package kernel runs Roomette's kernel on the host's processor: it reads
+// the WebAssembly module that the kernel is, compiles it to the host's
+// machine code and runs that. It covers what the kernel uses: the first
 // version of the format with mutable globals, sign extension, saturating
 // conversions, bulk memory, several results and one table of functions. It
 // has no SIMD, threads, tail calls or exceptions.
-package wasm
+package kernel
 
 import (
 	"encoding/binary"
@@ -126,7 +127,7 @@ type reader struct {
 
 func (r *reader) fail(what string) {
 	if r.err == nil {
-		r.err = fmt.Errorf("wasm: %s at byte %d", what, r.p)
+		r.err = fmt.Errorf("kernel: %s at byte %d", what, r.p)
 	}
 }
 
@@ -242,7 +243,7 @@ func (r *reader) constExpr() (c Const) {
 // Decode reads a module.
 func Decode(b []byte) (*Module, error) {
 	if len(b) < 8 || string(b[:8]) != "\x00asm\x01\x00\x00\x00" {
-		return nil, errors.New("wasm: not a module of version 1")
+		return nil, errors.New("kernel: not a module of version 1")
 	}
 	m := &Module{Exports: map[string]Export{}, Customs: map[string][]byte{}, Start: -1}
 	r := &reader{b: b, p: 8}
@@ -400,26 +401,26 @@ func Decode(b []byte) (*Module, error) {
 	}
 	m.Funcs = append(m.Funcs, defined...)
 	if len(defined) != len(m.Codes) {
-		return nil, errors.New("wasm: functions without a body")
+		return nil, errors.New("kernel: functions without a body")
 	}
 	for _, t := range m.Funcs {
 		if int(t) >= len(m.Types) {
-			return nil, errors.New("wasm: function of an unknown type")
+			return nil, errors.New("kernel: function of an unknown type")
 		}
 	}
 	counts := [...]int{KindFunc: len(m.Funcs), KindTable: len(m.Tables), KindMemory: len(m.Mems), KindGlobal: len(m.Globals)}
 	for name, e := range m.Exports {
 		if int(e.Kind) >= len(counts) || uint64(e.Index) >= uint64(counts[e.Kind]) {
-			return nil, fmt.Errorf("wasm: invalid export %q", name)
+			return nil, fmt.Errorf("kernel: invalid export %q", name)
 		}
 	}
 	if m.Start >= 0 {
 		if m.Start >= len(m.Funcs) {
-			return nil, errors.New("wasm: unknown start function")
+			return nil, errors.New("kernel: unknown start function")
 		}
 		t := m.Types[m.Funcs[m.Start]]
 		if len(t.Params) != 0 || len(t.Results) != 0 {
-			return nil, errors.New("wasm: start function must have no parameters or results")
+			return nil, errors.New("kernel: start function must have no parameters or results")
 		}
 	}
 	return m, nil

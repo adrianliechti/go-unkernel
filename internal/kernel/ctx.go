@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package wasm
+package kernel
 
 // What compiled code reaches through its context register: a block of
 // 64-bit words. These are their indexes.

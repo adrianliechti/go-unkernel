@@ -1,6 +1,6 @@
 //go:build arm64 || amd64
 
-package wasm
+package kernel
 
 import (
 	"errors"
@@ -87,34 +87,34 @@ const (
 // Instantiate compiles m and gives it its state.
 func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if len(m.Mems) != 1 || len(m.Tables) > 1 || m.ImportedGlobals != 0 {
-		return nil, errors.New("wasm: a module with other than one memory, at most one table and its own globals")
+		return nil, errors.New("kernel: a module with other than one memory, at most one table and its own globals")
 	}
 	if len(o.Memory)%pageSize != 0 || uint64(len(o.Memory)/pageSize) < m.Mems[0].Min {
-		return nil, errors.New("wasm: memory smaller than the module needs")
+		return nil, errors.New("kernel: memory smaller than the module needs")
 	}
 	if cap(o.Memory) == 0 {
-		return nil, errors.New("wasm: zero-page memory needs a reserved address range")
+		return nil, errors.New("kernel: zero-page memory needs a reserved address range")
 	}
 	// Check all active segments before writing to the caller's memory.
 	for _, d := range m.Datas {
 		if _, ok := d.Offset.offset(len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
-			return nil, errors.New("wasm: data outside the memory")
+			return nil, errors.New("kernel: data outside the memory")
 		}
 	}
 	if p := hostProblem(); p != "" {
-		return nil, errors.New("wasm: " + p)
+		return nil, errors.New("kernel: " + p)
 	}
 	inst := &Instance{Module: m, mem: o.Memory, stack: o.StackSize}
 	if inst.stack == 0 {
 		inst.stack = 512 << 10
 	} else if inst.stack < 0 {
-		return nil, errors.New("wasm: negative task stack size")
+		return nil, errors.New("kernel: negative task stack size")
 	}
 	c := newCompiler(m)
 	for name, h := range o.Hooks {
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {
-			return nil, fmt.Errorf("wasm: no function %q to hook", name)
+			return nil, fmt.Errorf("kernel: no function %q to hook", name)
 		}
 		c.hooks[int(e.Index)] = Hook{ID: len(inst.hooks), CanReturn: h.CanReturn, Arg: h.Arg, AtLeast: h.AtLeast}
 		inst.hooks = append(inst.hooks, h.Func)
@@ -128,7 +128,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 			h = o.Import(im.Module, im.Name, m.Types[im.Type])
 		}
 		if h == nil {
-			return nil, fmt.Errorf("wasm: nothing for import %s.%s", im.Module, im.Name)
+			return nil, fmt.Errorf("kernel: nothing for import %s.%s", im.Module, im.Name)
 		}
 		inst.host = append(inst.host, h)
 	}
@@ -182,11 +182,11 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		}
 		at, ok := e.Offset.offset(len(e.Funcs), len(inst.table))
 		if !ok {
-			return nil, errors.New("wasm: elements outside the table")
+			return nil, errors.New("kernel: elements outside the table")
 		}
 		for i, fn := range e.Funcs {
 			if int(fn) >= len(m.Funcs) {
-				return nil, errors.New("wasm: element that is no function")
+				return nil, errors.New("kernel: element that is no function")
 			}
 			inst.table[at+i] = tableEntry{uint64(inst.starts[fn]), uint64(c.typeIDs[m.Funcs[fn]])}
 		}
@@ -220,7 +220,7 @@ func (inst *Instance) constant(c Const) (uint64, error) {
 	case 0xd0:
 		return 0, nil
 	}
-	return 0, errors.New("wasm: constant that depends on an import")
+	return 0, errors.New("kernel: constant that depends on an import")
 }
 
 // Close gives the code's memory back. No task may be running.
@@ -274,16 +274,16 @@ type Trap struct{ Code int }
 
 func (t *Trap) Error() string {
 	if t.Code < len(trapNames) {
-		return "wasm: " + trapNames[t.Code]
+		return "kernel: " + trapNames[t.Code]
 	}
-	return "wasm: trap"
+	return "kernel: trap"
 }
 
 // begin puts the frame of a call of fn below sp: the task's saved registers,
 // all zero, and the place where a task begins as the address to return to.
 func (t *Task) begin(sp uintptr, fn int, args []uint64) (uintptr, error) {
 	if fn < 0 || fn >= len(t.inst.starts) || len(args) > 8 {
-		return 0, errors.New("wasm: no such function, or too many arguments")
+		return 0, errors.New("kernel: no such function, or too many arguments")
 	}
 	if sp < uintptr(unsafe.Pointer(&t.stack[0]))+stackReserve+savedFrame {
 		return 0, &Trap{trapStack}
@@ -371,7 +371,7 @@ func (inst *Instance) run(t *Task, target uint64, a [16]uint64, top bool) (uint6
 			t.skip = skip
 			if next := inst.next; next != nil {
 				if !top {
-					panic("wasm: a switch of tasks inside a call")
+					panic("kernel: a switch of tasks inside a call")
 				}
 				inst.next = nil
 				t.parked, next.parked = true, false
