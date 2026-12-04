@@ -12,6 +12,10 @@ if (imports.some(i => i.name.startsWith("kw_host_jit_")) ||
     WebAssembly.Module.customSections(wasm, "unkernel.kernel.smp.kwpatch").length) {
     throw new Error("unexpected embedded emulator or SMP kernel");
 }
+const exported = WebAssembly.Module.exports(wasm).map(e => e.name).sort().join(" ");
+if (exported !== "_start crc32c kw_abi_version ret_from_fork wasm_host_irqs") {
+    throw new Error(`unexpected kernel exports: ${exported}`);
+}
 if (imports.some(i => i.name.startsWith("wasm_driver_fb_") || i.name.startsWith("wasm_driver_virtio_"))) {
     throw new Error("unexpected framebuffer or virtio display import in the headless kernel");
 }
