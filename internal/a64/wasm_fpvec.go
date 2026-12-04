@@ -1,6 +1,7 @@
 package a64
 
 import (
+	"github.com/adrianliechti/roomette/internal/wasmfp"
 	"math"
 
 	w "github.com/adrianliechti/roomette/internal/wasmgen"
@@ -12,168 +13,6 @@ import (
 // the interpreter, before the instruction writes anything; FPSR may have
 // had Inexact added for elements before, which the instruction raises
 // too.
-
-// twoSum leaves a + b in s and its error in e, exactly: Knuth's TwoSum.
-func (t *wtr) twoSum(k wfp, a, b uint32) (s, e uint32) {
-	c := &t.c
-	s, e = t.ftmp(k), t.ftmp(k)
-	bb := t.ftmp(k)
-	add, sub := k.op(w.F32Add), k.op(w.F32Sub)
-	c.LocalGet(a)
-	c.LocalGet(b)
-	c.Op(add)
-	c.LocalTee(s)
-	c.LocalGet(a)
-	c.Op(sub)
-	c.LocalSet(bb)
-	c.LocalGet(a)
-	c.LocalGet(s)
-	c.LocalGet(bb)
-	c.Op(sub, sub)
-	c.LocalGet(b)
-	c.LocalGet(bb)
-	c.Op(sub, add)
-	c.LocalSet(e)
-	return s, e
-}
-
-// roundOdd pushes the double in s rounded to odd with the error e that
-// rounding it to nearest had: s itself if e is zero or s is odd, else the
-// next double toward s + e.
-func (t *wtr) roundOdd(s, e uint32) {
-	c := &t.c
-	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
-	// +1 if e has the sign of s, -1 if not, where it is to be moved.
-	c.I64Const(1)
-	c.I64Const(-1)
-	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
-	c.LocalGet(e)
-	c.Op(w.I64ReinterpretF64, w.I64Xor)
-	c.I64Const(0)
-	c.Op(w.I64GeS)
-	c.Select()
-	c.LocalGet(e)
-	c.F64Const(0)
-	c.Op(w.F32Ne + w.F64CmpDelta)
-	c.LocalGet(s)
-	c.Op(w.I64ReinterpretF64)
-	c.Op(w.I32WrapI64)
-	c.I32Const(1)
-	c.Op(w.I32And, w.I32Eqz, w.I32And, w.I64ExtendI32U, w.I64Mul, w.I64Add, w.F64ReinterpretI64)
-}
-
-// ffma leaves c0 + a*b in r, rounded once: for doubles, Dekker's product
-// ph + pl, ph + c0 = sh + sl and sl + pl = vh + vl, both TwoSum, and then
-// RN(sh + RO(vh + vl)), which Boldo and Melquiond prove the fused sum;
-// it is exact if vl and the error of the last sum are zero. For singles,
-// the product is exact as a double, and the sum rounded to odd as a double
-// rounds to nearest as a single as the sum would.
-func (t *wtr) ffma(k wfp, c0, a, b, r uint32) {
-	c := &t.c
-	D := wDouble
-	if !k.dbl {
-		a64, b64, c64 := t.ftmp(D), t.ftmp(D), t.ftmp(D)
-		for i, l := range [3]uint32{a, b, c0} {
-			c.LocalGet(l)
-			c.Op(w.F64PromoteF32)
-			c.LocalSet([3]uint32{a64, b64, c64}[i])
-		}
-		t.notFinite(k, a)
-		t.notFinite(k, b)
-		t.notFinite(k, c0)
-		c.Op(w.I32Or, w.I32Or)
-		t.bail()
-		p := t.ftmp(D)
-		c.LocalGet(a64)
-		c.LocalGet(b64)
-		c.Op(w.F32Mul + w.F64Delta)
-		c.LocalSet(p)
-		s, e := t.twoSum(D, p, c64)
-		so := t.ftmp(D)
-		t.roundOdd(s, e)
-		c.LocalTee(so)
-		c.Op(w.F32DemoteF64)
-		c.LocalSet(r)
-		t.notFinite(k, r)
-		t.absLess(D, so, 0x1p-126)
-		c.LocalGet(so)
-		c.F64Const(0)
-		c.Op(w.F32Ne+w.F64CmpDelta, w.I32And, w.I32Or)
-		t.bail()
-		c.LocalGet(e)
-		c.F64Const(0)
-		c.Op(w.F32Ne + w.F64CmpDelta)
-		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
-		c.LocalGet(so)
-		c.Op(w.F32Ne+w.F64CmpDelta, w.I32Or)
-		t.inexact()
-		return
-	}
-	ne, eq := byte(w.F32Ne+w.F64CmpDelta), byte(w.F32Eq+w.F64CmpDelta)
-	// zp: a factor is zero, and so the product, exactly; one that
-	// underflows to zero is not.
-	ph, zp := t.ftmp(D), t.itmp()
-	c.LocalGet(a)
-	c.LocalGet(b)
-	c.Op(w.F32Mul + w.F64Delta)
-	c.LocalSet(ph)
-	c.LocalGet(a)
-	c.F64Const(0)
-	c.Op(eq)
-	c.LocalGet(b)
-	c.F64Const(0)
-	c.Op(eq, w.I32Or)
-	c.LocalSet(zp)
-	// Within Dekker's bounds and far from overflow and underflow.
-	t.absLess(D, a, dekkerBig)
-	t.absLess(D, b, dekkerBig)
-	t.absLess(D, c0, 0x1p1000)
-	c.Op(w.I32And, w.I32And, w.I32Eqz)
-	t.absLess(D, ph, dekkerTiny)
-	t.absLess(D, ph, 0x1p1000)
-	c.Op(w.I32Eqz, w.I32Or)
-	c.LocalGet(zp)
-	c.Op(w.I32Eqz, w.I32And, w.I32Or)
-	t.absLess(D, c0, 0x1p-900)
-	c.LocalGet(c0)
-	c.F64Const(0)
-	c.Op(ne, w.I32And, w.I32Or)
-	t.bail()
-	pl := t.ftmp(D)
-	t.twoProduct(a, b, ph, pl)
-	sh, sl := t.twoSum(D, ph, c0)
-	vh, vl := t.twoSum(D, sl, pl)
-	v := t.ftmp(D)
-	t.roundOdd(vh, vl)
-	c.LocalSet(v)
-	z, e2 := t.twoSum(D, sh, v)
-	// A product of zero: the sum, which is exact.
-	c.LocalGet(ph)
-	c.LocalGet(c0)
-	c.Op(w.F32Add + w.F64Delta)
-	c.LocalGet(z)
-	c.LocalGet(zp)
-	c.Select()
-	c.LocalSet(r)
-	t.notFinite(D, r)
-	t.absLess(D, r, 0x1p-900)
-	c.LocalGet(r)
-	c.F64Const(0)
-	c.Op(ne, w.I32And, w.I32Or)
-	t.bail()
-	c.LocalGet(vl)
-	c.F64Const(0)
-	c.Op(ne)
-	c.LocalGet(e2)
-	c.F64Const(0)
-	c.Op(ne, w.I32Or)
-	c.LocalGet(zp)
-	c.Op(w.I32Eqz, w.I32And)
-	t.inexact()
-}
 
 // fp3 translates FMADD, FMSUB, FNMADD and FNMSUB.
 func (t *wtr) fp3(inst uint32) bool {
@@ -187,7 +26,7 @@ func (t *wtr) fp3(inst uint32) bool {
 	x, y, a := t.fload(k, rn(inst)), t.fload(k, rm(inst)), t.fload(k, ra(inst))
 	neg := func(l uint32) {
 		c.LocalGet(l)
-		c.Op(k.op(w.F32Neg))
+		c.Op(k.Op(w.F32Neg))
 		c.LocalSet(l)
 	}
 	if o0 != o1 {
@@ -207,7 +46,7 @@ func (t *wtr) felem(k wfp, n uint32, e int) uint32 {
 	c := &t.c
 	l := t.ftmp(k)
 	c.LocalGet(lRegs)
-	if k.dbl {
+	if k.Dbl {
 		c.Mem(w.F64Load, 0, 0, vOff(n)+8*uint32(e))
 	} else {
 		c.Mem(w.F32Load, 0, 0, vOff(n)+4*uint32(e))
@@ -219,7 +58,7 @@ func (t *wtr) felem(k wfp, n uint32, e int) uint32 {
 // fbits pushes the bits of local l of format k as an i64.
 func (t *wtr) fbits(k wfp, l uint32) {
 	t.c.LocalGet(l)
-	if k.dbl {
+	if k.Dbl {
 		t.c.Op(w.I64ReinterpretF64)
 	} else {
 		t.c.Op(w.I32ReinterpretF32, w.I64ExtendI32U)
@@ -230,7 +69,7 @@ func (t *wtr) fbits(k wfp, l uint32) {
 func (t *wtr) fnegated(k wfp, x uint32) uint32 {
 	l := t.ftmp(k)
 	t.c.LocalGet(x)
-	t.c.Op(k.op(w.F32Neg))
+	t.c.Op(k.Op(w.F32Neg))
 	t.c.LocalSet(l)
 	return l
 }
@@ -253,7 +92,7 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 		t.fadd(k, x, t.fnegated(k, y), r)
 		if op == fAbd {
 			c.LocalGet(r)
-			c.Op(k.op(w.F32Abs))
+			c.Op(k.Op(w.F32Abs))
 			c.LocalSet(r)
 		}
 	case fMul, fMulX:
@@ -265,9 +104,9 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 		c.LocalGet(x)
 		c.LocalGet(y)
 		if op == fMax || op == fMaxNM {
-			c.Op(k.op(w.F32Max))
+			c.Op(k.Op(w.F32Max))
 		} else {
-			c.Op(k.op(w.F32Min))
+			c.Op(k.Op(w.F32Min))
 		}
 		c.LocalSet(r)
 	case fRecps, fRsqrts: // 2 - x*y, (3 - x*y)/2, rounded once
@@ -284,11 +123,11 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 			t.absLess(k, r, 0x1p-120)
 			c.LocalGet(r)
 			t.fconst(k, 0)
-			c.Op(k.cmp(w.F32Ne), w.I32And)
+			c.Op(k.Cmp(w.F32Ne), w.I32And)
 			t.bail()
 			c.LocalGet(r)
 			t.fconst(k, 0.5)
-			c.Op(k.op(w.F32Mul))
+			c.Op(k.Op(w.F32Mul))
 			c.LocalSet(r)
 		}
 	case fCmEQ, fCmGE, fCmGT, fAcGE, fAcGT:
@@ -296,18 +135,18 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 		get := func(l uint32) {
 			c.LocalGet(l)
 			if op >= fAcGE {
-				c.Op(k.op(w.F32Abs))
+				c.Op(k.Op(w.F32Abs))
 			}
 		}
 		get(x)
 		get(y)
 		switch op {
 		case fCmEQ:
-			c.Op(k.cmp(w.F32Eq))
+			c.Op(k.Cmp(w.F32Eq))
 		case fCmGE, fAcGE:
-			c.Op(k.cmp(w.F32Ge))
+			c.Op(k.Cmp(w.F32Ge))
 		default:
-			c.Op(k.cmp(w.F32Gt))
+			c.Op(k.Cmp(w.F32Gt))
 		}
 		c.Op(w.I64ExtendI32U)
 		c.I64Const(-1)
@@ -326,9 +165,9 @@ func (t *wtr) fop(op int, k wfp, x, y, acc uint32) {
 // fvecFormat is the format of AdvSIMD floating point of bit 22, and the
 // bits and number of the elements of a vector of q.
 func fvecFormat(inst uint32, q uint32) (k wfp, eb uint32, elems int) {
-	k = wfp{inst>>22&1 != 0}
+	k = wfp{Dbl: inst>>22&1 != 0}
 	eb = 32
-	if k.dbl {
+	if k.Dbl {
 		eb = 64
 	}
 	return k, eb, int(64 << q / eb)
@@ -354,7 +193,7 @@ func (t *wtr) fpSame(inst uint32, scalar bool) bool {
 		}
 	}
 	k, eb, elems := fvecFormat(inst, q)
-	if !scalar && k.dbl && q == 0 {
+	if !scalar && k.Dbl && q == 0 {
 		return false
 	}
 	if scalar {
@@ -412,7 +251,7 @@ func (t *wtr) fpByElem(inst uint32, scalar bool) bool {
 		return false
 	}
 	eb := uint32(32)
-	if k.dbl {
+	if k.Dbl {
 		eb = 64
 	}
 	elems := int(64 << q / eb)
@@ -456,9 +295,9 @@ func (t *wtr) fpPairScalar(inst uint32) bool {
 	default:
 		return false
 	}
-	k := wfp{inst>>22&1 != 0}
+	k := wfp{Dbl: inst>>22&1 != 0}
 	eb := uint32(32)
-	if k.dbl {
+	if k.Dbl {
 		eb = 64
 	}
 	n := rn(inst)
@@ -501,131 +340,14 @@ func (t *wtr) fpReduce(inst uint32) bool {
 	return true
 }
 
-// Rounding modes of the conversions and FRINT*, as fpModes has them, with
-// away from zero.
+// Rounding modes of the conversions and FRINT*.
 const (
-	fmN = iota
-	fmP
-	fmM
-	fmZ
-	fmA
+	fmN = wasmfp.RoundNearest
+	fmP = wasmfp.RoundPlus
+	fmM = wasmfp.RoundMinus
+	fmZ = wasmfp.RoundZero
+	fmA = wasmfp.RoundAway
 )
-
-// fround pushes x, a double, rounded to an integral value in mode.
-func (t *wtr) fround(x uint32, mode int) {
-	c := &t.c
-	if mode != fmA {
-		c.LocalGet(x)
-		c.Op([4]byte{w.F32Nearest, w.F32Ceil, w.F32Floor, w.F32Trunc}[mode] + w.F64Delta)
-		return
-	}
-	// trunc(x), and one away from zero if what it cut is a half or more:
-	// x - trunc(x) is exact.
-	tr := t.ftmp(wDouble)
-	c.LocalGet(x)
-	c.Op(w.F32Trunc + w.F64Delta)
-	c.LocalTee(tr)
-	c.F64Const(1)
-	c.LocalGet(x)
-	c.Op(w.F32Copysign+w.F64Delta, w.F32Add+w.F64Delta)
-	c.LocalGet(tr) // which keeps the sign of a zero
-	c.LocalGet(x)
-	c.LocalGet(tr)
-	c.Op(w.F32Sub+w.F64Delta, w.F32Abs+w.F64Delta)
-	c.F64Const(0.5)
-	c.Op(w.F32Ge + w.F64CmpDelta)
-	c.Select()
-}
-
-// ftoInt pushes x, of format k, converted to an integer of bits bits,
-// unsigned or not, rounded in mode: the interpreter's toFixed, of what is
-// in range; what is not, or a NaN, is the interpreter's.
-func (t *wtr) ftoInt(k wfp, x uint32, bits int, unsigned bool, mode int) {
-	c := &t.c
-	if !k.dbl {
-		xd := t.ftmp(wDouble)
-		c.LocalGet(x)
-		c.Op(w.F64PromoteF32)
-		c.LocalSet(xd)
-		x = xd
-	}
-	r := t.ftmp(wDouble)
-	t.fround(x, mode)
-	c.LocalSet(r)
-	lo, hi := -math.Ldexp(1, bits-1), math.Ldexp(1, bits-1)
-	if unsigned {
-		lo, hi = 0, math.Ldexp(1, bits)
-	}
-	c.LocalGet(r)
-	c.F64Const(lo)
-	c.Op(w.F32Ge + w.F64CmpDelta)
-	c.LocalGet(r)
-	c.F64Const(hi)
-	c.Op(w.F32Lt+w.F64CmpDelta, w.I32And, w.I32Eqz)
-	t.bail()
-	c.LocalGet(r)
-	c.LocalGet(x)
-	c.Op(w.F32Ne + w.F64CmpDelta)
-	t.inexact()
-	c.LocalGet(r)
-	u := uint32(0)
-	if unsigned {
-		u = 1
-	}
-	c.TruncSat(w.I64TruncSatF32S + 2 + u)
-	if bits == 32 {
-		c.Op(w.I32WrapI64, w.I64ExtendI32U)
-	}
-}
-
-// fromInt leaves in r, of format k, the integer of bits bits that push
-// pushes (an i64, or an i32 if bits is 32), unsigned or not, rounded to
-// nearest; and raises Inexact if it is not exact.
-func (t *wtr) fromInt(k wfp, push func(), bits int, unsigned bool, r uint32) {
-	c := &t.c
-	u := byte(0)
-	if unsigned {
-		u = 1
-	}
-	convert := func(to wfp) {
-		switch {
-		case to.dbl && bits == 32:
-			c.Op(w.F64ConvertI32S + u)
-		case to.dbl:
-			c.Op(w.F64ConvertI64S + u)
-		case bits == 32:
-			c.Op(w.F32ConvertI32S + u)
-		default:
-			c.Op(w.F32ConvertI64S + u)
-		}
-	}
-	push()
-	convert(k)
-	c.LocalSet(r)
-	switch {
-	case k.dbl && bits == 32: // exact
-	case bits == 32:
-		c.LocalGet(r)
-		c.Op(w.F64PromoteF32)
-		push()
-		convert(wDouble)
-		c.Op(w.F32Ne + w.F64CmpDelta)
-		t.inexact()
-	default:
-		c.LocalGet(r)
-		if k.dbl {
-			c.TruncSat(w.I64TruncSatF32S + 2 + uint32(u))
-		} else {
-			c.TruncSat(w.I64TruncSatF32S + uint32(u))
-		}
-		push()
-		c.Op(w.I64Ne)
-		c.LocalGet(r)
-		t.fconst(k, math.Ldexp(1, 63+int(u)))
-		c.Op(k.cmp(w.F32Ge), w.I32Or)
-		t.inexact()
-	}
-}
 
 // fpMisc translates the floating-point two-register instructions, of
 // vectors and scalars, but the estimates, FRECPX, FRINT32 and FRINT64 and
@@ -652,7 +374,7 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 		return false
 	}
 	k, eb, elems := fvecFormat(inst, q)
-	if !scalar && k.dbl && q == 0 {
+	if !scalar && k.Dbl && q == 0 {
 		return false
 	}
 	if scalar {
@@ -679,7 +401,7 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 		case 0x2f, 0x6f: // FABS, FNEG: of the bits
 			t.fbits(k, x)
 			sign := int64(math.MinInt64)
-			if !k.dbl {
+			if !k.Dbl {
 				sign = 1 << 31
 			}
 			if key == 0x2f {
@@ -698,7 +420,7 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 			t.bail()
 			mode := map[uint32]int{0x18: fmN, 0x19: fmM, 0x38: fmP, 0x39: fmZ, 0x58: fmA, 0x59: fmN, 0x79: fmN}[key]
 			xd := x
-			if !k.dbl {
+			if !k.Dbl {
 				xd = t.ftmp(wDouble)
 				c.LocalGet(x)
 				c.Op(w.F64PromoteF32)
@@ -714,7 +436,7 @@ func (t *wtr) fpMisc(inst uint32, scalar bool) bool {
 				t.inexact()
 			}
 			r := rd
-			if !k.dbl {
+			if !k.Dbl {
 				r = t.ftmp(k)
 				c.LocalGet(rd)
 				c.Op(w.F32DemoteF64)
@@ -787,18 +509,18 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 			}, int(eb), u, r)
 			c.LocalGet(r)
 			t.fconst(k, math.Ldexp(1, -int(fbits)))
-			c.Op(k.op(w.F32Mul))
+			c.Op(k.Op(w.F32Mul))
 			c.LocalTee(r)
-			c.Op(k.op(w.F32Abs))
-			if k.dbl {
+			c.Op(k.Op(w.F32Abs))
+			if k.Dbl {
 				c.F64Const(0x1p-1000)
 			} else {
 				c.F32Const(0x1p-120)
 			}
-			c.Op(k.cmp(w.F32Lt))
+			c.Op(k.Cmp(w.F32Lt))
 			c.LocalGet(r)
 			t.fconst(k, 0)
-			c.Op(k.cmp(w.F32Ne), w.I32And)
+			c.Op(k.Cmp(w.F32Ne), w.I32And)
 			t.bail()
 			t.fbits(k, r)
 			return
@@ -807,7 +529,7 @@ func (t *wtr) fixedVec(inst uint32, scalar bool, eb, fbits uint32) bool {
 		x := t.felem(k, n, e)
 		xd := t.ftmp(wDouble)
 		c.LocalGet(x)
-		if !k.dbl {
+		if !k.Dbl {
 			c.Op(w.F64PromoteF32)
 		}
 		c.F64Const(math.Ldexp(1, int(fbits)))
