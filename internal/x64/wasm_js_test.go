@@ -375,9 +375,9 @@ func (a *xasm) alu() {
 			}
 			o := ops[r.Intn(len(ops))]
 			emit(o[0], 0x0f, o[1], modrm)
-		default: // SSE4.1: ROUND, BLEND, BLENDV
+		default: // SSE4.1: ROUND, BLEND, BLENDV, DPPS, DPPD
 			if r.Intn(2) == 0 {
-				emit(0x66, 0x0f, 0x3a, 0x08+byte(r.Intn(6)), modrm, byte(r.Intn(16)))
+				emit(0x66, 0x0f, 0x3a, []byte{0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x40, 0x41}[r.Intn(8)], modrm, byte(r.Intn(256)))
 			} else {
 				emit(0x66, 0x0f, 0x38, 0x14+byte(r.Intn(2)), modrm)
 			}

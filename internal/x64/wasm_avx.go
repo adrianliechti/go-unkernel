@@ -140,6 +140,9 @@ func (t *xwtr) vex() bool {
 		x.VPBLENDD, x.VPMOVMSKB, x.VMOVMSKPS, x.VMOVMSKPD, x.VPTEST:
 		ok = true
 	}
+	more, isMore := vexMore[i.Op]
+	sse = sse || isMore
+	ok = ok || vexOther[i.Op]
 	if !ok && !sse && !fma {
 		return false
 	}
@@ -152,12 +155,39 @@ func (t *xwtr) vex() bool {
 	c.Op(w.I64Ne)
 	t.bail()
 	switch {
+	case isMore:
+		return t.vexLanes(more)
 	case sse:
 		return t.vexLanes(vexSSE[i.Op])
 	case fma:
 		return t.vexFMA(fmaShapes[i.Op])
+	case vexOther[i.Op]:
+		return t.vexOthers()
 	}
 	return t.vexOwn()
+}
+
+// vexMore is the VEX instructions that are an instruction of SSE on each
+// lane as the translator runs it, though not as the interpreter's vexSSE
+// has it: the comparisons with 32 predicates, which SSE's of a lane take
+// for VEX, and the dot products.
+var vexMore = map[x.Op]sseForm{
+	x.VCMPPS: {op: x.CMPPS}, x.VCMPPD: {op: x.CMPPD}, x.VCMPSS: {op: x.CMPSS}, x.VCMPSD: {op: x.CMPSD_XMM},
+	x.VDPPS: {op: x.DPPS}, x.VDPPD: {op: x.DPPD},
+}
+
+// laneOp translates the SSE instruction op with args, X0, X1 and X2 being
+// the v128 locals that m, d and s push, and what else args has the
+// instruction's own; it returns the local of X1 after.
+func (t *xwtr) laneOp(op x.Op, args x.Args, m, d, s func()) (uint32, bool) {
+	saved := t.inst
+	regs := [3]uint32{t.v128Local(m), t.v128Local(d), t.v128Local(s)}
+	inst := saved
+	inst.Op, inst.Args = op, args
+	t.inst, t.lane = inst, &regs
+	ok := t.sse()
+	t.inst, t.lane = saved, nil
+	return regs[1], ok
 }
 
 // vexLanes translates an instruction of vexSSE, with the operands that

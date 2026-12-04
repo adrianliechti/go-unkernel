@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"strconv"
 	"testing"
 )
 
@@ -14,22 +16,32 @@ import (
 
 // Kinds of the VEX instructions that vexInst encodes.
 const (
-	vNDS     = iota // V, H, W: reg, vvvv, rm
-	vNDSI           // and a constant
-	v2              // V, W
-	v2I             // and a constant
-	vS              // scalar V, H, W, of 128 bits
-	vSI             // and a constant
-	vShift          // a shift by a constant: vvvv, rm (a register), /n
-	vIs4            // V, H, W, and a register in the constant's top bits
-	v128            // V, W of 128 bits
-	vYmm            // V, W of 256 bits
-	vYmmI           // and a constant
-	vNDSYmmI        // V, H, W of 256 bits and a constant
-	vExtract        // W (rm), V (reg) of 256 bits, and a constant
-	vMask           // a general register, and an XMM or YMM register
-	vRegOnly        // V, H, W, with W a register
-	vMemOnly        // V, W of 256 bits, W memory
+	vNDS      = iota // V, H, W: reg, vvvv, rm
+	vNDSI            // and a constant
+	v2               // V, W
+	v2I              // and a constant
+	vS               // scalar V, H, W, of 128 bits
+	vSI              // and a constant
+	vShift           // a shift by a constant: vvvv, rm (a register), /n
+	vIs4             // V, H, W, and a register in the constant's top bits
+	v128             // V, W of 128 bits
+	vYmm             // V, W of 256 bits
+	vYmmI            // and a constant
+	vNDSYmmI         // V, H, W of 256 bits and a constant
+	vExtract         // W (rm), V (reg) of 256 bits, and a constant
+	vMask            // a general register, and an XMM or YMM register
+	vRegOnly         // V, H, W, with W a register
+	vMemOnly         // V, W of 256 bits, W memory
+	vSIAll           // V, H, W of 128 bits, and any constant
+	vFromGPR         // V, H, E: E a general register or memory
+	vFromGPRI        // and a constant
+	vToGPR           // G, W: G a general register
+	vToGPRI          // G, U, I: of registers alone
+	vToE             // E, V, I: E a general register or memory
+	vStore           // M, V of 128 bits
+	vMemL            // V, M or M, V, of either size
+	vNDSYmm          // V, H, W of 256 bits
+	vHalf            // V, H, M; or V, H, U if there is a register form
 )
 
 // A vexOp is an instruction to encode: its map (1: 0F, 2: 0F38, 3: 0F3A),
@@ -101,6 +113,42 @@ var vexOps = func() []vexOp {
 	add(3, 1, 0, vNDSI, 0x02)
 	add(1, 1, 2, vMask, 0xd7, 0x50)
 	add(1, 0, 2, vMask, 0x50)
+	// Comparisons, dot products and conversions.
+	add(1, 0, 2, vNDSI, 0xc2)
+	add(1, 1, 2, vNDSI, 0xc2)
+	add(1, 2, 2, vSIAll, 0xc2)
+	add(1, 3, 2, vSIAll, 0xc2)
+	add(3, 1, 0, vNDSI, 0x40)
+	add(3, 1, 0, vSIAll, 0x41)
+	add(1, 0, 2, v2, 0x5a)
+	add(1, 1, 2, v2, 0x5a, 0xe6)
+	add(1, 2, 2, v2, 0xe6)
+	add(1, 3, 2, v2, 0xe6)
+	add(1, 2, 2, vFromGPR, 0x2a)
+	add(1, 3, 2, vFromGPR, 0x2a)
+	add(1, 2, 2, vToGPR, 0x2c, 0x2d)
+	add(1, 3, 2, vToGPR, 0x2c, 0x2d)
+	// Elements in and out.
+	add(3, 1, 2, vToE, 0x14, 0x15, 0x16, 0x17)
+	add(1, 1, 0, vToGPRI, 0xc5)
+	add(3, 1, 2, vFromGPRI, 0x20, 0x22)
+	add(1, 1, 0, vFromGPRI, 0xc4)
+	add(3, 1, 0, vSIAll, 0x21)
+	// Halves, widenings, permutes, shifts by a count each, tests.
+	add(1, 0, 2, vHalf, 0x12, 0x16)
+	add(1, 1, 2, vHalf, 0x12, 0x16)
+	add(1, 0, 2, vStore, 0x13, 0x17)
+	add(1, 1, 2, vStore, 0x13, 0x17)
+	add(2, 1, 0, v2, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x0e, 0x0f)
+	add(3, 1, 0, v2I, 0x04, 0x05)
+	add(2, 1, 0, vNDS, 0x0c, 0x0d, 0x47, 0x45, 0x46)
+	add(2, 1, 1, vNDS, 0x47, 0x45)
+	add(2, 1, 0, vNDSYmm, 0x36, 0x16)
+	// Non-temporal moves and VLDDQU.
+	add(1, 0, 2, vMemL, 0x2b)
+	add(1, 1, 2, vMemL, 0x2b, 0xe7)
+	add(2, 1, 0, vMemL, 0x2a)
+	add(1, 3, 2, vMemL, 0xf0)
 	return ops
 }()
 
@@ -143,7 +191,8 @@ func (a *xasm) vexInst(mem bool) {
 		return
 	}
 	o := vexOps[r.Intn(len(vexOps))]
-	for mem && (o.kind == vShift || o.kind == vMask) || !mem && o.kind == vMemOnly {
+	for mem && (o.kind == vShift || o.kind == vMask || o.kind == vToGPRI) ||
+		!mem && (o.kind == vMemOnly || o.kind == vStore || o.kind == vMemL || o.kind == vHalf && o.pp == 1) {
 		o = vexOps[r.Intn(len(vexOps))]
 	}
 	l := r.Intn(2)
@@ -200,6 +249,27 @@ func (a *xasm) vexInst(mem bool) {
 		a.vex(o, 1, w, x(), 0, x(), mem, imm)
 	case vMask:
 		a.vex(o, l, 0, a.dst(), 0, x(), false)
+	case vSIAll:
+		a.vex(o, 0, w, x(), x(), x(), mem, imm)
+	case vFromGPR:
+		a.vex(o, 0, w, x(), x(), a.any(), mem)
+	case vFromGPRI:
+		a.vex(o, 0, w, x(), x(), a.any(), mem, imm)
+	case vToGPR:
+		a.vex(o, 0, w, a.dst(), 0, x(), mem)
+	case vToGPRI:
+		a.vex(o, 0, w, a.dst(), 0, x(), false, imm)
+	case vToE:
+		a.vex(o, 0, w, x(), 0, a.dst(), mem, imm)
+	case vStore, vHalf:
+		a.vex(o, 0, w, x(), x(), x(), mem)
+	case vMemL:
+		a.vex(o, l, w, x(), 0, 0, true)
+		if r.Intn(2) == 0 {
+			a.b[len(a.b)-1] &^= 0x1f // aligned, mostly
+		}
+	case vNDSYmm:
+		a.vex(o, 1, w, x(), x(), x(), mem)
 	}
 }
 
@@ -259,7 +329,11 @@ func vexImage(r *rand.Rand, code []byte) []byte {
 
 // TestWasmRandomVEX runs programs of AVX, AVX2 and FMA.
 func TestWasmRandomVEX(t *testing.T) {
-	r := rand.New(rand.NewSource(7))
+	seed := int64(7)
+	if v, err := strconv.ParseInt(os.Getenv("WT_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	r := rand.New(rand.NewSource(seed))
 	total, interpreted := xtTotal, xtInterpreted
 	for n := range 3000 {
 		a := &xasm{r: r}

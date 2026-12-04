@@ -199,6 +199,8 @@ func (t *xwtr) sseFloat() bool {
 	switch op {
 	case x.RCPSS, x.RCPPS, x.RSQRTSS, x.RSQRTPS:
 		return t.sseReciprocal()
+	case x.DPPS, x.DPPD:
+		return t.sseDot()
 	}
 	f, ok := forms[op]
 	if !ok {
@@ -230,6 +232,9 @@ func (t *xwtr) sseFloat() bool {
 			return false
 		}
 		imm = int(v) & 7
+		if t.lane != nil {
+			imm = int(v) & 31 // VCMP's
+		}
 	}
 	e := t.fp()
 	k := f.k
@@ -283,18 +288,17 @@ func (t *xwtr) sseFloat() bool {
 			if arith == "cmp" {
 				// All ones where the predicate holds, of numbers.
 				ri := t.local(w.I64)
-				switch imm {
-				case 3: // UNORD
+				// Of numbers, the predicates from 16 on are those below.
+				switch p := imm & 15; p {
+				case 3, 11: // UNORD, FALSE
 					c.I32Const(0)
-				case 7: // ORD
+				case 7, 15: // ORD, TRUE
 					c.I32Const(1)
 				default:
 					c.LocalGet(xl)
 					c.LocalGet(yl)
-					c.Op(k.Cmp([4]byte{w.F32Eq, w.F32Lt, w.F32Le}[imm&3]))
-					if imm >= 4 {
-						c.Op(w.I32Eqz)
-					}
+					c.Op(k.Cmp(map[int]byte{0: w.F32Eq, 8: w.F32Eq, 1: w.F32Lt, 9: w.F32Lt, 2: w.F32Le, 10: w.F32Le,
+						4: w.F32Ne, 12: w.F32Ne, 5: w.F32Ge, 13: w.F32Ge, 6: w.F32Gt, 14: w.F32Gt}[p]))
 				}
 				c.Op(w.I64ExtendI32U)
 				c.I64Const(-1)
@@ -850,9 +854,6 @@ func (t *xwtr) sseInt() bool {
 		case x.Reg:
 			return t.writeReg(dst, func() { c.LocalGet(v) })
 		case x.Mem:
-			if t.lane != nil {
-				return false
-			}
 			h, ok := t.vmem(dst, size, wasmjit.Store, false)
 			if !ok {
 				return false
@@ -894,9 +895,6 @@ func (t *xwtr) sseInt() bool {
 			}
 			if m, isMem := b.(x.Mem); isMem {
 				bytes = size
-				if t.lane != nil {
-					return false
-				}
 				h, ok := t.vmem(m, size, wasmjit.Load, false)
 				if !ok {
 					return false
@@ -1450,4 +1448,54 @@ func splatBytes(v uint64, eb uint32) (b [16]byte) {
 		}
 	}
 	return b
+}
+
+// sseDot translates DPPS and DPPD: the products of the elements that the
+// constant's high bits choose, their sum, in pairs, and that in the
+// elements its low bits choose, zeros in the others.
+func (t *xwtr) sseDot() bool {
+	i := &t.inst
+	k, n := wasmfp.Single, 4
+	if i.Op == x.DPPD {
+		k, n = wasmfp.Double, 8
+	}
+	d, isX := xmmOf(i.Args[0])
+	v, isImm := i.Args[2].(x.Imm)
+	if !isX || !isImm || !t.has(isaSSE41) {
+		return false
+	}
+	imm := int(byte(v))
+	src, ok := t.fsrc(k, i.Args[1], 16, t.lane == nil)
+	if !ok {
+		return false
+	}
+	e := t.fp()
+	zero := t.flocal(k, func() { e.Const(k, 0) })
+	terms := make([]uint32, 16/n)
+	for j := range terms {
+		terms[j] = zero
+		if imm&(0x10<<j) != 0 {
+			xl := t.flocal(k, func() { t.xfloat(k, d, j) })
+			yl := t.flocal(k, func() { src(j) })
+			terms[j] = t.local(k.Ty())
+			e.Mul(k, xl, yl, terms[j])
+		}
+	}
+	sum := func(a, b uint32) uint32 {
+		r := t.local(k.Ty())
+		e.Add(k, a, b, r)
+		return r
+	}
+	total := sum(terms[0], terms[1])
+	if n == 4 {
+		total = sum(total, sum(terms[2], terms[3]))
+	}
+	for j := range terms {
+		r := zero
+		if imm&(1<<j) != 0 {
+			r = total
+		}
+		t.xsetFloat(k, d, j, r)
+	}
+	return true
 }

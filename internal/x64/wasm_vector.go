@@ -253,12 +253,13 @@ func (t *xwtr) sse() (ok bool) {
 func (t *xwtr) avx() bool {
 	c := &t.c
 	i := &t.inst
-	if t.cpu == nil || t.cpu.isa&isaAVX == 0 {
+	if t.cpu == nil || !isVEX(i) || !t.cpu.vexEnabled(i) {
 		return false
 	}
 	a, b := i.Args[0], i.Args[1]
 	switch op := i.Op; op {
-	case x.VZEROUPPER, x.VMOVAPS, x.VMOVAPD, x.VMOVDQA, x.VMOVUPS, x.VMOVUPD, x.VMOVDQU:
+	case x.VZEROUPPER, x.VMOVAPS, x.VMOVAPD, x.VMOVDQA, x.VMOVUPS, x.VMOVUPD, x.VMOVDQU, x.VLDDQU,
+		x.VMOVNTPS, x.VMOVNTPD, x.VMOVNTDQ, x.VMOVNTDQA:
 	default:
 		return false
 	}
@@ -281,7 +282,7 @@ func (t *xwtr) avx() bool {
 		}
 		return true
 	}
-	aligned := i.Op == x.VMOVAPS || i.Op == x.VMOVAPD || i.Op == x.VMOVDQA
+	aligned := i.Op != x.VMOVUPS && i.Op != x.VMOVUPD && i.Op != x.VMOVDQU && i.Op != x.VLDDQU
 	if d, size, isV := vectorReg(a); isV {
 		// From a register or memory, to all of a YMM register or to an
 		// XMM register with zeros above.
