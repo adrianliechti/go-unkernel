@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 	"github.com/adrianliechti/roomette/internal/kernel"
 	"github.com/adrianliechti/roomette/internal/x64"
 )
@@ -186,12 +186,12 @@ func Run(parent context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	reserved, err := jitmem.Reserve(guestReserve)
+	reserved, err := host.Reserve(guestReserve)
 	if err != nil {
 		return fmt.Errorf("guest memory: %w", err)
 	}
-	defer jitmem.Release(reserved)
-	if err := jitmem.Commit(reserved[:guestBytes]); err != nil {
+	defer host.Release(reserved)
+	if err := host.Commit(reserved[:guestBytes]); err != nil {
 		return fmt.Errorf("guest memory: %w", err)
 	}
 	mem := ram(reserved[:guestBytes])

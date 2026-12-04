@@ -11,7 +11,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // fpcrMask is what of the guest's FPCR reaches the host's: the rounding
@@ -42,9 +42,9 @@ var Available = sync.OnceValue(func() bool {
 	if !hostOK() {
 		return false
 	}
-	code, err := jitmem.Map(1 << 16)
+	code, err := host.MapCode(1 << 16)
 	if err == nil {
-		jitmem.Unmap(code)
+		host.UnmapCode(code)
 	}
 	return err == nil
 })
@@ -321,7 +321,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	if len(ram) == 0 || codeSize < 1<<20 || codeSize > 128<<20 {
 		return nil, errors.New("a64: no guest memory, or a code size out of range")
 	}
-	code, err := jitmem.Map(codeSize)
+	code, err := host.MapCode(codeSize)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +344,7 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	return e, nil
 }
 
-func (e *Engine) Close() { jitmem.Unmap(e.code) }
+func (e *Engine) Close() { host.UnmapCode(e.code) }
 
 // reset forgets every block.
 func (e *Engine) reset() {
@@ -489,9 +489,9 @@ func (e *Engine) xput(vpn, ppn uint64) {
 func (e *Engine) notePage(ppn uint64) *page {
 	pg := &page{ppn: ppn, was: bytes.Clone(e.PageBytes(ppn))}
 	e.pages[ppn] = pg
-	host := uint64(e.ramBase) + e.PhysBase + ppn<<12
+	at := uint64(e.ramBase) + e.PhysBase + ppn<<12 // where the host has it
 	for _, i := range e.tlbUsed {
-		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == host {
+		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == at {
 			t.wtag = noPage
 		}
 	}

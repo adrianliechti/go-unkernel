@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 	"golang.org/x/sys/cpu"
 )
 
@@ -64,11 +64,11 @@ type hostState struct {
 // install copies host code to the arena and returns its address.
 func (e *Engine) install(w []uint32) uintptr {
 	p := e.code[e.pos : e.pos+4*len(w)]
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	for i, v := range w {
 		binary.LittleEndian.PutUint32(p[4*i:], v)
 	}
-	jitmem.EndWrite(unsafe.Pointer(&p[0]), len(p))
+	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
 	e.pos += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }
@@ -188,7 +188,7 @@ func (e *Engine) syncOut(regs []byte) {
 // patch makes the branch at site go to target.
 func (e *Engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	binary.LittleEndian.PutUint32(e.code[i:], bAbs(site, 0, target))
-	jitmem.EndWrite(unsafe.Pointer(&e.code[i]), 4)
+	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }

@@ -148,7 +148,7 @@ internal/
     wasm/           its translator to WebAssembly
   mmu/              the guest's page tables, as both CPUs read them
   guest/            both CPUs on their interpreters alone, for a host without a translator
-  jitmem/           memory that code can run from, by host
+  host/             the host's system and processor: memory for code, address space, ARM64 features
   wasm/             the browser's side: the format, the block builder, the runtime, the JIT
 tools/kernel        the kernel's sources and build
 tools/cpu           the CPUs' conformance suite

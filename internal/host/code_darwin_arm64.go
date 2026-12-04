@@ -1,4 +1,4 @@
-package jitmem
+package host
 
 import (
 	"runtime"
@@ -22,11 +22,11 @@ var (
 //go:linkname syscall_rawSyscall syscall.rawSyscall
 func syscall_rawSyscall(fn, a1, a2, a3 uintptr) (r1, r2 uintptr, err unix.Errno)
 
-func Map(size int) ([]byte, error) {
+func MapCode(size int) ([]byte, error) {
 	return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE|unix.PROT_EXEC, unix.MAP_PRIVATE|unix.MAP_ANON|unix.MAP_JIT)
 }
 
-func Unmap(b []byte) { unix.Munmap(b) }
+func UnmapCode(b []byte) { unix.Munmap(b) }
 
 // BeginWrite makes the code writable for this thread, which then cannot run
 // it; EndWrite makes [p, p+n) runnable again. The goroutine stays on its
@@ -41,20 +41,3 @@ func EndWrite(p unsafe.Pointer, n int) {
 	syscall_rawSyscall(icacheInvalidateAddr, uintptr(p), uintptr(n), 0)
 	runtime.UnlockOSThread()
 }
-
-// Every Apple silicon processor has the atomic instructions of ARMv8.1.
-const HostLSE = true
-
-const reserveFlags = unix.MAP_PRIVATE | unix.MAP_ANON
-
-// Reserve takes size bytes of address space that nothing can read or write
-// yet, Commit makes a whole number of pages of it usable, and Release gives
-// a reservation back. A page that is only reserved costs no memory, and an
-// access to it faults.
-func Reserve(size uint64) ([]byte, error) {
-	return unix.Mmap(-1, 0, int(size), unix.PROT_NONE, reserveFlags)
-}
-
-func Commit(b []byte) error { return unix.Mprotect(b, unix.PROT_READ|unix.PROT_WRITE) }
-
-func Release(b []byte) { unix.Munmap(b) }

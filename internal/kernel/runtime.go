@@ -8,7 +8,7 @@ import (
 	"math"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // swap runs compiled code, starting at resume, until it leaves for the host.
@@ -138,13 +138,13 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		return nil, err
 	}
 	code, unit := c.bytes()
-	mapped, err := jitmem.Map((len(code) + 1<<16) &^ (1<<16 - 1))
+	mapped, err := host.MapCode((len(code) + 1<<16) &^ (1<<16 - 1))
 	if err != nil {
 		return nil, err
 	}
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	copy(mapped, code)
-	jitmem.EndWrite(unsafe.Pointer(&mapped[0]), len(code))
+	host.EndWrite(unsafe.Pointer(&mapped[0]), len(code))
 	inst.code = mapped
 	defer func() {
 		if result == nil {
@@ -226,7 +226,7 @@ func (inst *Instance) constant(c Const) (uint64, error) {
 // Close gives the code's memory back. No task may be running.
 func (inst *Instance) Close() {
 	if inst.code != nil {
-		jitmem.Unmap(inst.code)
+		host.UnmapCode(inst.code)
 		inst.code = nil
 	}
 }

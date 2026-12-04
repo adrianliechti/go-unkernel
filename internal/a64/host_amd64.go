@@ -2,7 +2,7 @@ package a64
 
 import (
 	"encoding/binary"
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 	"unsafe"
 )
 
@@ -20,9 +20,9 @@ type hostState struct {
 // install copies host code to the arena and returns its address.
 func (e *Engine) install(b []byte) uintptr {
 	p := e.code[e.pos : e.pos+len(b)]
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	copy(p, b)
-	jitmem.EndWrite(unsafe.Pointer(&p[0]), len(p))
+	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
 	e.pos += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }
@@ -123,7 +123,7 @@ func (e *Engine) syncOut(regs []byte) {
 // patch makes the jump at site go to target.
 func (e *Engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	binary.LittleEndian.PutUint32(e.code[i+1:], uint32(int64(target)-int64(site)-5))
-	jitmem.EndWrite(unsafe.Pointer(&e.code[i]), 5)
+	host.EndWrite(unsafe.Pointer(&e.code[i]), 5)
 }

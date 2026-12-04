@@ -3,7 +3,7 @@ package x64
 import (
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 	"golang.org/x/sys/cpu"
 )
 
@@ -94,9 +94,9 @@ func hostYMM() bool { return SupportedISA&isaAVX != 0 && cpu.X86.HasAVX }
 // patch makes the jump at site go to target.
 func (e *engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	le.PutUint32(e.code[i+1:], uint32(int64(target)-int64(site)-5))
-	jitmem.EndWrite(unsafe.Pointer(&e.code[i]), 5)
+	host.EndWrite(unsafe.Pointer(&e.code[i]), 5)
 }
 
 // emitStubs makes the code that enters and leaves translated code. On the

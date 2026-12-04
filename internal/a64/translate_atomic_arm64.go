@@ -1,6 +1,6 @@
 package a64
 
-import "github.com/adrianliechti/roomette/internal/jitmem"
+import "github.com/adrianliechti/roomette/internal/host"
 
 // One guest CPU runs at a time and nothing else writes the guest's memory
 // while translated code runs, so the exclusive monitor is a slot that holds
@@ -81,7 +81,7 @@ func (t *translator) atomic(inst uint32) bool {
 	if inst&0x3f200c00 == 0x38200000 || inst>>23&1 != 0 && inst>>21&1 != 0 {
 		// An atomic operation or compare and swap: the host's own, on
 		// the host address. Rs and Rt may both be read and written.
-		if !jitmem.HostLSE {
+		if !host.ARM64.LSE {
 			return false
 		}
 		if inst&0x3f000000 == 0x08000000 {

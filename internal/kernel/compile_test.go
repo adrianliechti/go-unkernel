@@ -11,7 +11,7 @@ import (
 	"math/bits"
 	"testing"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 func TestFloatGlobalsWithZeroPages(t *testing.T) {
@@ -29,11 +29,11 @@ func TestFloatGlobalsWithZeroPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reserved, err := jitmem.Reserve(8 << 30)
+	reserved, err := host.Reserve(8 << 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer jitmem.Release(reserved)
+	defer host.Release(reserved)
 	inst, err := Instantiate(mod, Options{Memory: reserved[:0]})
 	if err != nil {
 		t.Fatal(err)

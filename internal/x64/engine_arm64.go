@@ -4,7 +4,7 @@ import (
 	"math/bits"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // What the engine (engine.go) needs of an AArch64 host.
@@ -77,7 +77,7 @@ const (
 // the first) and its minimum and maximum; NEP makes an instruction on one
 // number leave the rest of its destination as it was. Without them a
 // result that is a NaN is the interpreter's to compute.
-var hostFlagM, hostFlagM2, hostAFP = hostFeatures()
+var hostFlagM, hostFlagM2, hostAFP = host.ARM64.FlagM, host.ARM64.FlagM2, host.ARM64.AFP
 
 func hostOK() bool { return true }
 
@@ -109,9 +109,9 @@ func emptyTag(i uint64) uint64 {
 // patch makes the branch at site go to target.
 func (e *engine) patch(site, target uintptr) {
 	i := int(site - e.codeBase)
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	le.PutUint32(e.code[i:], 0x14000000|uint32((int64(target)-int64(site))>>2)&0x03ffffff)
-	jitmem.EndWrite(unsafe.Pointer(&e.code[i]), 4)
+	host.EndWrite(unsafe.Pointer(&e.code[i]), 4)
 }
 
 // emitStubs makes the code that enters and leaves translated code. On the

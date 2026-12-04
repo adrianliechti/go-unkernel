@@ -1,5 +1,7 @@
 package a64
 
+import "github.com/adrianliechti/roomette/internal/host"
+
 // The instructions of ARMv8.1 to ARMv8.6 that the interpreter (cpu.go and
 // the exec files, with pauth.go) runs, on an AArch64 host.
 //
@@ -20,6 +22,22 @@ type hostExt struct {
 }
 
 var hostHas = hostV86()
+
+// hostV86 says which of the instructions of ARMv8.1 to ARMv8.5 that
+// translated code copies the processor has.
+func hostV86() (h hostExt) {
+	p := &host.ARM64
+	h = hostExt{rdm: p.RDM, dotProd: p.DotProd, flagM: p.FlagM, flagM2: p.FlagM2, rpres: p.RPRES}
+	for _, f := range [...]struct {
+		has bool
+		isa uint64
+	}{{p.FP16, IsaFP16}, {p.FHM, IsaFHM}, {p.JSCVT, isaJSCVT}, {p.FCMA, IsaFCMA}, {p.FRINTTS, IsaFRINTTS}, {p.BF16, IsaBF16}, {p.AFP, IsaAFP}} {
+		if f.has {
+			h.fp |= f.isa
+		}
+	}
+	return h
+}
 
 // v86 translates the instructions of the extensions. done says that inst is
 // one of them, or one that the reference has to run because the guest does

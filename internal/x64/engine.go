@@ -12,7 +12,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 	x "golang.org/x/arch/x86/x86asm"
 )
 
@@ -286,7 +286,7 @@ func (e *engine) ready() bool {
 	if mib, err := strconv.Atoi(os.Getenv("ROOMETTE_NATIVE_CODE")); err == nil && mib >= 1 && mib <= 1024 {
 		size = min(mib<<20, maxCode)
 	}
-	code, err := jitmem.Map(size)
+	code, err := host.MapCode(size)
 	if err != nil {
 		e.failed = true
 		return false
@@ -308,7 +308,7 @@ func (e *engine) ready() bool {
 
 func (e *engine) close() {
 	if e.code != nil {
-		jitmem.Unmap(e.code)
+		host.UnmapCode(e.code)
 	}
 }
 
@@ -327,9 +327,9 @@ func (e *engine) space(base, pgd uint64) {
 // install copies host code to the arena and returns its address.
 func (e *engine) install(b []byte) uintptr {
 	p := e.code[e.pos : e.pos+len(b)]
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	copy(p, b)
-	jitmem.EndWrite(unsafe.Pointer(&p[0]), len(p))
+	host.EndWrite(unsafe.Pointer(&p[0]), len(p))
 	e.pos += len(p)
 	return uintptr(unsafe.Pointer(&p[0]))
 }

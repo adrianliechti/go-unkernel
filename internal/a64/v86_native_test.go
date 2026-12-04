@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/adrianliechti/roomette/internal/jitmem"
+	"github.com/adrianliechti/roomette/internal/host"
 )
 
 // The processor of every Apple silicon Mac since the M2 has the extensions
@@ -42,11 +42,11 @@ type nativeRunner struct {
 }
 
 func newNativeRunner(t *testing.T) *nativeRunner {
-	code, err := jitmem.Map(1 << 16)
+	code, err := host.MapCode(1 << 16)
 	if err != nil {
 		t.Skip("no executable memory:", err)
 	}
-	t.Cleanup(func() { jitmem.Unmap(code) })
+	t.Cleanup(func() { host.UnmapCode(code) })
 	return &nativeRunner{code: code}
 }
 
@@ -78,11 +78,11 @@ func (r *nativeRunner) run(s *nativeState, body []uint32) {
 	a.stpQ(2, 3, st, nsV+32)
 	a.ldrX(30, st, nsLR)
 	a.emit(0xd65f03c0) // ret
-	jitmem.BeginWrite()
+	host.BeginWrite()
 	for i, w := range a.w {
 		le.PutUint32(r.code[4*i:], w)
 	}
-	jitmem.EndWrite(unsafe.Pointer(&r.code[0]), 4*len(a.w))
+	host.EndWrite(unsafe.Pointer(&r.code[0]), 4*len(a.w))
 	enter(uintptr(unsafe.Pointer(&r.code[0])), uintptr(unsafe.Pointer(s)))
 }
 
