@@ -83,6 +83,11 @@ Run one with `go run ./examples/hello`.
 | [bench](examples/bench) | Fixed CPU, memory and disk workloads, timed. |
 | [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
 
+## Built on Roomette
+
+- [timmy](https://github.com/adrianliechti/timmy) builds and runs Linux containers on macOS, Windows and Linux from a single executable, with BuildKit, `crun` and Compose files. `linux/arm64` and `linux/amd64` images run on Roomette's two guest CPUs.
+- [mola](https://github.com/adrianliechti/mola) opens Debian's Bash on macOS, Windows and Linux from a single executable that holds the kernel and the Debian image, with the host's home directory mounted read-write.
+
 ## What runs
 
 The bundled kernel runs little-endian Linux ELF64 programs. Linux reads the machine type when a process calls `execve` and picks the guest CPU for it, so an ARM64 shell can start an x86-64 child and both share one kernel, one set of page tables and one file system.
@@ -121,13 +126,13 @@ The kernel bundle carries a template for a persistent ext4 data disk. `DataDiskT
 
 `Disk.Sync` selects what a guest flush, such as `fsync`, does to the backing file. Data the guest wrote survives the guest and the process in every mode.
 
-| Mode | After a power failure or host crash | Cost of a flush on an Apple M4 |
-| --- | --- | --- |
-| `SyncFull`, the default | Flushed data is on the drive. | About 4 ms |
-| `SyncOrdered` | The file system is consistent, but the last flushed data may be missing. | About 0.3 ms |
-| `SyncNone` | The file system may be corrupt. | None |
+| Mode | After a power failure or host crash |
+| --- | --- |
+| `SyncFull`, the default | Flushed data is on the drive. |
+| `SyncOrdered` | The file system is consistent, but the last flushed data may be missing. |
+| `SyncNone` | The file system may be corrupt. |
 
-`SyncOrdered` only differs on macOS, where a full flush makes the drive empty its cache. Other hosts treat it as `SyncFull`.
+`SyncOrdered` only differs on macOS, where a full flush makes the drive empty its cache and is much slower. Other hosts treat it as `SyncFull`.
 
 ## How it works
 
@@ -161,7 +166,7 @@ tools/cpu           the CPUs' conformance suite
 - WebAssembly operand-stack values stay in registers along straight-line code. The integer locals a function uses most, weighted by loop depth, get a register for the whole function.
 - Kernel memory is 3 GiB at the start of an 8 GiB address-space reservation. No address compiled code can form leaves the reservation, so loads and stores are unchecked. The price: an out-of-bounds kernel access crashes the process with a Go fatal error rather than making `Run` return an error.
 - Every Linux task has its own native stack, and all of them run on one goroutine: a task switch is a stack switch.
-- ext4 and its journal checksum all metadata with CRC32C. The kernel's `crc32c` hands buffers of 128 bytes and more to the host's CRC instructions; byte-at-a-time CRC was 8 percent of a database's initialisation.
+- The kernel's `crc32c`, which ext4 uses for all its metadata, runs on the host's CRC instructions.
 
 The compiler covers what the kernel uses and nothing more: one memory, one table, no SIMD, no integer–float conversions, at most one result. Anything else is an error when `Run` starts. Hosts other than ARM64 and x86-64 have no compiler, and `Run` returns an error there.
 
@@ -170,7 +175,7 @@ The compiler covers what the kernel uses and nothing more: one memory, one table
 Linux hands the user register frame, page tables and an instruction budget to the host through `cpu_run` (AArch64) or `cpu_x64_run` (x86-64). Both guest architectures share one design:
 
 - Translation is per physical page and independent of the virtual address, so every process that maps a library runs the same translation.
-- A load or store looks its guest page up in a table of 262,144 pages (1 GiB at a time, allocated only where used). Accesses within one block through an unchanged base register, such as a stack frame or one structure's fields, share a single lookup of up to 1 KiB.
+- A load or store looks its guest page up in a table. Accesses within one block through an unchanged base register, such as a stack frame or one structure's fields, share a single lookup.
 - Branches within a page jump straight to their target's translation. Calls, returns and cross-page branches go through a cache of block entry points, and a block that runs into an existing one jumps there instead of translating it twice.
 - Self-modifying and JIT-compiled code works. After the first store into a page with translated code, the guest writes freely; the next time code runs from that page, only the blocks whose bytes changed are retranslated. `ic ivau` and the kernel's own code writes trigger the same check.
 - Pending interrupts are raised between runs of translated code, never checked per block.
@@ -183,7 +188,7 @@ Linux hands the user register frame, page tables and an instruction budget to th
 
 **x86-64 on ARM64 hosts** keeps all sixteen general registers in X0–X15 and the XMM registers in V0–V15. N, Z and V map to SF, ZF and OF, and C to inverted CF, so every x86 condition is one ARM64 condition; each instruction computes only the flags something reads. SSE floating point uses FPCR's alternate handling where available (ARMv8.7, Apple M2 and later) to match x86 NaN and min/max behaviour. AVX and AVX2 become AdvSIMD on two 128-bit halves, FMA becomes FMADD/FMLA, and BMI and MOVBE become their ARM64 equivalents. SSE4.2 string compares, which glibc uses for `strcmp`, `strspn` and `strcspn`, are AdvSIMD code for every mode. Long 64-bit divisions run in a flag-preserving stub. Processors without the ARMv8.4/8.5 flag instructions run the same translations with a few more instructions.
 
-**In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them). In headless Chrome a shell loop and an x86-64 loop run about 20 times as fast as on the interpreters alone.
+**In a browser** ([examples/browser](examples/browser)), [`internal/a64/wasm`](internal/a64/wasm) and [`internal/x64/wasm`](internal/x64/wasm) translate the architectures' blocks to WebAssembly modules that the browser compiles, with the format, the block builder and the runtime of [`internal/wasm`](internal/wasm). They use the kernel's memory directly, keep guest registers in locals, and turn a compare and the branch that reads its flags into one comparison. A runtime module per architecture dispatches between blocks through a jump cache and fills a table of guest pages from the page tables, so the Go interpreters, compiled to WebAssembly and working on a copy of the kernel's memory, see only code that is cold, faults, and the instructions without a translation: x87, MMX and system instructions, and rare forms of the others (`WT_COVERAGE=1`, below, lists them).
 
 Faults, cross-page accesses and anything without a translation go back to the interpreter at the original instruction, with registers and flags exactly as the guest's processor would have left them. The interpreters raise SSE exceptions as an AMD EPYC does, masked or not, and implement every x86-64-v3 instruction.
 
@@ -192,24 +197,11 @@ Faults, cross-page accesses and anything without a translation go back to the in
 Both CPUs are checked against real hardware:
 
 - `go test -run TestCPUConformance -v .` compares both execution modes with records from native ARM64 and x86-64 Linux. `python3 tools/cpu/generate.py` reports dedicated forms and missing mnemonic families. [Conformance suite](tools/cpu)
-- The VEX decoder was checked against GNU objdump, LLVM and an AMD EPYC over half a million encodings. AVX, FMA and F16C floating point agree with the EPYC over 1.2 million cases — results, MXCSR flags and signals — including special values, every rounding mode, DAZ and FTZ.
-- AArch64 floating-point extensions were checked against an Apple M4 over 14 million cases.
+- The VEX decoder was checked against GNU objdump, LLVM and an AMD EPYC. AVX, FMA and F16C floating point agree with the EPYC in results, MXCSR flags and signals, including special values, every rounding mode, DAZ and FTZ.
+- AArch64 floating-point extensions were checked against an Apple M4.
 - Random differential tests compare both translators with the interpreter, and random programs with the hardware.
 - `TestCPULevels` runs a program built for each CPU level and compares its output with what an AMD EPYC and an Apple M4 printed.
 - `TestNative` compares an interpreted boot with a translated one.
-
-## Performance
-
-Startup times from process launch, with a fresh data directory each run and cached images:
-
-| Workload | Apple M4, arm64 image | Apple M4, amd64 image | AMD EPYC, arm64 image | AMD EPYC, amd64 image |
-| --- | ---: | ---: | ---: | ---: |
-| PostgreSQL 19, accepting connections | 1.6–1.75 s | 1.9–2.0 s | 4.6 s | 4.7–4.9 s |
-| Elasticsearch 9.5.7, started | 57 s | 74 s | 217 s | 244 s |
-
-x86-64 guests started out on the interpreter alone: PostgreSQL from the amd64 image took 206 s on the EPYC and about two minutes on the M4. Sharing page lookups between nearby accesses made guest Go code about a sixth faster on both hosts, and translating SSE4.2 string compares cut a loop of Ubuntu's BusyBox shell on the M4 from 1.99 s to 0.87 s. With AVX2 and MOVBE translated, glibc's AVX2 `strlen` scan runs a hundred times faster than in the interpreter and a short `memcmp` takes 10 ns instead of 38 ns.
-
-[examples/bench](examples/bench) times fixed CPU, memory and disk workloads on your own machine.
 
 ## Environment variables
 
@@ -218,8 +210,8 @@ x86-64 guests started out on the interpreter alone: PostgreSQL from the amd64 im
 | `ROOMETTE_NATIVE=0` | Run all guest user code in the Go interpreters. |
 | `ROOMETTE_X64_NATIVE=0` | Interpret x86-64 code while still translating AArch64 code. |
 | `ROOMETTE_X64_V3=0` | Offer x86-64 guests v2 and the scalar v3 extensions only. |
-| `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts (a branch reaches 128 MiB) and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
-| `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. Costs about a tenth. |
+| `ROOMETTE_NATIVE_CODE=<MiB>` | Code cache size. The defaults are 96 MiB for AArch64 guests, and for x86-64 guests 120 MiB on ARM64 hosts and 256 MiB on x86-64 hosts. The x86-64 cache is mapped when the first x86-64 program runs. |
+| `ROOMETTE_NATIVE_STATS=1` | Print what was translated and handed back, by instruction kind (`2`: by instruction), and time the run: translated code, translation, the kernel and each host call, with per-disk I/O. On macOS trust these over a CPU profile, which overcounts code that enters the kernel often. |
 | `ROOMETTE_A64_TESTS=<dir>` | Directory of the upstream static AArch64 instruction-test programs, for `TestNativeInstructions`. |
 
 The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer features than the bundle has.
@@ -227,13 +219,13 @@ The kernel command line takes `kw.isa=` and `kw.x86isa=` to offer guests fewer f
 ## Limitations
 
 - macOS on ARM64 and Linux on x86-64 are tested. Linux on ARM64 passes its tests inside a guest, where it boots a guest of its own. The Windows builds and macOS on x86-64 compile but have never run.
-- All guest threads share one CPU. A Java virtual machine, which compiles while it runs, is the slowest workload: its JIT competes with the program for that CPU, and its interpreter goes through the block-entry cache for every bytecode. On the M4, Elasticsearch fills the 96 MiB AArch64 code cache three times while starting; `-XX:TieredStopAtLevel=1` in `ES_JAVA_OPTS` cuts its start to 35 s.
-- x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter, at a few hundred nanoseconds each. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.
+- All guest threads share one CPU. A Java virtual machine, which compiles while it runs, is the slowest workload: its JIT competes with the program for that CPU, and its interpreter goes through the block-entry cache for every bytecode. `-XX:TieredStopAtLevel=1` shortens its start.
+- x87, MMX, system calls and string instructions other than repeated MOVS and STOS run in the x86-64 interpreter. On x86-64 hosts so do AVX gathers and masked moves; on ARM64 hosts signed divisions whose dividend has an upper half, VCVTPS2PH, VDPPS, VDPPD, horizontal sums and the approximations.
 - A guest offered fewer features than the bundle has (`kw.x86isa`) runs its x86-64 code on the interpreter alone. With `kw.isa`, one that lacks a floating-point extension or one of the eight ARMv8.0 optional extensions runs its AArch64 code on the interpreter alone; the others can be turned off one by one.
 - Translated SSE code on ARM64 hosts takes floating-point exceptions from FPSR, which also reports a denormal input where x86-64 does not.
 - Flags that nothing reads any more may differ in a signal handler's context from what the processor would have left. Code the kernel writes into a page is seen when the kernel flushes the mapping, as it does for `ptrace`, but not after a plain `read` into memory that code already ran from.
-- A system call crosses from compiled kernel code into Go and from there into translated code, and back. In a loop of nothing but system calls that is about a quarter of the time.
-- An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there, and each load or store costs about nine host instructions for its address lookup.
+- A system call crosses from compiled kernel code into Go and from there into translated code, and back, so code that makes many system calls runs slower.
+- An x86-64 host has fewer registers to spare than an AArch64 guest uses, so most AArch64 guest registers live in memory there.
 - AVX-512 (x86-64-v4) and SVE, SME and MTE are not implemented.
 
 ## Development

@@ -22,7 +22,7 @@ docker buildx build --no-cache-filter linker,kernel,boot,disk,bundle \
   --output type=local,dest=./out tools/kernel
 ```
 
-Run `go test -count=1 ./...` against the embedded result. For application checks, set Timmy's `ROOMETTE_KERNEL` to the absolute path to the freshly built `roomette.wasm`. The release checks cover guest boot, disk reads and writes, networking, PostgreSQL accepting connections, and single-node Elasticsearch returning green cluster health on arm64 and amd64 hosts.
+Run `go test -count=1 ./...` against the embedded result. For application checks, set [Timmy](https://github.com/adrianliechti/timmy)'s `ROOMETTE_KERNEL` to the absolute path to the freshly built `roomette.wasm`. The release checks cover guest boot, disk reads and writes, networking, PostgreSQL accepting connections, and single-node Elasticsearch returning green cluster health on arm64 and amd64 hosts.
 
 ## Port history
 
