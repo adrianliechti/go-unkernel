@@ -119,6 +119,40 @@ const (
 	stubFill             // memory.fill
 )
 
+// A memMode is how the module's code addresses its memory and its table,
+// which the machine's instructions for them depend on.
+type memMode struct {
+	// mem64: an address is 64 bits wide. Of those only the low 32 count,
+	// as if the address were 32 bits wide, unless wide is set: then the
+	// low maskBits count, for a memory of more than 4 GiB.
+	mem64, wide bool
+	maskBits    uint
+	// table64: so is an index into the table.
+	table64 bool
+}
+
+// modeOf is the mode for a module with a memory of size bytes.
+func modeOf(m *Module, size uint64) (mode memMode) {
+	if len(m.Mems) == 1 && m.Mems[0].Is64 {
+		mode.mem64 = true
+		if size > 1<<32 {
+			mode.wide, mode.maskBits = true, uint(bits.Len64(size-1))
+		}
+	}
+	mode.table64 = len(m.Tables) == 1 && m.Tables[0].Is64
+	return
+}
+
+// reserve is how much address space the memory needs from its start on, so
+// that no address the code forms leaves it: the bits of an address that
+// count, and an offset of up to 4 GiB after them.
+func (mode memMode) reserve() uint64 {
+	if mode.wide {
+		return 1<<mode.maskBits + 1<<32 + 1<<16
+	}
+	return 8 << 30
+}
+
 type compiler struct {
 	machine
 	m       *Module
@@ -147,9 +181,10 @@ type compiler struct {
 	err    error
 }
 
-// newCompiler makes a compiler for the module.
-func newCompiler(m *Module) *compiler {
+// newCompiler makes a compiler for the module, whose memory has size bytes.
+func newCompiler(m *Module, size uint64) *compiler {
 	c := &compiler{m: m, hooks: map[int]Hook{}}
+	c.memMode = modeOf(m, size)
 	// Types with the same signature share a number, which is what an
 	// indirect call compares.
 	for i, t := range m.Types {
@@ -210,6 +245,7 @@ func (c *compiler) module() (st stubs, err error) {
 				}
 				p := &pieces[k]
 				w := &compiler{m: m, typeIDs: c.typeIDs, hooks: c.hooks}
+				w.memMode = c.memMode
 				w.grow(p.size)
 				for fn := p.from; fn < p.to && w.err == nil; fn++ {
 					w.starts = append(w.starts, w.pos())
@@ -272,6 +308,27 @@ func (c *compiler) u32() uint32 {
 	}
 	c.pc += n
 	return uint32(v)
+}
+
+// offset reads the alignment and the offset of a load or a store. The
+// offset is less than 4 GiB, as the room after the memory is (reserve).
+func (c *compiler) offset() uint64 {
+	c.u32()
+	v, n := binary.Uvarint(c.body[min(c.pc, len(c.body)):])
+	if n <= 0 || v >= 1<<32 {
+		c.fail("bad offset, or one of 4 GiB or more")
+		return 0
+	}
+	c.pc += n
+	return v
+}
+
+// addrType is the type of an address, and of a size of the memory.
+func (c *compiler) addrType() ValType {
+	if c.mem64 {
+		return I64
+	}
+	return I32
 }
 
 func (c *compiler) s64() int64 {
@@ -1191,16 +1248,14 @@ func (c *compiler) instruction(op byte) {
 			c.release(x)
 		}
 	case op >= 0x28 && op <= 0x35: // loads
-		c.u32()
-		off := uint64(c.u32())
+		off := c.offset()
 		t := [...]ValType{I32, I64, F32, F64, I32, I32, I32, I32, I64, I64, I64, I64, I64, I64}[op-0x28]
 		a, oa := c.popReg()
 		d := c.dst(t, a, oa, noReg, false)
 		c.load(op, d.r, a, off)
 		c.done(d, t, a, oa, noReg, false)
 	case op >= 0x36 && op <= 0x3e: // stores
-		c.u32()
-		off := uint64(c.u32())
+		off := c.offset()
 		x, ox := c.popReg()
 		a, oa := c.popReg()
 		c.store(op, x, a, off)
@@ -1212,21 +1267,27 @@ func (c *compiler) instruction(op byte) {
 		}
 	case op == 0x3f: // memory.size
 		c.pc++
-		r := c.alloc(I32)
-		c.loadCtx(r, ctxMemPages, I32)
-		c.pushReg(r, I32)
+		t := c.addrType()
+		r := c.alloc(t)
+		c.loadCtx(r, ctxMemPages, t)
+		c.pushReg(r, t)
 	case op == 0x40: // memory.grow: the memory has the size it has
 		c.pc++
+		t := c.addrType()
 		x, ox := c.popReg()
-		pages, minus := c.alloc(I32), c.alloc(I32)
-		c.loadCtx(pages, ctxMemPages, I32)
-		c.movImm(minus, 0xffffffff)
-		cc := c.cmpZero(x, false)
-		d := c.dst(I32, x, ox, noReg, false)
-		c.selCond(d.r, cc, pages, minus, I32)
+		pages, minus := c.alloc(t), c.alloc(t)
+		c.loadCtx(pages, ctxMemPages, t)
+		if t == I64 {
+			c.movImm(minus, 0xffffffffffffffff)
+		} else {
+			c.movImm(minus, 0xffffffff)
+		}
+		cc := c.cmpZero(x, t == I64)
+		d := c.dst(t, x, ox, noReg, false)
+		c.selCond(d.r, cc, pages, minus, t)
 		c.release(pages)
 		c.release(minus)
-		c.done(d, I32, x, ox, noReg, false)
+		c.done(d, t, x, ox, noReg, false)
 	case op == 0x41: // i32.const
 		c.push(val{k: vConst, t: I32, bits: uint64(uint32(c.s64()))})
 	case op == 0x42: // i64.const
@@ -1327,7 +1388,11 @@ func (c *compiler) instruction(op byte) {
 		switch sub {
 		case 10, 11: // memory.copy, memory.fill
 			c.pc += 12 - int(sub)
-			c.args(&bulkType)
+			t := &bulkTypes[sub-10]
+			if c.mem64 {
+				t = &bulkTypes64[sub-10]
+			}
+			c.args(t)
 			c.calls = append(c.calls, callFix{c.call(), stubCopy - int(sub-10)})
 		default:
 			c.fail("unsupported instruction fc %d", sub)
@@ -1337,7 +1402,12 @@ func (c *compiler) instruction(op byte) {
 	}
 }
 
-var bulkType = FuncType{Params: []ValType{I32, I32, I32}}
+// What memory.copy(to, from, n) and memory.fill(to, byte, n) take, by the
+// width of an address.
+var (
+	bulkTypes   = [2]FuncType{{Params: []ValType{I32, I32, I32}}, {Params: []ValType{I32, I32, I32}}}
+	bulkTypes64 = [2]FuncType{{Params: []ValType{I64, I64, I64}}, {Params: []ValType{I64, I32, I64}}}
+)
 
 // unaryType is the type of the result of a one-operand instruction, or 0.
 func unaryType(op byte, from ValType) ValType {

@@ -26,7 +26,7 @@ func kernel(t testing.TB) *Module {
 // procs says.
 func compiled(t testing.TB, m *Module, procs int) []byte {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
-	c := newCompiler(m)
+	c := newCompiler(m, 3<<30)
 	if _, err := c.module(); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func BenchmarkKernelCompile(b *testing.B) {
 	}
 	b.SetBytes(int64(body))
 	for b.Loop() {
-		c := newCompiler(m)
+		c := newCompiler(m, 3<<30)
 		if _, err := c.module(); err != nil {
 			b.Fatal(err)
 		}

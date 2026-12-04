@@ -98,9 +98,16 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	if cap(o.Memory) == 0 {
 		return nil, errors.New("kernel: zero-page memory needs a reserved address range")
 	}
+	if m.Mems[0].Shared {
+		return nil, errors.New("kernel: a module with shared memory")
+	}
+	mode := modeOf(m, uint64(len(o.Memory)))
+	if mode.wide && uint64(cap(o.Memory)) < mode.reserve() {
+		return nil, fmt.Errorf("kernel: memory of %d bytes needs %d bytes of reserved address range", len(o.Memory), mode.reserve())
+	}
 	// Check all active segments before writing to the caller's memory.
 	for _, d := range m.Datas {
-		if _, ok := d.Offset.offset(len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
+		if _, ok := d.Offset.offset(mode.mem64, len(d.Bytes), len(o.Memory)); !d.Passive && !ok {
 			return nil, errors.New("kernel: data outside the memory")
 		}
 	}
@@ -113,7 +120,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	} else if inst.stack < 0 {
 		return nil, errors.New("kernel: negative task stack size")
 	}
-	c := newCompiler(m)
+	c := newCompiler(m, uint64(len(o.Memory)))
 	for name, h := range o.Hooks {
 		e, ok := m.Exports[name]
 		if !ok || e.Kind != KindFunc || int(e.Index) < m.ImportedFuncs {
@@ -164,6 +171,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	inst.ctx[ctxMem] = uint64(uintptr(unsafe.Pointer(unsafe.SliceData(o.Memory))))
 	inst.ctx[ctxMemBytes] = uint64(len(o.Memory))
 	inst.ctx[ctxMemPages] = uint64(len(o.Memory) / pageSize)
+	inst.ctx[ctxMemMask] = 1<<mode.maskBits - 1
 	for i, g := range m.Globals {
 		v, err := inst.constant(g.Init)
 		if err != nil {
@@ -183,7 +191,7 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 		if e.Passive {
 			continue
 		}
-		at, ok := e.Offset.offset(len(e.Funcs), len(inst.table))
+		at, ok := e.Offset.offset(mode.table64, len(e.Funcs), len(inst.table))
 		if !ok {
 			return nil, errors.New("kernel: elements outside the table")
 		}
@@ -207,9 +215,14 @@ func Instantiate(m *Module, o Options) (result *Instance, err error) {
 	return inst, nil
 }
 
-// With no imported globals, an active segment's offset must be an i32.const.
-func (c Const) offset(size, limit int) (int, bool) {
-	return int(c.Value), c.Op == 0x41 && size <= limit && c.Value <= uint64(limit-size)
+// With no imported globals, an active segment's offset must be a constant
+// of the type that its memory or table is indexed with.
+func (c Const) offset(is64 bool, size, limit int) (int, bool) {
+	op := byte(0x41)
+	if is64 {
+		op = 0x42
+	}
+	return int(c.Value), c.Op == op && size <= limit && c.Value <= uint64(limit-size)
 }
 
 func (inst *Instance) constant(c Const) (uint64, error) {

@@ -63,6 +63,7 @@ const (
 var intConds = [...]cond{ccE, ccNE, ccL, ccB, ccG, ccA, ccLE, ccBE, ccGE, ccAE}
 
 type machine struct {
+	memMode
 	b       []byte
 	trapAt  int
 	hookAt  int
@@ -399,7 +400,7 @@ func (m *machine) callSlot(off int32) { m.ins(0, false, 2, frame(off), false, 0x
 // indirect checks that entry x of the table is a function of type typeID
 // and writes its address to the frame at off.
 func (m *machine) indirect(x reg, typeID uint32, at int32) {
-	m.mov(false, tmpReg, xr(x))
+	m.mov(m.table64, tmpReg, xr(x))
 	m.alu(xCmp, true, tmpReg, ctxWord(ctxTableLen))
 	m.trapIf(ccAE, trapTable)
 	m.ins(0, true, 4, xr(tmpReg), false, 0xc1) // shl r11, 4
@@ -452,9 +453,21 @@ func (m *machine) selCond(d reg, cc cond, x, y reg, _ ValType) {
 	}
 }
 
-// Memory. The address is the memory's plus a, plus off.
+// Memory. The address is the memory's plus a, plus off: a 32-bit address
+// has nothing above its 32 bits. Of a 64-bit address it is the 32 bits, or
+// the bits that count (wide): whatever a is, the sum is inside what the
+// memory reserves.
 
 func (m *machine) address(a reg, off uint64) opnd {
+	switch {
+	case m.wide:
+		m.mov(true, tmpReg2, xr(a))
+		m.alu(xAnd, true, tmpReg2, ctxWord(ctxMemMask))
+		a = tmpReg2
+	case m.mem64:
+		m.mov(false, tmpReg2, xr(a))
+		a = tmpReg2
+	}
 	if off < 1<<31 {
 		return memAt(a, int32(off))
 	}
@@ -931,6 +944,16 @@ func (m *machine) preamble(imports int) (s stubs) {
 	// memory.copy(to, from, n) and memory.fill(to, byte, n), in RDI, RSI
 	// and RDX. Both first check the range.
 	inside := func(r reg) {
+		if m.mem64 {
+			// The sum of two 64-bit numbers may wrap.
+			m.alu(xCmp, true, rdx, ctxWord(ctxMemBytes))
+			m.trapIf(ccA, trapMemory)
+			m.mov(true, rax, ctxWord(ctxMemBytes))
+			m.alu(xSub, true, rax, xr(rdx))
+			m.alu(xCmp, true, r, xr(rax))
+			m.trapIf(ccA, trapMemory)
+			return
+		}
 		m.ins(0, true, rax, opnd{mem: true, reg: uint8(r), index: rdx}, false, 0x8d) // lea rax, [r + rdx]
 		m.alu(xCmp, true, rax, ctxWord(ctxMemBytes))
 		m.trapIf(ccA, trapMemory)
