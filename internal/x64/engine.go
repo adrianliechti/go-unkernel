@@ -219,6 +219,11 @@ func (u *usedList) add(i uint32, empty func(uint32) bool) {
 	}
 }
 
+// reset empties the list, whose table is empty: what it is tidied at starts
+// again, so that a list of many places does not leave the next one to grow
+// as long before it is tidied.
+func (u *usedList) reset() { u.at, u.tidy = u.at[:0], 0 }
+
 type engine struct {
 	c          *CPU
 	st         *state
@@ -377,11 +382,11 @@ func (e *engine) forgetCode() {
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
-	e.jcUsed.at = e.jcUsed.at[:0]
+	e.jcUsed.reset()
 	for _, i := range e.xUsed.at {
 		e.xtab[i] = xEntry{vpn: noPage}
 	}
-	e.xUsed.at = e.xUsed.at[:0]
+	e.xUsed.reset()
 	for _, w := range e.ranUsed {
 		e.ran[w] = 0
 	}
@@ -402,7 +407,7 @@ func (e *engine) forget() {
 		tag := emptyTag(uint64(i))
 		e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
 	}
-	e.tlbUsed.at = e.tlbUsed.at[:0]
+	e.tlbUsed.reset()
 	if e.c.closed != nil {
 		e.c.closed()
 	}
@@ -434,59 +439,67 @@ func (e *engine) flush(start, end uint64) {
 		return
 	}
 	in := func(vpn uint64) bool { return vpn-first <= last-first }
-	if last-first < 16 {
-		code := false
+	// The table of pages: by the places of the range's pages, or by its
+	// entries in use if those are fewer.
+	if last-first < 16 || last-first < uint64(len(e.tlbUsed.at)) {
 		for vpn := first; vpn <= last; vpn++ {
 			i := vpn & (tlbSize - 1)
 			if t := &e.st.tlb[i]; t.rtag == vpn<<12 || t.wtag == vpn<<12 {
 				e.dropTLB(i)
 			}
-			word, bit := ranBit(vpn)
-			code = code || e.ran[word]&bit != 0
 		}
-		// The page before the first one may have blocks that end in it.
-		if word, bit := ranBit(first - 1); e.tailed[word]&bit != 0 {
-			e.unmap(first - 1)
-		}
-		if code {
-			for vpn := first; vpn <= last; vpn++ {
-				e.unmap(vpn)
+	} else {
+		for _, i := range e.tlbUsed.at {
+			if t := &e.st.tlb[i]; in(t.rtag>>12) || in(t.wtag>>12) {
+				e.dropTLB(uint64(i))
 			}
 		}
-		return
 	}
-	first--
-	for _, i := range e.tlbUsed.at {
-		if t := &e.st.tlb[i]; in(t.rtag>>12) || in(t.wtag>>12) {
-			e.dropTLB(uint64(i))
+	// The page before the first one may have blocks that end in it.
+	if word, bit := ranBit(first - 1); e.tailed[word]&bit != 0 {
+		e.unmap(first - 1)
+	}
+	// What says where code is, if code ran from one of the pages: most
+	// ranges that are flushed are data.
+	code := false
+	for vpn := first; vpn <= last && !code; vpn++ {
+		word, bit := ranBit(vpn)
+		code = e.ran[word]&bit != 0
+	}
+	switch {
+	case !code:
+	case last-first < 16:
+		for vpn := first; vpn <= last; vpn++ {
+			e.unmap(vpn)
 		}
-	}
-	for _, i := range e.xUsed.at {
-		if x := &e.xtab[i]; in(x.vpn) {
-			*x = xEntry{vpn: noPage}
+	default:
+		for _, i := range e.xUsed.at {
+			if x := &e.xtab[i]; in(x.vpn) {
+				*x = xEntry{vpn: noPage}
+			}
 		}
-	}
-	for _, i := range e.jcUsed.at {
-		if j := &e.st.jc[i]; j.host != 0 && in(-j.neg>>12) {
-			*j = jcEntry{neg: emptyNeg(uint64(i))}
+		for _, i := range e.jcUsed.at {
+			if j := &e.st.jc[i]; j.host != 0 && in(-j.neg>>12) {
+				*j = jcEntry{neg: emptyNeg(uint64(i))}
+			}
 		}
 	}
 }
 
 // flushSpace is flush of the address space whose page tables are at pgd,
-// in the physical memory at base, which need not be the one that runs: if
-// the engine kept what it knew of that one, it is the one that runs
-// afterwards.
+// in the physical memory at base, which need not be the one that runs: what
+// the engine kept of another one it forgets. The kernel flushes the address
+// space that it is about to run, as when it switches to one that changed.
 func (e *engine) flushSpace(base, pgd, start, end uint64) {
 	if e.st == nil {
 		return
 	}
 	if end != 0 && (base != e.base || pgd != e.pgd) {
-		if base != e.base || e.keeps(pgd) < 0 {
-			e.stats.Flushes++
-			return
+		e.stats.Flushes++
+		if i := e.keeps(pgd); i >= 0 && base == e.base {
+			e.kept[i].pgd = noPage
 		}
-		e.use(pgd)
+		return
 	}
 	e.flush(start, end)
 }
@@ -918,9 +931,6 @@ func (e *engine) tailKept(next uint64) bool {
 	return p != nil && !p.loose
 }
 
-// findLoose is find for a page that something stores into unheard, or
-// whose blocks end in such a page: the block that starts at pc, if it is
-// what the guest has there now.
 // lead puts the blocks of page pg in the jump cache, for the guest page of
 // pc: code gets to them next, and they are good too. They take no place
 // that another block has.
@@ -934,6 +944,9 @@ func (e *engine) lead(pg *page, pc uint64) {
 	}
 }
 
+// findLoose is find for a page that something stores into unheard, or
+// whose blocks end in such a page: the block that starts at pc, if it is
+// what the guest has there now.
 func (e *engine) findLoose(pc uint64, pg *page) *block {
 	off := uint16(pc & 0xfff)
 	for range 2 {

@@ -56,8 +56,8 @@ func (e *engine) use(pgd uint64) {
 	e.stats.Switches++
 	next := e.keeps(pgd)
 	if e.pgd != noPage {
-		if at := e.vacant(next); at >= 0 && !e.stash(&e.kept[at]) {
-			e.kept[at].pgd = noPage
+		if at := e.vacant(next); at >= 0 {
+			e.stash(&e.kept[at])
 		}
 	}
 	e.forget()
@@ -86,10 +86,11 @@ func (e *engine) vacant(not int) int {
 }
 
 // stash keeps the entries in use of the address space that runs in sp, but
-// for those to store through, and reports whether there were few enough.
-func (e *engine) stash(sp *keptSpace) bool {
+// for those to store through, if there are few enough: else sp stays as it
+// was.
+func (e *engine) stash(sp *keptSpace) {
 	if len(e.tlbUsed.at)+len(e.xUsed.at) > keptEntries {
-		return false
+		return
 	}
 	sp.pgd, sp.changes, sp.left = e.pgd, e.changes, e.stats.Switches
 	sp.tlb, sp.x, sp.ran, sp.tailed = sp.tlb[:0], sp.x[:0], sp.ran[:0], sp.tailed[:0]
@@ -114,7 +115,6 @@ func (e *engine) stash(sp *keptSpace) bool {
 			sp.tailed = append(sp.tailed, keptEntry[uint64]{uint32(w), e.tailed[w]})
 		}
 	}
-	return true
 }
 
 // unstash puts the entries that sp keeps back in the tables, which are

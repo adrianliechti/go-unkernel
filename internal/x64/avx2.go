@@ -18,8 +18,7 @@ func (c *CPU) avx2() bool {
 	switch i.Op {
 	case x.VBROADCASTSS, x.VBROADCASTSD, x.VPBROADCASTB, x.VPBROADCASTW, x.VPBROADCASTD, x.VPBROADCASTQ,
 		x.VBROADCASTF128, x.VBROADCASTI128:
-		n := map[x.Op]int{x.VBROADCASTSS: 4, x.VBROADCASTSD: 8, x.VPBROADCASTB: 1, x.VPBROADCASTW: 2,
-			x.VPBROADCASTD: 4, x.VPBROADCASTQ: 8, x.VBROADCASTF128: 16, x.VBROADCASTI128: 16}[i.Op]
+		n := elementBytes(i.Op)
 		s, ok := c.vread(b)
 		if !ok {
 			return false
