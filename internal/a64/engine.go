@@ -412,8 +412,11 @@ func (u *usedList) add(i uint32, empty func(uint32) bool) {
 	}
 }
 
-// reset empties the list, whose table is empty.
-func (u *usedList) reset() { u.at, u.tidy = u.at[:0], 0 }
+// reset empties the list, whose table is empty. What the list is tidied at
+// stays: a table that is emptied at each switch of address space fills
+// again to about as many places, which a list tidied from the start would
+// sort again and again.
+func (u *usedList) reset() { u.at = u.at[:0] }
 
 // Whether a place of the table of pages, of the executable pages or of
 // the jump cache is empty, for usedList.

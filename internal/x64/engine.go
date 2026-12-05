@@ -219,10 +219,11 @@ func (u *usedList) add(i uint32, empty func(uint32) bool) {
 	}
 }
 
-// reset empties the list, whose table is empty: what it is tidied at starts
-// again, so that a list of many places does not leave the next one to grow
-// as long before it is tidied.
-func (u *usedList) reset() { u.at, u.tidy = u.at[:0], 0 }
+// reset empties the list, whose table is empty. What the list is tidied at
+// stays: a table that is emptied at each switch of address space fills
+// again to about as many places, which a list tidied from the start would
+// sort again and again.
+func (u *usedList) reset() { u.at = u.at[:0] }
 
 type engine struct {
 	c          *CPU
