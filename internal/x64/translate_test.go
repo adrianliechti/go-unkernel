@@ -110,6 +110,16 @@ var snippets = []struct {
 		64 48 8b 04 25 10 00 00 00  64 48 89 0c 25 18 00 00 00  64 48 03 5e 08  65 8a 0c 25 01 00 00 00`},
 	{name: "code that writes code", at: 0x1000, rwx: true, code: `
 		b9 03 00 00 00  bb 00 00 00 00  83 c3 01  80 05 f8 ff ff ff 01  48 ff c9  75 f1`},
+	// Among several CPUs (ROOMETTE_TEST_SHARED) these are the host's atomic
+	// instructions on an ARM64 host: of each size, with PUSHF after them
+	// for their flags; a CMPXCHG that stores and one that does not; one
+	// misaligned, which the interpreter does; and the stack's barrier.
+	{name: "locked instructions", code: `
+		f0 48 01 02  9c  f0 48 83 42 08 05  9c  f0 29 4a 10  9c  f0 66 21 5a 12  9c  f0 08 62 14  9c
+		f0 48 31 72 18  9c  f0 48 ff 42 20  9c  f0 ff 4a 24  9c  f0 48 f7 52 28  48 87 42 30
+		f0 48 0f c1 4a 38  9c  f0 48 0f b1 5a 40  9c  48 8b 42 48  f0 48 0f b1 5a 48  9c
+		f0 0f b0 62 50  9c  f0 48 01 42 59  9c  f0 48 83 0c 24 00  9c  f0 66 ff 4a 60  9c
+		f0 86 62 68  f0 66 0f c1 5a 6a  9c`},
 	{name: "a store to a page that may not be written", code: `48 89 e0  48 a3 00 30 00 00 00 00 00 00  48 89 04 25 08 30 00 00`, event: fault},
 	{name: "a load from no page", code: `48 ff c0  48 8b 04 25 00 80 00 00`, event: fault},
 	{name: "a load that spans two pages", code: `48 ff c3  48 8b 04 25 fc 2f 00 00  0f 10 04 25 f8 2f 00 00  48 03 04 25 f9 2f 00 00`},
