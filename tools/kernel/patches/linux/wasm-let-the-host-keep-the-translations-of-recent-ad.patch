@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Fri, 4 Dec 2026 23:45:00 +0000
+Subject: [PATCH] wasm: let the host keep the translations of recent address
+ spaces
+
+Every switch to another mm called kw_set_pgd(), which had the host drop
+all it knew of user memory: its TLB, its jump cache and the pages it had
+found code at. Two programs that take turns, as the two ends of a pipe
+do, then found each page and each block of code again after every
+switch: in a dd | cat pipeline that was more host time outside
+translated code than in it.
+
+Keep them, as a processor with address-space IDs does. Each flush of an
+mm's mappings now makes the mm's generation one more (kw_gen), each CPU
+keeps up to which generation the host's translations of its loaded mm
+are flushed, and of the three mms it left last, up to which they were
+when it left them. switch_mm() has the host take an mm's translations
+back with kw_switch_pgd(), and keep them, only if no flush of the mm came
+since; otherwise the host drops them, and only them: kw_flush_tlb_mm().
+A new mm gets an id that no other mm ever has (kw_id), so that a CPU
+does not take it for a freed one at the same address, and the first
+time a CPU loads it the host drops what it has of its page table, which
+a freed mm may have had.
+
+Flushes of an mm still go only to the CPUs that have it loaded: a
+flusher makes the generation before it reads the mask, and a CPU that
+loads an mm reads the generation after it is in the mask, with a full
+barrier in each. A flush of everything (flush_tlb_all(), a flush that
+passed a lazy CPU by) drops every address space's translations, and the
+teardown of an mm has the host forget its own and keep the others'.
+
+A host that keeps one address space's translations and drops them when
+the page table changes, as every host did, sees the same as before.
+---
+ arch/wasm/include/asm/kw_emu.h      |  10 +-
+ arch/wasm/include/asm/mmu.h         |   5 +
+ arch/wasm/include/asm/mmu_context.h |   3 +
+ arch/wasm/kernel/kwemu_stub.c       |   6 +
+ arch/wasm/mm/tlb.c                  | 204 ++++++++++++++++++++++++----
+ 5 files changed, 198 insertions(+), 30 deletions(-)
+
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+index 5829882c7..f88f1791b 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -194,7 +194,15 @@ uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
+ /* Switch address space: sets cpu->pgd, drops the TLB and the exclusive monitor. */
+ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
+ 
+-void kw_flush_tlb_all(struct kw_cpu *cpu);
++/*
++ * Switch address space without dropping what the host keeps of others:
++ * with keep, also what it kept of the one at pgd, which the kernel did not
++ * change since this CPU last had it. Clears the exclusive monitor.
++ */
++void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep);
++
++void kw_flush_tlb_all(struct kw_cpu *cpu);	/* of every address space */
++void kw_flush_tlb_mm(struct kw_cpu *cpu);	/* all of cpu->pgd's */
+ void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
+ 
+ /*
+diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
+index af9b5d895..c2f3186b7 100644
+--- a/arch/wasm/include/asm/mmu.h
++++ b/arch/wasm/include/asm/mmu.h
+@@ -3,11 +3,16 @@
+ #ifndef _ASM_WASM_MMU_H
+ #define _ASM_WASM_MMU_H
+ 
++#include <linux/types.h>
++
+ typedef struct {
+ 	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
+ #ifdef CONFIG_WASM_X86
+ 	unsigned long vdso;	/* an x86 task's vDSO (asm/x86.h), else 0 */
+ #endif
++	/* What the host's translations of the mm are known by (mm/tlb.c). */
++	u64 kw_id;		/* no other mm ever has it */
++	atomic64_t kw_gen;	/* one more for each flush of its mappings */
+ } mm_context_t;
+ 
+ #endif /* _ASM_WASM_MMU_H */
+diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
+index b89ef7b60..d761c7fd6 100644
+--- a/arch/wasm/include/asm/mmu_context.h
++++ b/arch/wasm/include/asm/mmu_context.h
+@@ -20,6 +20,9 @@ static inline void activate_mm(struct mm_struct *prev, struct mm_struct *next)
+ void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk);
+ #endif
+ 
++#define init_new_context init_new_context
++int init_new_context(struct task_struct *tsk, struct mm_struct *mm);
++
+ void kw_mm_release(struct mm_struct *mm);
+ 
+ #define destroy_context destroy_context
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+index 2022c1ebd..7a98318d6 100644
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -23,7 +23,13 @@ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd)
+ 	cpu->pgd = pgd;
+ }
+ 
++void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep)
++{
++	cpu->pgd = pgd;
++}
++
+ void kw_flush_tlb_all(struct kw_cpu *cpu) { }
++void kw_flush_tlb_mm(struct kw_cpu *cpu) { }
+ void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end) { }
+ void kw_clear_reservation(struct kw_cpu *cpu) { }
+ 
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+index 80e9d8095..3434fc998 100644
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -1,7 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * The kwemu software CPU: one per kernel CPU. Its translation cache plays
+- * the role of the TLB for the currently loaded user page table.
++ * the role of the TLB for the currently loaded user page table, and for a
++ * few that the CPU loaded before (below, "Address spaces kept").
+  *
+  * SMP: each CPU's kwemu belongs to its own thread, so another CPU's TLB is
+  * flushed by an IPI to it (smp_call_function_many(), waiting for the
+@@ -43,6 +44,127 @@ struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)kw_cpu_storage;
+ static struct mm_struct *kw_loaded_mm;
+ #endif
+ 
++/*
++ * Address spaces kept. The host keeps its translations of the page tables
++ * that a CPU loaded last, besides the loaded one's, as a processor with
++ * address-space IDs does: a CPU that switches back to an mm takes them up
++ * where they were (kw_switch_pgd() with keep), and does not find its pages
++ * and its code again one miss at a time. It may only if nothing of the mm
++ * changed meanwhile, and once the CPU leaves an mm, flushes of it neither
++ * reach the CPU nor wait for it (mm_cpumask). So each flush of an mm's
++ * mappings makes the mm's generation one more (kw_gen), each CPU keeps up
++ * to which generation the host's translations of its loaded mm are flushed
++ * (kw_done), and of the mms it left last, up to which they were when it
++ * left them (kw_left). A CPU takes the host's translations of an mm back
++ * only if its generation is still that; else it has the host drop them.
++ *
++ * A new mm has an id that no other mm ever has (kw_id), so that a CPU does
++ * not take one for a freed one at the same address; its page table may be
++ * one that a freed mm had, and the first time it is loaded on a CPU the
++ * host drops what it has of that page table.
++ *
++ * SMP: a flusher makes the generation before it reads the mask, and a CPU
++ * that loads an mm reads the generation after it is in the mask, with a
++ * full barrier in each: either the flusher finds the CPU and waits for it,
++ * or the CPU finds the generation that the flush made. A flush of a range
++ * moves kw_done on only if it is the next one: another CPU's flush may get
++ * here before an older one whose IPI is still on its way. kw_done then
++ * stays behind until a flush of the whole mm, and if the CPU leaves the mm
++ * before, it has the host drop its translations when it comes back, as it
++ * did every time before it kept them.
++ */
++#define KW_KEPT 3
++
++struct kw_kept {
++	struct {
++		u64 id;		/* 0: none */
++		u64 gen;
++	} mm[KW_KEPT];		/* the one left last first */
++};
++
++#ifdef CONFIG_SMP
++static DEFINE_PER_CPU(u64, kw_done_pcpu);
++static DEFINE_PER_CPU(struct kw_kept, kw_left_pcpu);
++#define kw_done (*this_cpu_ptr(&kw_done_pcpu))
++#define kw_left (*this_cpu_ptr(&kw_left_pcpu))
++#else
++static u64 kw_done;
++static struct kw_kept kw_left;
++#endif
++
++static atomic64_t kw_mm_ids = ATOMIC64_INIT(0);
++
++int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
++{
++	mm->context.kw_id = atomic64_inc_return(&kw_mm_ids);
++	atomic64_set(&mm->context.kw_gen, 0);
++	return 0;
++}
++
++/* The CPU leaves the loaded mm: the host keeps what it has of it. */
++static void kw_keep(struct mm_struct *mm)
++{
++	struct kw_kept *k = &kw_left;
++
++	if (!mm->context.kw_id)
++		return;		/* init_mm: no user code runs in it */
++	memmove(&k->mm[1], &k->mm[0], (KW_KEPT - 1) * sizeof(k->mm[0]));
++	k->mm[0].id = mm->context.kw_id;
++	k->mm[0].gen = kw_done;
++}
++
++/* Forget the record of the mm with @id; return its generation, or U64_MAX. */
++static u64 kw_unkeep(u64 id)
++{
++	struct kw_kept *k = &kw_left;
++	u64 gen;
++	int i;
++
++	for (i = 0; id && i < KW_KEPT; i++) {
++		if (k->mm[i].id != id)
++			continue;
++		gen = k->mm[i].gen;
++		memmove(&k->mm[i], &k->mm[i + 1],
++			(KW_KEPT - 1 - i) * sizeof(k->mm[0]));
++		k->mm[KW_KEPT - 1].id = 0;
++		return gen;
++	}
++	return U64_MAX;
++}
++
++/*
++ * Load @next's page table. SMP: with this CPU in @next's mm_cpumask, and a
++ * full barrier since (above).
++ */
++static void kw_load(struct mm_struct *next)
++{
++	u64 gen = atomic64_read(&next->context.kw_gen);
++
++	kw_switch_pgd(wasm_kw_cpu, __pa(next->pgd),
++		      kw_unkeep(next->context.kw_id) == gen);
++	kw_done = gen;
++}
++
++/*
++ * Flush [@start, @end) of the loaded mm, or all of it if @end is 0, for the
++ * flush that made its generation @gen.
++ */
++static void kw_flush_loaded(unsigned long start, unsigned long end, u64 gen)
++{
++	u64 now;
++
++	if (end) {
++		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		if (gen == kw_done + 1)
++			kw_done = gen;
++		return;
++	}
++	/* Of everything up to now, also what this CPU has not heard of yet. */
++	now = atomic64_read(&kw_loaded_mm->context.kw_gen);
++	kw_flush_tlb_mm(wasm_kw_cpu);
++	kw_done = now;
++}
++
+ static int __init kw_cpu_setup(void)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+@@ -96,7 +218,8 @@ void kw_cpu_start(void)
+  * kwemu walks the table only when it runs user code and caches no table
+  * entries, so page tables may be freed without its answer as well (x86
+  * still waits then, for its hardware's speculative walks). Switching to
+- * another mm drops everything anyway (kw_set_pgd()).
++ * another mm with the mark drops everything: the flush that passed the
++ * CPU by may have been of every mm (flush_tlb_all()).
+  */
+ static DEFINE_PER_CPU(int, kw_tlb_lazy);
+ static DEFINE_PER_CPU(int, kw_tlb_stale);
+@@ -133,6 +256,8 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	       struct task_struct *task)
+ {
+ #ifdef CONFIG_SMP
++	bool stale;
++
+ 	if (next == kw_loaded_mm) {
+ 		if (this_cpu_read(kw_tlb_lazy)) {
+ 			this_cpu_write(kw_tlb_lazy, 0);
+@@ -147,23 +272,28 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	/* In use from here: a flusher that sees the mask bit below waits. */
+ 	this_cpu_write(kw_tlb_lazy, 0);
+ 	smp_mb();
++	stale = this_cpu_read(kw_tlb_stale);
+ 	this_cpu_write(kw_tlb_stale, 0);
++	if (stale)
++		kw_flush_tlb_all(wasm_kw_cpu);
+ #else
+ 	if (next == kw_loaded_mm)
+ 		return;
+ #endif
++	kw_keep(kw_loaded_mm);
+ #ifdef CONFIG_SMP
+ 	/*
+ 	 * In the mask before the page table is loaded: a flush from now on
+-	 * reaches this CPU, and kw_set_pgd() drops everything older. The
+-	 * previous mm is still referenced (lazy TLB refcount), and nothing of
+-	 * it stays cached here.
++	 * reaches this CPU, and the generation tells it of those before. The
++	 * previous mm is still referenced (lazy TLB refcount); flushes of it
++	 * no longer reach this CPU, whose record says up to where they did.
+ 	 */
+ 	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
+-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	smp_mb();
++	kw_load(next);
+ 	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
+ #else
+-	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_load(next);
+ #endif
+ 	kw_loaded_mm = next;
+ }
+@@ -172,18 +302,18 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ struct kw_flush {
+ 	struct mm_struct *mm;	/* NULL: every mm */
+ 	unsigned long start, end;	/* end 0: the whole mm */
++	u64 gen;		/* the mm's generation that the flush made */
+ };
+ 
++/* Another mm than the loaded one: its generation tells this CPU. */
+ static void kw_flush_local(void *info)
+ {
+ 	const struct kw_flush *f = info;
+ 
+-	if (f->mm && f->mm != kw_loaded_mm)
+-		return;
+-	if (f->end)
+-		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
+-	else
++	if (!f->mm)
+ 		kw_flush_tlb_all(wasm_kw_cpu);
++	else if (f->mm == kw_loaded_mm)
++		kw_flush_loaded(f->start, f->end, f->gen);
+ }
+ 
+ /*
+@@ -240,18 +370,24 @@ static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
+ 	put_cpu();
+ }
+ 
+-/* Flush here and on every other CPU that has @mm loaded. */
++/*
++ * Flush here and on every other CPU that has @mm loaded: the new generation
++ * first, and then, after a full barrier, the mask (above, "Address spaces
++ * kept").
++ */
+ static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end)
+ {
+ 	struct kw_flush f = { .mm = mm, .start = start, .end = end };
+ 
++	f.gen = atomic64_inc_return(&mm->context.kw_gen);
++	smp_mb();
+ 	kw_flush_cpus(mm_cpumask(mm), &f);
+ }
+ 
+ /*
+- * Every CPU. One in lazy TLB mode need not answer either: it flushes when
+- * it takes its mm again, and another mm drops everything (kw_set_pgd()).
++ * Every CPU. One in lazy TLB mode need not answer either: it flushes
++ * everything when it uses an mm again.
+  */
+ void flush_tlb_all(void)
+ {
+@@ -299,24 +435,29 @@ void flush_tlb_all(void)
+ 	kw_flush_tlb_all(wasm_kw_cpu);
+ }
+ 
+-void flush_tlb_mm(struct mm_struct *mm)
++static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
++			unsigned long end)
+ {
++	u64 gen = atomic64_inc_return(&mm->context.kw_gen);
++
+ 	if (mm == kw_loaded_mm)
+-		kw_flush_tlb_all(wasm_kw_cpu);
++		kw_flush_loaded(start, end, gen);
++}
++
++void flush_tlb_mm(struct mm_struct *mm)
++{
++	kw_flush_mm(mm, 0, 0);
+ }
+ 
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ {
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-				   (addr & PAGE_MASK) + PAGE_SIZE);
++	kw_flush_mm(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+ }
+ 
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 		     unsigned long end)
+ {
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++	kw_flush_mm(vma->vm_mm, start, end);
+ }
+ #endif
+ 
+@@ -340,24 +481,29 @@ void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
+ 		flush_tlb_range(vma, addr & PAGE_MASK, PAGE_ALIGN(addr + len));
+ }
+ 
+-/* mm teardown: never leave the emulator pointing at a freed page table. */
++/*
++ * mm teardown: never leave the emulator pointing at a freed page table. The
++ * host may forget what it has of this one, and keeps what it has of others.
++ * No user code runs on swapper_pg_dir, so the host has nothing of it.
++ */
+ void kw_mm_release(struct mm_struct *mm)
+ {
+ #ifdef CONFIG_SMP
+ 	int self = get_cpu();
++#endif
+ 
+ 	if (mm == kw_loaded_mm) {
+-		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_flush_tlb_mm(wasm_kw_cpu);
++		kw_switch_pgd(wasm_kw_cpu, __pa(swapper_pg_dir), true);
++#ifdef CONFIG_SMP
+ 		cpumask_clear_cpu(self, mm_cpumask(mm));
++#endif
+ 		kw_loaded_mm = &init_mm;
+ 	}
++	kw_unkeep(mm->context.kw_id);
++#ifdef CONFIG_SMP
+ 	/* Another CPU switches away before its lazy reference goes. */
+ 	WARN_ON_ONCE(cpumask_any(mm_cpumask(mm)) < nr_cpu_ids);
+ 	put_cpu();
+-#else
+-	if (mm == kw_loaded_mm) {
+-		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
+-		kw_loaded_mm = &init_mm;
+-	}
+ #endif
+ }

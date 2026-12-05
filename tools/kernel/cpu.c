@@ -82,7 +82,10 @@ void kw_x64_complete_entropy(struct kw_cpu *cpu, struct kw_x64_regs *regs,
 	regs->gpr[dst] = result;
 	regs->rflags = (regs->rflags & ~0x8d5ULL) | !!success;
 }
+/* cpu_flush(cpu, 0, 0) is of every page table; any other range, of
+ * cpu->pgd's alone, and one of all addresses of all of it. */
 void kw_flush_tlb_all(struct kw_cpu *cpu) { cpu_flush(cpu, 0, 0); }
+void kw_flush_tlb_mm(struct kw_cpu *cpu) { cpu_flush(cpu, 0, ~0ULL); }
 void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end)
 {
 	cpu_flush(cpu, start, end);
@@ -91,6 +94,13 @@ void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd)
 {
 	cpu->pgd = pgd;
 	kw_host_reset(cpu);
+}
+void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep)
+{
+	cpu->pgd = pgd;
+	kw_clear_reservation(cpu);
+	if (!keep)
+		kw_flush_tlb_mm(cpu);
 }
 void kw_host_reset(struct kw_cpu *cpu)
 {

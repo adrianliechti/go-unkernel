@@ -257,6 +257,15 @@ func (c *CPU) Flush(start, end uint64) {
 	}
 }
 
+// FlushSpace is Flush of the address space whose page tables are at pgd,
+// in the physical memory at base, which need not be the one that runs: the
+// translator may keep what it knows of several.
+func (c *CPU) FlushSpace(base, pgd, start, end uint64) {
+	if c.eng != nil {
+		c.eng.flushSpace(base, pgd, start, end)
+	}
+}
+
 // Stored tells the translator of a store into a page that did not go
 // through it, and reports whether it has code from that page.
 func (c *CPU) Stored(page []byte) bool { return c.eng != nil && c.eng.stored(page) }

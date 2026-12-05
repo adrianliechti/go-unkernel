@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roomette contributors <build@roomette.invalid>
+Date: Fri, 4 Dec 2026 23:30:00 +0000
+Subject: [PATCH] wasm: no flush for a PTE that only gains access
+
+update_mmu_cache_range() flushed the page on this CPU after every page
+fault that installed or widened a PTE, and so did the fixups of A and D
+(kw_fixup_ad(), kw_user_addr()) and the spurious-fault path: a call to
+the host for each fault. The host keeps a translation only of a walk
+that found what the access needs, never an absent or narrower entry, so
+such a flush never found anything to drop: in a guest that maps many
+pages, 96 to 99.9% of the flushes of one page dropped nothing, and on a
+host with several CPUs each cost about 0.6 us, a sixth of the CPU time
+of a workload that starts programs.
+
+Make update_mmu_cache_range() and flush_tlb_fix_spurious_fault() empty,
+on UP too, where the generic spurious-fault flush was a full
+flush_tlb_page(), and leave the flush out of the A and D fixups. Every
+change that removes access or moves a page still flushes first.
+---
+ arch/wasm/include/asm/pgtable.h | 27 ++++++++++++++--------
+ arch/wasm/mm/fault.c            | 15 +++++--------
+ arch/wasm/mm/tlb.c              | 40 +++------------------------------
+ 3 files changed, 27 insertions(+), 55 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+index 0705d61b6..a003e16ab 100644
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -366,7 +366,7 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
+ /*
+  * PTE updates. The emulator caches translations, so every change that may
+  * shrink permissions is followed by a flush_tlb_*() from the generic code;
+- * changes that grow permissions go through update_mmu_cache_range().
++ * changes that grow permissions need none (update_mmu_cache_range()).
+  */
+ static inline void set_pte(pte_t *ptep, pte_t pte)
+ {
+@@ -392,11 +392,26 @@ static inline void pte_clear(struct mm_struct *mm, unsigned long addr,
+ 	set_pte(ptep, __pte(0));
+ }
+ 
++/*
++ * A PTE that became present, writable, young or dirty with the same page
++ * (the cases that end here, and a spurious fault) needs no flush on any
++ * CPU: the host keeps a translation only of a walk that found what the
++ * access needs, never an absent or narrower entry that would hide the new
++ * one (separate read and write TLBs; a miss walks the table), so it walks
++ * again at worst. Every change that removes access or moves the page
++ * flushes first (ptep_clear_flush(), flush_tlb_*()). A flush here would
++ * cost a call to the host for each page fault, and find nothing.
++ */
+ struct vm_fault;
+-void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+-			    unsigned long addr, pte_t *ptep, unsigned int nr);
++static inline void update_mmu_cache_range(struct vm_fault *vmf,
++					  struct vm_area_struct *vma,
++					  unsigned long addr, pte_t *ptep,
++					  unsigned int nr)
++{
++}
+ #define update_mmu_cache(vma, addr, ptep) \
+ 	update_mmu_cache_range(NULL, vma, addr, ptep, 1)
++#define flush_tlb_fix_spurious_fault(vma, address, ptep) do { } while (0)
+ 
+ #ifdef CONFIG_SMP
+ /*
+@@ -460,12 +475,6 @@ static inline int ptep_test_and_clear_young(struct vm_area_struct *vma,
+ #define __HAVE_ARCH_PTEP_SET_ACCESS_FLAGS
+ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 			  pte_t *ptep, pte_t entry, int dirty);
+-
+-/* This CPU only: a wider PTE needs no other CPU's flush (mm/tlb.c). */
+-void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
+-				     unsigned long addr);
+-#define flush_tlb_fix_spurious_fault(vma, address, ptep) \
+-	kw_flush_tlb_fix_spurious_fault(vma, address)
+ #else
+ #define __HAVE_ARCH_PTEP_GET_AND_CLEAR
+ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+index f448f94bb..23c4a704e 100644
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -77,7 +77,9 @@ static bool kw_set_ad(pte_t *ptep, unsigned long v, unsigned long bits)
+ 
+ /*
+  * What a hardware walker with Svadu would do: the mapping allows the access
+- * but A (or D for a store) is clear. Returns true if fixed.
++ * but A (or D for a store) is clear. Returns true if fixed. A PTE that only
++ * gains A or D needs no flush: the host keeps a translation only of a walk
++ * that found what the access needs (pgtable.h, update_mmu_cache_range()).
+  */
+ static bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
+ 			unsigned int access)
+@@ -97,8 +99,6 @@ static bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
+ 	need = _PAGE_ACCESSED | (access == KW_ACCESS_WRITE ? _PAGE_DIRTY : 0);
+ 	if ((v & need) != need && !kw_set_ad(ptep, v, need))
+ 		return false;	/* changed under us: the full fault path decides */
+-	kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-			   (addr & PAGE_MASK) + PAGE_SIZE);
+ 	return true;
+ }
+ 
+@@ -264,12 +264,9 @@ void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
+ 			unsigned long ad = _PAGE_ACCESSED |
+ 					   (write ? _PAGE_DIRTY : 0);
+ 
+-			if ((v & ad) != ad) {
+-				if (!kw_set_ad(ptep, v, ad))
+-					continue;	/* changed under us: walk again */
+-				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-						   (addr & PAGE_MASK) + PAGE_SIZE);
+-			}
++			/* Gaining A or D needs no flush (kw_fixup_ad()). */
++			if ((v & ad) != ad && !kw_set_ad(ptep, v, ad))
++				continue;	/* changed under us: walk again */
+ 			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
+ 					(addr & ~PAGE_MASK));
+ 		}
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+index 76cf579bd..80e9d8095 100644
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -11,7 +11,7 @@
+  * tables are freed only after such a flush (mmu_gather), and the software
+  * uaccess walk (fault.c) has no poll point between its walk and the end of
+  * its copy, so a CPU that is copying cannot answer before it is done.
+- * A PTE that only gains access needs no other CPU's flush
++ * A PTE that only gains access needs no flush at all
+  * (update_mmu_cache_range()). Nor is a CPU waited for while its kwemu
+  * compiles (kw_flush_later()).
+  */
+@@ -276,35 +276,10 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 	kw_flush_mm(vma->vm_mm, start, end);
+ }
+ 
+-/*
+- * A PTE that became present, writable, young or dirty with the same page
+- * (the cases that end here, and the spurious-fault flush) needs no other
+- * CPU's flush: kwemu caches only translations that allowed the access
+- * when they were filled, never a non-present or narrower entry that would
+- * hide the new one (separate read and write TLBs; a miss walks the table),
+- * so another CPU at worst walks again. Every change that removes access or
+- * moves the page flushes first (ptep_clear_flush(), flush_tlb_*()). The
+- * local flush only mirrors riscv's update_mmu_cache_range().
+- */
+-void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+-			    unsigned long addr, pte_t *ptep, unsigned int nr)
+-{
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr,
+-				   addr + (unsigned long)nr * PAGE_SIZE);
+-}
+-
+-void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
+-				     unsigned long addr)
+-{
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-				   (addr & PAGE_MASK) + PAGE_SIZE);
+-}
+-
+ /*
+  * The fault path's update (pgtable.h; generic: compare, then a plain store
+- * of @entry, built from an older read): keep a D bit set since.
++ * of @entry, built from an older read): keep a D bit set since. The PTE
++ * only gains access, which needs no flush (update_mmu_cache_range()).
+  */
+ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 			  pte_t *ptep, pte_t entry, int dirty)
+@@ -316,7 +291,6 @@ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 		if (old == new)
+ 			return 0;
+ 	} while (!try_cmpxchg(&pte_val(*ptep), &old, new));
+-	kw_flush_tlb_fix_spurious_fault(vma, address);
+ 	return 1;
+ }
+ #else
+@@ -344,14 +318,6 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 	if (vma->vm_mm == kw_loaded_mm)
+ 		kw_flush_tlb_range(wasm_kw_cpu, start, end);
+ }
+-
+-void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+-			    unsigned long addr, pte_t *ptep, unsigned int nr)
+-{
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr,
+-				   addr + (unsigned long)nr * PAGE_SIZE);
+-}
+ #endif
+ 
+ /*

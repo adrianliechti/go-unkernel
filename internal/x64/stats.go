@@ -14,6 +14,7 @@ type Stats struct {
 	Once                 uint64 // blocks that ran after a look at a page which others stored into
 	Finds, Compares      uint64
 	Flushes, FullFlushes uint64
+	Switches, Kept       uint64            // switches to another address space, and of them those to one whose entries were kept
 	Turns                uint64            // accesses left to the interpreter because two pages took turns at one place of the table
 	Strays               uint64            // blocks made again without groups, because an access of one looked for itself
 	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access

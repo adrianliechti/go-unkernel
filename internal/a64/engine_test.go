@@ -44,8 +44,11 @@ func newMachine(t *testing.T) *machine {
 }
 
 // mapPage maps a fresh page at va and returns its physical address.
-func (m *machine) mapPage(va uint64, flags uint64) uint64 {
-	table := uint64(testPGD)
+func (m *machine) mapPage(va uint64, flags uint64) uint64 { return m.mapIn(testPGD, va, flags) }
+
+// mapIn maps a new physical page at va in the page tables at pgd.
+func (m *machine) mapIn(pgd, va uint64, flags uint64) uint64 {
+	table := pgd
 	for level := 3; level > 0; level-- {
 		at := table + (va>>(12+9*uint(level))&511)*8
 		pte := binary.LittleEndian.Uint64(m.ram[at:])

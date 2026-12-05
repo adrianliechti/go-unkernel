@@ -19,6 +19,7 @@ func reportNative(e *a64.Engine) {
 		s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
 	fmt.Fprintf(os.Stderr, "native: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d unfilled; %d flushes (%d full, %d of code), %d finds, %d pages compared; %d jump and %d page entries displaced\n",
 		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Flushes, s.FullFlushes, s.CodeFlushes, s.Finds, s.Sums, s.JumpEvictions, s.PageEvictions)
+	fmt.Fprintf(os.Stderr, "native: %d switches to another address space, %d of them to one whose tables were kept\n", s.Switches, s.Kept)
 	fmt.Fprintf(os.Stderr, "native: %.2f s in translated code, %.2f s making blocks, %.2f s otherwise in the translator\n",
 		s.Code.Seconds(), s.Translating.Seconds(), (s.Host - s.Translating).Seconds())
 	type kv struct {

@@ -111,10 +111,32 @@ void kw_cpu_init(struct kw_cpu *cpu);
  */
 uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 
-/* Switch address space: sets cpu->pgd, drops the TLB and the exclusive monitor. */
+/*
+ * The host keeps what it knows of the user memory of the page table at
+ * cpu->pgd (its TLB, the code it found there), and may keep it for other
+ * page tables as well, to take up again when cpu->pgd names one again. A
+ * flush of a range, or of a whole address space, is of cpu->pgd's alone.
+ * The host keeps only translations that allowed an access when the walk
+ * found them, never an absent or narrower one, so a PTE that only gains
+ * access needs no flush.
+ */
+
+/* Switch address space: sets cpu->pgd, drops the TLB of every page table
+ * and the exclusive monitor. */
 void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
 
-void kw_flush_tlb_all(struct kw_cpu *cpu);
+/*
+ * Switch address space: sets cpu->pgd and clears the exclusive monitor.
+ * With keep, what the host kept of the page table at pgd is good as it
+ * is: the kernel changed nothing in it since this CPU last had it loaded.
+ * Without, the host drops it. What it keeps of other page tables stays.
+ * A host that keeps one page table's at a time drops it when cpu->pgd
+ * changes, whatever keep says.
+ */
+void kw_switch_pgd(struct kw_cpu *cpu, uint64_t pgd, int keep);
+
+void kw_flush_tlb_all(struct kw_cpu *cpu);	/* of every page table */
+void kw_flush_tlb_mm(struct kw_cpu *cpu);	/* all of cpu->pgd's */
 void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
 
 /*

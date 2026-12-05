@@ -1,0 +1,180 @@
+//go:build arm64 || amd64
+
+package a64
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+// in runs the guest from pc in the address space whose page tables are at
+// pgd, until its system call, with step making the stores that the engine
+// leaves to the reference.
+func (m *machine) in(pgd, pc uint64) {
+	m.t.Helper()
+	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuPGD:], pgd)
+	binary.LittleEndian.PutUint64(m.ram[testCPU+CPUBudget:], 1<<20)
+	binary.LittleEndian.PutUint64(m.ram[testRegs+RegPC:], pc)
+	for i := 0; ; i++ {
+		_, event := m.e.Run(testCPU, testRegs, i == 0)
+		if event == EvSyscall {
+			return
+		}
+		if i == 100 || !m.step() {
+			m.t.Fatalf("event %d at %#x", event, m.pc())
+		}
+	}
+}
+
+// codeIn writes instructions where the page tables at pgd have va, as the
+// kernel would.
+func (m *machine) codeIn(pgd, va uint64, code ...uint32) {
+	m.t.Helper()
+	pt := pageTables{RAM: m.ram, PGD: pgd}
+	ppn, ok := pt.Walk(va, pteV)
+	if !ok {
+		m.t.Fatalf("%#x is not mapped", va)
+	}
+	for i, w := range code {
+		binary.LittleEndian.PutUint32(m.ram[ppn<<12|va&0xfff+4*uint64(i):], w)
+	}
+}
+
+// The engine keeps what it knows of an address space when another one runs,
+// and takes it up where it left it when the kernel switches back.
+func TestAddressSpaces(t *testing.T) {
+	m := newMachine(t)
+	pgdB := m.next
+	m.next += 0x1000
+	m.mapIn(pgdB, codeVA, pteR|pteX)
+	dataB := m.mapIn(pgdB, dataVA, pteR|pteW|pteD)
+	m.mapIn(pgdB, stackVA, pteR|pteW|pteD)
+	program := func(v uint32) []uint32 {
+		return []uint32{
+			0xd2800000 | v<<5, // mov x0, #v
+			0x90002002,        // adrp x2, dataVA
+			0xf9000440,        // str x0, [x2, #8]
+			0xf9400443,        // ldr x3, [x2, #8]
+			svc}
+	}
+	m.codeIn(testPGD, codeVA, program(1)...)
+	m.codeIn(pgdB, codeVA, program(2)...)
+	m.in(testPGD, codeVA)
+	m.want("x3 in A", m.reg(3), 1)
+	m.in(pgdB, codeVA)
+	m.want("x3 in B", m.reg(3), 2)
+	m.want("B's data", binary.LittleEndian.Uint64(m.ram[dataB+8:]), 2)
+
+	// Back to A: its pages and its code are where they were. Its jump
+	// cache is not, and find puts that back without a look at the page;
+	// nor is its entry to store through, which the store fills in again.
+	sums, misses := m.e.Stats.Sums, m.e.Stats.Misses
+	m.in(testPGD, codeVA)
+	m.want("x3 in A again", m.reg(3), 1)
+	if m.e.Stats.Kept != 1 || m.e.Stats.Sums != sums || m.e.Stats.Misses != misses+1 {
+		t.Errorf("back in A: %d spaces kept, %d pages compared and %d misses, want 1, 0 and 1", m.e.Stats.Kept, m.e.Stats.Sums-sums, m.e.Stats.Misses-misses)
+	}
+
+	// A's data page moves while B runs, and the kernel flushes A's mapping.
+	m.in(pgdB, codeVA)
+	moved := m.mapIn(testPGD, dataVA, pteR|pteW|pteD)
+	m.e.FlushSpace(testPGD, dataVA, dataVA+0x1000)
+	m.e.FlushSpace(0x123000, 0, 1<<20) // of page tables that the engine has nothing of
+	m.in(testPGD, codeVA)
+	m.want("A's moved data", binary.LittleEndian.Uint64(m.ram[moved+8:]), 1)
+
+	// A's code changes while B runs, and whoever stored it says so: A's
+	// code is looked at again before it runs again.
+	m.in(pgdB, codeVA)
+	m.codeIn(testPGD, codeVA, program(5)...)
+	m.e.Stored(m.ram[m.pageIn(testPGD, codeVA):][:1<<12])
+	m.in(testPGD, codeVA)
+	m.want("x3 from A's new code", m.reg(3), 5)
+
+	// A runs code from the page that B has data in, which B has an entry
+	// to store through: B's next store into it is the engine's to see. B
+	// stores w11 there with code of its own that does not change, so that
+	// nothing else has the engine look at A's code again.
+	storeVA := uint64(0x401000)
+	m.mapIn(pgdB, storeVA, pteR|pteX)
+	m.codeIn(pgdB, storeVA,
+		0xd2a01009, // mov x9, #dataVA
+		0xb900012b, // str w11, [x9]
+		svc)
+	mov7, mov8 := uint32(0xd28000e3), uint32(0xd2800103) // mov x3, #7 and #8
+	binary.LittleEndian.PutUint32(m.ram[dataB:], mov7)
+	binary.LittleEndian.PutUint32(m.ram[dataB+4:], svc)
+	m.setReg(11, uint64(mov7))
+	m.in(pgdB, storeVA)
+	shared := uint64(0x500000)
+	table := m.pteIn(testPGD, shared)
+	binary.LittleEndian.PutUint64(m.ram[table:], dataB>>12<<10|pteV|pteU|pteA|pteR|pteX)
+	m.in(testPGD, shared)
+	m.want("x3 from B's data", m.reg(3), 7)
+	m.setReg(11, uint64(mov8))
+	m.in(pgdB, storeVA)
+	m.in(testPGD, shared)
+	m.want("x3 from what B stored", m.reg(3), 8)
+
+	// A flush of everything forgets every address space: each looks its
+	// code up again.
+	m.e.Flush(0, 0)
+	for _, at := range [][2]uint64{{pgdB, storeVA}, {testPGD, codeVA}} {
+		finds := m.e.Stats.Finds
+		m.in(at[0], at[1])
+		if m.e.Stats.Finds == finds {
+			t.Errorf("%#x ran code that it knew from before a flush of everything", at[0])
+		}
+	}
+}
+
+// pageIn is where in ram the page tables at pgd have va's page.
+func (m *machine) pageIn(pgd, va uint64) uint64 {
+	pt := pageTables{RAM: m.ram, PGD: pgd}
+	ppn, ok := pt.Walk(va, pteV)
+	if !ok {
+		m.t.Fatalf("%#x is not mapped", va)
+	}
+	return ppn << 12
+}
+
+// pteIn is where the page tables at pgd have the entry of va, which a table
+// of each level leads to.
+func (m *machine) pteIn(pgd, va uint64) uint64 {
+	table := pgd
+	for level := 3; level > 0; level-- {
+		at := table + (va>>(12+9*uint(level))&511)*8
+		pte := binary.LittleEndian.Uint64(m.ram[at:])
+		if pte == 0 {
+			pte = m.next>>12<<10 | pteV
+			m.next += 0x1000
+			binary.LittleEndian.PutUint64(m.ram[at:], pte)
+		}
+		table = pte >> 10 << 12
+	}
+	return table + (va>>12&511)*8
+}
+
+// More address spaces than the engine keeps: the one that waited longest
+// makes room, and each still runs as its own.
+func TestManyAddressSpaces(t *testing.T) {
+	m := newMachine(t)
+	pgds := []uint64{testPGD}
+	for len(pgds) < keptSpaces+3 {
+		pgd := m.next
+		m.next += 0x1000
+		m.mapIn(pgd, codeVA, pteR|pteX)
+		m.mapIn(pgd, dataVA, pteR|pteW|pteD)
+		m.mapIn(pgd, stackVA, pteR|pteW|pteD)
+		pgds = append(pgds, pgd)
+	}
+	for round := range 3 {
+		for i, pgd := range pgds {
+			v := uint32(10*i + round)
+			m.codeIn(pgd, codeVA, 0xd2800000|v<<5|3, svc) // mov x3, #v
+			m.e.FlushSpace(pgd, codeVA, codeVA+0x1000)
+			m.in(pgd, codeVA)
+			m.want("x3", m.reg(3), uint64(v))
+		}
+	}
+}
