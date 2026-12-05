@@ -1,6 +1,7 @@
-// Bench times fixed workloads in the base initramfs: user code, the kernel's
-// memory paths, several programs at once and the block device. Each line of the result is one workload,
-// timed on the host between two markers that the guest prints.
+// Bench times fixed workloads in the base initramfs: user code, programs
+// that take turns, the kernel's memory paths, several programs at once and
+// the block device. Each line of the result is one workload, timed on the
+// host between two markers that the guest prints.
 //
 //	go run ./examples/bench
 //	go run ./examples/bench cpu                  # only the workloads of one group
@@ -60,6 +61,14 @@ var workloads = []workload{
 	{"mem", "tmpfs write", 512, `$B dd if=/dev/zero of=/tmp/f bs=1M count=512 status=none`},
 	{"mem", "tmpfs read", 512, `$B dd if=/tmp/f of=/dev/null bs=1M status=none`},
 	{"mem", "tmpfs copy", 512, `$B cp /tmp/f /tmp/g; $B rm /tmp/f /tmp/g`},
+
+	// Two programs that take turns, through a pipe each way: every turn is
+	// a switch of address space, after which the translators find what
+	// they kept of the next program's pages and code, or find them again.
+	{"switch", "ping-pong x20k", 0, `($B mkfifo /tmp/a /tmp/b
+		(exec 3</tmp/a 4>/tmp/b; while read -r x <&3; do echo $x >&4; done) &
+		exec 5>/tmp/a 6</tmp/b; i=0; while [ $i -lt 20000 ]; do echo $i >&5; read -r x <&6; i=$((i+1)); done
+		exec 5>&-; wait; $B rm /tmp/a /tmp/b)`},
 
 	// Four programs at once, whatever the CPUs: what -cpus gains.
 	{"smp", "4x loop", 0, `for j in 1 2 3 4; do (i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done) & done; wait`},

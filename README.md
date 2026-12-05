@@ -82,7 +82,7 @@ Run one with `go run ./examples/hello`. Each takes `-memory`, the guest's memory
 | [amd64](examples/amd64) | A static x86-64 Linux executable with arguments, on either host. |
 | [network](examples/network) | A host service that the guest calls, and a guest port published on the host. |
 | [debian](examples/debian) | Debian with a persistent disk, running a command. |
-| [bench](examples/bench) | Fixed CPU, memory and disk workloads, timed. |
+| [bench](examples/bench) | Fixed CPU, process switch, memory and disk workloads, timed. |
 | [browser](examples/browser) | The base shell in a web page: the browser's WebAssembly engine runs the kernel and the guest's code (Chrome or Edge, for JSPI). |
 
 ## Built on Roomette

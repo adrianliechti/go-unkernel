@@ -206,23 +206,26 @@ const noPage = ^uint64(0)
 // places that are empty or on it twice leave it. A place is added once it
 // has its entry.
 type usedList struct {
-	at   []uint32
-	tidy int
+	at     []uint32
+	tidy   int
+	tidied int // how many times, for the tests
 }
 
 func (u *usedList) add(i uint32, empty func(uint32) bool) {
 	u.at = append(u.at, i)
 	if len(u.at) > u.tidy {
+		u.tidied++
 		slices.Sort(u.at)
 		u.at = slices.DeleteFunc(slices.Compact(u.at), empty)
 		u.tidy = max(2*len(u.at), 64)
 	}
 }
 
-// reset empties the list, whose table is empty: what it is tidied at starts
-// again, so that a list of many places does not leave the next one to grow
-// as long before it is tidied.
-func (u *usedList) reset() { u.at, u.tidy = u.at[:0], 0 }
+// reset empties the list, whose table is empty. What the list is tidied at
+// stays: a table that is emptied at each switch of address space fills
+// again to about as many places, which a list tidied from the start would
+// sort again and again.
+func (u *usedList) reset() { u.at = u.at[:0] }
 
 type engine struct {
 	c          *CPU
