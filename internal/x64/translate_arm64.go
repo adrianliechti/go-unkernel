@@ -523,6 +523,9 @@ func lockable(i *x.Inst) bool {
 	switch i.Op {
 	case x.ADD, x.SUB, x.AND, x.OR, x.XOR, x.INC, x.DEC, x.NOT, x.XCHG, x.XADD, x.CMPXCHG:
 		return hostLSE
+	case x.BTS, x.BTR, x.BTC:
+		_, constant := i.Args[1].(x.Imm)
+		return hostLSE && constant
 	}
 	return false
 }
@@ -1658,6 +1661,26 @@ func (t *translator) bit(i *x.Inst, n int) bool {
 	imm, constant := i.Args[1].(x.Imm)
 	if mem && !constant {
 		return false
+	}
+	if t.locked {
+		// LDSET, LDCLR or LDEOR of the bit, which leaves what the
+		// operand had for the carry.
+		k := uint32(uint64(imm) & (w - 1))
+		opc := uint32(3) // BTS
+		switch i.Op {
+		case x.BTR:
+			opc = 1
+		case x.BTC:
+			opc = 2
+		}
+		t.movImm(hT1, 1<<k)
+		if !t.lockedAddress(i.Args[0].(x.Mem), n) {
+			return false
+		}
+		t.emit(0x38e00000 | lseSize(n) | hT1<<16 | opc<<12 | hOff<<5 | hT0) // LDSETAL and its kin
+		t.flagBit(flagC, hT0, k)
+		t.carry = true
+		return true
 	}
 	p, a, ok := t.open(i.Args[0], n, i.Op != x.BT, hT0)
 	if !ok {
