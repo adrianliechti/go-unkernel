@@ -311,7 +311,8 @@ type Engine struct {
 	// how often code that their tables may lead to changed (unseen).
 	kept    [keptSpaces]keptSpace
 	changes uint64
-	jcGen   uint64 // one more each time the jump cache is emptied
+	jcGen   uint64   // one more each time the jump cache is emptied
+	memos   [64]memo // of accesses that left translated code
 
 	// fault is the page fault that fill found the access of an exit to
 	// be, if faulted is set: the kernel gets it as the reference would
@@ -922,11 +923,30 @@ func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
 	return base + index<<m.Shift
 }
 
+// A memo is the access of an instruction that left translated code for an
+// access: most of those leave again, as each that reaches into two pages
+// does.
+type memo struct {
+	inst uint32
+	ok   bool
+	m    memOp
+}
+
+// access is the package's access of inst, from the engine's memos.
+func (e *Engine) access(inst uint32) memOp {
+	mm := &e.memos[(inst^inst>>10^inst>>21)%uint32(len(e.memos))]
+	if !mm.ok || mm.inst != inst {
+		m, _ := access(inst)
+		*mm = memo{inst: inst, ok: true, m: m}
+	}
+	return mm.m
+}
+
 // fill makes the table hold the page that the access of d missed and
 // returns where translated code goes on, or 0 if the access is the
 // reference's to make.
 func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
-	m, _ := access(d.inst)
+	m := e.access(d.inst)
 	va := e.address(regs, m, e.pcOf(d))
 	if va>>12 == (va+uint64(m.Total)-1)>>12 {
 		if e.fillPage(m, va, d.inst) {

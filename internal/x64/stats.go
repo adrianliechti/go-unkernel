@@ -16,6 +16,7 @@ type Stats struct {
 	Flushes, FullFlushes uint64
 	Switches, Kept       uint64            // switches to another address space, and of them those to one whose entries were kept
 	Turns                uint64            // accesses left to the interpreter because two pages took turns at one place of the table
+	Straddles            uint64            // accesses left to the interpreter because they reach into two pages
 	Strays               uint64            // blocks made again without groups, because an access of one looked for itself
 	Why                  [4]uint64         // returns to the interpreter: not translated, budget, inside a block, an access
 	Steps                map[string]uint64 // instructions left to the interpreter, by name

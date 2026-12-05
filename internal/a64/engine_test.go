@@ -11,7 +11,7 @@ import (
 // A machine is a guest without a kernel: memory, page tables, one struct
 // kw_cpu and one struct kw_regs.
 type machine struct {
-	t       *testing.T
+	t       testing.TB
 	ram     []byte
 	e       *Engine
 	next    uint64 // next free physical page
@@ -27,7 +27,7 @@ const (
 	stackVA  = 0x7ff000
 )
 
-func newMachine(t *testing.T) *machine {
+func newMachine(t testing.TB) *machine {
 	m := &machine{t: t, ram: make([]byte, 16<<20), next: testPGD + 0x1000}
 	e, err := New(m.ram, 1<<20)
 	if err != nil {
