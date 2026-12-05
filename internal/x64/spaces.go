@@ -55,7 +55,9 @@ func (e *engine) keeps(pgd uint64) int {
 func (e *engine) use(pgd uint64) {
 	e.stats.Switches++
 	next := e.keeps(pgd)
-	if e.pgd != noPage {
+	// One that has nothing in its tables, as one that ended has, takes no
+	// place of another's.
+	if e.pgd != noPage && len(e.tlbUsed.at)+len(e.xUsed.at) > 0 {
 		if at := e.vacant(next); at >= 0 {
 			e.stash(&e.kept[at])
 		}

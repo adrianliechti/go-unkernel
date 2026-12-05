@@ -64,9 +64,11 @@ func (e *Engine) use(pgd uint64) {
 	}
 	e.Stats.Switches++
 	next := e.keeps(pgd)
-	if e.PGD != noPage {
-		if at := e.vacant(next); at >= 0 && !e.save(&e.kept[at]) {
-			e.kept[at].pgd = noPage
+	// One that has nothing in its tables, as one that ended has, takes no
+	// place of another's.
+	if e.PGD != noPage && len(e.tlbUsed.at)+len(e.xUsed.at) > 0 {
+		if at := e.vacant(next); at >= 0 {
+			e.save(&e.kept[at])
 		}
 	}
 	e.forget()
@@ -95,20 +97,21 @@ func (e *Engine) vacant(not int) int {
 }
 
 // save keeps the entries in use of the address space that runs in sp, but
-// for those to store through, and reports whether there were few enough.
-func (e *Engine) save(sp *keptSpace) bool {
-	if len(e.tlbUsed)+len(e.xUsed) > keptEntries {
-		return false
+// for those to store through, if there are few enough: else sp stays as it
+// was.
+func (e *Engine) save(sp *keptSpace) {
+	if len(e.tlbUsed.at)+len(e.xUsed.at) > keptEntries {
+		return
 	}
 	sp.pgd, sp.changes, sp.left = e.PGD, e.changes, e.Stats.Switches
 	sp.tlb, sp.x, sp.ran = sp.tlb[:0], sp.x[:0], sp.ran[:0]
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		if t := e.st.tlb[i]; !noTag(t.rtag, uint64(i)) {
 			t.wtag = noPage
 			sp.tlb = append(sp.tlb, keptEntry[tlbEntry]{i, t})
 		}
 	}
-	for _, i := range e.xUsed {
+	for _, i := range e.xUsed.at {
 		if x := e.xtab[i]; x.vpn != noPage {
 			sp.x = append(sp.x, keptEntry[xEntry]{i, x})
 		}
@@ -118,7 +121,6 @@ func (e *Engine) save(sp *keptSpace) bool {
 			sp.ran = append(sp.ran, keptEntry[uint64]{uint32(w), e.ran[w]})
 		}
 	}
-	return true
 }
 
 // restore puts the entries that sp keeps back in the tables, which are
@@ -127,14 +129,14 @@ func (e *Engine) save(sp *keptSpace) bool {
 func (e *Engine) restore(sp *keptSpace) {
 	for _, k := range sp.tlb {
 		e.st.tlb[k.at] = k.entry
-		e.tlbUsed = append(e.tlbUsed, k.at)
+		e.tlbUsed.add(k.at, e.tlbEmpty)
 	}
 	if sp.changes != e.changes {
 		return
 	}
 	for _, k := range sp.x {
 		e.xtab[k.at] = k.entry
-		e.xUsed = append(e.xUsed, k.at)
+		e.xUsed.add(k.at, e.xEmpty)
 	}
 	for _, k := range sp.ran {
 		e.ran[k.at] = k.entry
