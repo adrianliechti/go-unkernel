@@ -305,7 +305,9 @@ func Run(parent context.Context, c Config) error {
 		}
 	}
 	// An import sees its arguments in order, the 32-bit ones without
-	// whatever else their registers held.
+	// whatever else their registers held. Those of at most eight are where
+	// the kernel has them, in the registers it passes, which the import's
+	// result takes the first of: a call of the host allocates nothing.
 	adapt := func(ft kernel.FuncType, f func(s []uint64)) kernel.HostFunc {
 		for _, t := range append(append([]kernel.ValType{}, ft.Params...), ft.Results...) {
 			if t != kernel.I32 && t != kernel.I64 {
@@ -313,19 +315,21 @@ func Run(parent context.Context, c Config) error {
 			}
 		}
 		return func(t *kernel.Task, a []uint64) bool {
-			var buf [16]uint64
-			s := buf[:max(len(ft.Params), 1)]
+			s := a[:max(len(ft.Params), 1)]
+			if len(ft.Params) > 8 {
+				s = make([]uint64, len(ft.Params))
+				for i := range s {
+					if i < 8 {
+						s[i] = a[i]
+					} else {
+						s[i] = t.StackArg(i - 8)
+					}
+				}
+			}
 			for i, typ := range ft.Params {
-				v := uint64(0)
-				if i < 8 {
-					v = a[i]
-				} else {
-					v = t.StackArg(i - 8)
-				}
 				if typ == kernel.I32 {
-					v = uint64(uint32(v))
+					s[i] = uint64(uint32(s[i]))
 				}
-				s[i] = v
 			}
 			f(s)
 			if len(ft.Results) == 1 {
