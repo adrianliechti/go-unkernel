@@ -1162,3 +1162,109 @@ func TestSwitch(t *testing.T) {
 		t.Errorf("Run after Go = %d, %v", got, err)
 	}
 }
+
+// A comparison whose outcome a select takes, without a 0 or 1 in between:
+// every condition, of integers at their edges and of floats with NaN and
+// infinities, and with the result going into a local that is an operand.
+func TestCompareSelect(t *testing.T) {
+	var m tmod
+	// i64 comparisons 0x51..0x5a on params 0,1; select params 2,3 (i64)
+	for op := byte(0x51); op <= 0x5a; op++ {
+		m.funcs = append(m.funcs, tfunc{name: fmt.Sprintf("i64.%x", op), params: []ValType{I64, I64, I64, I64}, results: []ValType{I64},
+			body: cat(get(2), get(3), get(0), get(1), []byte{op, 0x1b})})
+		// with the result into a local that is an operand
+		m.funcs = append(m.funcs, tfunc{name: fmt.Sprintf("i64l.%x", op), params: []ValType{I64, I64, I64, I64}, results: []ValType{I64},
+			body: cat(loop(void), get(2), get(3), get(0), get(1), []byte{op, 0x1b}, set(2), get(2), get(3), get(2), get(3), []byte{0x1a, 0x1a, 0x1a, 0x1a}, end, get(2))})
+	}
+	// f64 comparisons 0x61..0x66, selecting f64 params 2,3
+	for op := byte(0x61); op <= 0x66; op++ {
+		f := func(i uint64) []byte { return cat(get(i), []byte{0xbf}) }
+		m.funcs = append(m.funcs, tfunc{name: fmt.Sprintf("f64.%x", op), params: []ValType{I64, I64, I64, I64}, results: []ValType{I64},
+			body: cat(f(2), f(3), f(0), f(1), []byte{op, 0x1b, 0xbd})})
+		m.funcs = append(m.funcs, tfunc{name: fmt.Sprintf("f64i.%x", op), params: []ValType{I64, I64, I64, I64}, results: []ValType{I64},
+			body: cat(get(2), get(3), f(0), f(1), []byte{op, 0x1b})})
+	}
+	inst := instance(t, m, nil, nil)
+	task := inst.NewTask()
+	ints := []uint64{0, 1, 5, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff}
+	icmp := func(op byte, a, b uint64) bool {
+		switch op - 0x51 {
+		case 0:
+			return a == b
+		case 1:
+			return a != b
+		case 2:
+			return int64(a) < int64(b)
+		case 3:
+			return a < b
+		case 4:
+			return int64(a) > int64(b)
+		case 5:
+			return a > b
+		case 6:
+			return int64(a) <= int64(b)
+		case 7:
+			return a <= b
+		case 8:
+			return int64(a) >= int64(b)
+		}
+		return a >= b
+	}
+	for op := byte(0x51); op <= 0x5a; op++ {
+		for _, a := range ints {
+			for _, b := range ints {
+				want := uint64(222)
+				if icmp(op, a, b) {
+					want = 111
+				}
+				for _, n := range []string{"i64.%x", "i64l.%x"} {
+					fn, _ := inst.Func(fmt.Sprintf(n, op))
+					got, err := task.Call(fn, a, b, 111, 222)
+					if err != nil || got != want {
+						t.Errorf(n+"(%#x, %#x) = %d, %v; want %d", op, a, b, got, err, want)
+					}
+				}
+			}
+		}
+	}
+	floats := []float64{0, -1, 1, math.Inf(1), math.NaN()}
+	fcmp := func(op byte, a, b float64) bool {
+		switch op - 0x61 {
+		case 0:
+			return a == b
+		case 1:
+			return a != b
+		case 2:
+			return a < b
+		case 3:
+			return a > b
+		case 4:
+			return a <= b
+		}
+		return a >= b
+	}
+	for op := byte(0x61); op <= 0x66; op++ {
+		for _, a := range floats {
+			for _, b := range floats {
+				want := 2.5
+				if fcmp(op, a, b) {
+					want = 1.5
+				}
+				fn, _ := inst.Func(fmt.Sprintf("f64.%x", op))
+				got, err := task.Call(fn, math.Float64bits(a), math.Float64bits(b), math.Float64bits(1.5), math.Float64bits(2.5))
+				if err != nil || math.Float64frombits(got) != want {
+					t.Errorf("f64.%x(%v, %v) = %v, %v; want %v", op, a, b, math.Float64frombits(got), err, want)
+				}
+				wanti := uint64(9)
+				if fcmp(op, a, b) {
+					wanti = 7
+				}
+				fn, _ = inst.Func(fmt.Sprintf("f64i.%x", op))
+				got, err = task.Call(fn, math.Float64bits(a), math.Float64bits(b), 7, 9)
+				if err != nil || got != wanti {
+					t.Errorf("f64i.%x(%v, %v) = %v, %v; want %v", op, a, b, got, err, wanti)
+				}
+			}
+		}
+	}
+}

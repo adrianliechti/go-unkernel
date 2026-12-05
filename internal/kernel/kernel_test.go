@@ -74,8 +74,8 @@ func BenchmarkKernelCompile(b *testing.B) {
 				if _, err := c.module(); err != nil {
 					b.Fatal(err)
 				}
-				code, unit := c.bytes()
-				size = len(code) * unit
+				code, _ := c.bytes()
+				size = len(code)
 			}
 			b.ReportMetric(float64(size), "code-bytes")
 		})

@@ -140,6 +140,10 @@ func (m *machine) movImm(d reg, v uint64) {
 		m.emit(0x92800000 | uint32(^v&0xffff)<<5 | uint32(d)) // movn
 		return
 	}
+	if v>>16 == 0xffff {
+		m.emit(0x12800000 | uint32(^v&0xffff)<<5 | uint32(d)) // movn of 32 bits, the upper ones zero
+		return
+	}
 	first := true
 	for hw := uint32(0); hw < 4; hw++ {
 		if part := uint32(v>>(16*hw)) & 0xffff; part != 0 {
