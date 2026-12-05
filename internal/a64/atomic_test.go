@@ -43,6 +43,10 @@ func TestAtomicInstructions(t *testing.T) {
 	add("exclusive pair of 8", 0x887f1423, 0x88261424)              // ldxp w3, w5, [x1]; stxp w6, w4, w5, [x1]
 	add("exclusive pair of 16", 0xc87f1423, 0xc8261424)             // ldxp x3, x5, [x1]; stxp w6, x4, x5, [x1]
 	add("clrex", 0xc85f7c23, 0xd503305f, 0xc8057c24)                // ldxr; clrex; stxr
+	// One register as both operands, and one that an ARM64 host keeps in
+	// the state (memRegs).
+	add("cas of one register", 0x08ac7c2c, 0xaa0c03e3)   // cas w12, w12, [x1]; mov x3, x12
+	add("ldadd of one register", 0x382c002c, 0xaa0c03e3) // ldadd w12, w12, [x1]; mov x3, x12
 
 	start := [4]uint64{0x8877665544332211, 0x1020304050607080, 0xf0e0d0c0b0a09080, 0x0123456789abcdef}
 	type result struct {
