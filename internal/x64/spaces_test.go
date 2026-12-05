@@ -106,3 +106,56 @@ func TestEngineAddressSpaces(t *testing.T) {
 		}
 	}
 }
+
+// Two programs that take turns, as a database server and its clients do on
+// one CPU: at each switch the engine empties its tables, and the next
+// program fills them again to about as many places, its jump cache with all
+// the blocks of a page at once (lead). A switch costs what the program uses,
+// not tidying the lists of places in use from the start, which sorted them
+// again at each switch and made Postgres 40% slower (usedList.reset).
+func TestEngineTurnsDoNotTidy(t *testing.T) {
+	c, _, r := testCPU(t)
+	const pgdA, pgdB = 0x1000, 0x2000
+	m := &spacesMemory{pages: map[uint64]*[5][]byte{}, access: map[uint64]*[5]uint8{}}
+	for _, pgd := range []uint64{pgdA, pgdB} {
+		m.pages[pgd], m.access[pgd] = &[5][]byte{}, &[5]uint8{5, 5, 3, 1, 3}
+		for i := range m.pages[pgd] {
+			m.pages[pgd][i] = make([]byte, 4096)
+		}
+		for i := range 300 {
+			copy(m.pages[pgd][0][2*i:], []byte{0x75, 0x00}) // jne .+2: each ends a block
+		}
+		m.pages[pgd][0][600] = 0xf4 // hlt
+	}
+	c.mem = m
+	c.EnableNative()
+	if c.eng == nil || !c.eng.ready() {
+		t.Skip("executable memory unavailable")
+	}
+	e := c.eng
+	turns := func(n int) {
+		t.Helper()
+		for range n {
+			for _, pgd := range []uint64{pgdA, pgdB} {
+				le.PutUint64(c.ram[8:], pgd)
+				r.rip = 0
+				if got := run(c, 4096); got != gpf {
+					t.Fatalf("event %d at %#x in %#x", got, r.rip, pgd)
+				}
+			}
+		}
+	}
+	tidied := func() int { return e.jcUsed.tidied + e.tlbUsed.tidied + e.xUsed.tidied }
+	turns(3)
+	if n := len(e.jcUsed.at); n < 200 {
+		t.Fatalf("%d places of the jump cache in use after a turn, want the page's 300 blocks", n)
+	}
+	before, kept := tidied(), e.stats.Kept
+	turns(50)
+	if e.stats.Kept-kept != 100 {
+		t.Errorf("%d of 100 switches to an address space that the engine kept", e.stats.Kept-kept)
+	}
+	if n := tidied() - before; n > 2 {
+		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)
+	}
+}

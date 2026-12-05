@@ -399,13 +399,15 @@ func ranBit(vpn uint64) (word, bit uint64) {
 // the list has grown to twice what it had after it was last tidied, the
 // places that are empty or on it twice leave it.
 type usedList struct {
-	at   []uint32
-	tidy int
+	at     []uint32
+	tidy   int
+	tidied int // how many times, for the tests
 }
 
 func (u *usedList) add(i uint32, empty func(uint32) bool) {
 	u.at = append(u.at, i)
 	if len(u.at) > u.tidy {
+		u.tidied++
 		slices.Sort(u.at)
 		u.at = slices.DeleteFunc(slices.Compact(u.at), empty)
 		u.tidy = max(2*len(u.at), 64)

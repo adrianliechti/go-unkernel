@@ -178,3 +178,44 @@ func TestManyAddressSpaces(t *testing.T) {
 		}
 	}
 }
+
+// Two programs that take turns, as a database server and its clients do on
+// one CPU: at each switch the engine empties its tables, and the next
+// program fills them again to about as many places, its jump cache with all
+// the blocks of a page at once (lead). A switch costs what the program uses,
+// not tidying the lists of places in use from the start, which sorted them
+// again at each switch and made Postgres 40% slower (usedList.reset).
+func TestTurnsDoNotTidy(t *testing.T) {
+	m := newMachine(t)
+	pgdB := m.next
+	m.next += 0x1000
+	m.mapIn(pgdB, codeVA, pteR|pteX)
+	m.mapIn(pgdB, dataVA, pteR|pteW|pteD)
+	m.mapIn(pgdB, stackVA, pteR|pteW|pteD)
+	code := make([]uint32, 300)
+	for i := range code {
+		code[i] = 0x54000021 // b.ne .+4: each ends a block
+	}
+	code = append(code, svc)
+	m.codeIn(testPGD, codeVA, code...)
+	m.codeIn(pgdB, codeVA, code...)
+	turns := func(n int) {
+		for range n {
+			m.in(testPGD, codeVA)
+			m.in(pgdB, codeVA)
+		}
+	}
+	tidied := func() int { return m.e.jcUsed.tidied + m.e.tlbUsed.tidied + m.e.xUsed.tidied }
+	turns(3)
+	if n := len(m.e.jcUsed.at); n < 200 {
+		t.Fatalf("%d places of the jump cache in use after a turn, want the page's 300 blocks", n)
+	}
+	before, kept := tidied(), m.e.Stats.Kept
+	turns(50)
+	if m.e.Stats.Kept-kept != 100 {
+		t.Errorf("%d of 100 switches to an address space that the engine kept", m.e.Stats.Kept-kept)
+	}
+	if n := tidied() - before; n > 2 {
+		t.Errorf("the lists of places in use were tidied %d times in 100 switches", n)
+	}
+}
