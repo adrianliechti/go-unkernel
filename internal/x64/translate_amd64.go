@@ -431,7 +431,9 @@ func (t *translator) jump(target int64) {
 		t.probe()
 		return
 	}
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && !t.pg.loose {
+	// A block that ends in the page after is looked at before it
+	// runs (find), which a branch straight to it would pass by.
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && !t.pg.loose {
 		at := t.jmp()
 		le.PutUint32(t.b[at:], uint32(int64(b.direct)-int64(t.base)-int64(at)-4))
 		t.addLate(late{kind: lateChain, at: at, target: target, linked: true})

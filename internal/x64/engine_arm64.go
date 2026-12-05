@@ -81,7 +81,13 @@ const (
 // the first) and its minimum and maximum; NEP makes an instruction on one
 // number leave the rest of its destination as it was. Without them a
 // result that is a NaN is the interpreter's to compute.
+//
+// hostLSE: the atomic instructions of ARMv8.1 (LDADD, CAS and their kin),
+// with which translated code does the guest's atomic instructions among
+// several CPUs (lockable). Without them the interpreter does.
 var hostFlagM, hostFlagM2, hostAFP = host.ARM64.FlagM, host.ARM64.FlagM2, host.ARM64.AFP
+
+var hostLSE = host.ARM64.LSE
 
 func hostOK() bool { return true }
 

@@ -295,6 +295,11 @@ func fpRun(c *CPU, m *testMemory, r *registers, fc *fpCase) []byte {
 	return out[:]
 }
 
+// fpFlagsDiffer reports whether translated code may raise other exceptions
+// than the processor, as on an ARM64 host without the alternate handling of
+// floating point (README).
+var fpFlagsDiffer = func() bool { return false }
+
 // fpProblems gathers the cases where got is not what the processor
 // recorded, by instruction.
 type fpProblems map[string][]string
@@ -473,6 +478,14 @@ func TestFPGolden(t *testing.T) {
 			continue
 		}
 		want := interpreted[k]
+		if want != nil && fpFlagsDiffer() {
+			// The same but for the exceptions raised.
+			g := append([]byte(nil), got...)
+			le.PutUint32(g[8:], le.Uint32(g[8:])&^0x3f|le.Uint32(want[8:])&0x3f)
+			if bytes.Equal(g, want) {
+				continue
+			}
+		}
 		if want == nil {
 			want = make([]byte, fpResultSize)
 		}

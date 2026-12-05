@@ -340,10 +340,12 @@ func (t *translator) vexBeyond(regs []uint32, n int, scalar bool, bound uint64) 
 // FMADD and its kin on one number, FMLA and FMLS on vectors, which round
 // once as the guest's do. With the processor's alternate handling they
 // also pick the NaN that the guest's do, of the multiplied first, and
-// make the same default one, also where the addend is negated first. A
-// result that is a NaN otherwise, and of ADDSUB and SUBADD, whose addend
-// has its sign flipped in some elements, starts the instruction again on
-// the interpreter.
+// make the same default one, also where FNMSUB negates the addend of one
+// number. A result that is a NaN otherwise, of a vector whose addend FNEG
+// negates first, which may flip a NaN's sign even with the alternate
+// handling (QEMU's does), and of ADDSUB and SUBADD, whose addend has its
+// sign flipped in some elements, starts the instruction again on the
+// interpreter.
 func (t *translator) vexFMA(i *x.Inst) bool {
 	sh, ok := FMAShapes[i.Op]
 	if !ok {
@@ -355,7 +357,7 @@ func (t *translator) vexFMA(i *x.Inst) bool {
 	if !ok || !ok2 {
 		return false
 	}
-	check := !hostAFP || sh.Alternate != 0
+	check := !hostAFP || sh.Alternate != 0 || sh.NegAdd && !sh.Scalar
 	t.frame()
 	s3, s3hi, ok := t.vexOperand(a[2], wide, vY1, vY3, i.MemBytes, false)
 	if !ok {

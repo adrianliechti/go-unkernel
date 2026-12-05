@@ -104,6 +104,17 @@ func TestCensus(t *testing.T) {
 				case 15, 16, 17:
 					r.u32()
 				}
+			case op == 0xfe:
+				// Atomic accesses, which a kernel for several CPUs has:
+				// a fence, or an access with its alignment and offset.
+				sub := int(r.u32())
+				op = 0xfe00 | sub
+				if sub == 3 {
+					r.byte()
+				} else {
+					r.u32()
+					r.u32()
+				}
 			case op >= 0xfd:
 				t.Fatalf("function %d: prefix %#x", i, op)
 			}

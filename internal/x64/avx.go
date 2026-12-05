@@ -395,7 +395,7 @@ func (c *CPU) avx() bool {
 		}
 		return c.vwrite(a, v)
 	case x.VPEXTRB, x.VPEXTRW, x.VPEXTRD, x.VPEXTRQ, x.VEXTRACTPS:
-		n := map[x.Op]int{x.VPEXTRB: 1, x.VPEXTRW: 2, x.VPEXTRD: 4, x.VPEXTRQ: 8, x.VEXTRACTPS: 4}[i.Op]
+		n := elementBytes(i.Op)
 		v, ok := c.vread(b)
 		if !ok {
 			return false
@@ -408,7 +408,7 @@ func (c *CPU) avx() bool {
 		}
 		return c.write(a, c.width(a), lane(v[k*n:], n))
 	case x.VPINSRB, x.VPINSRW, x.VPINSRD, x.VPINSRQ:
-		n := map[x.Op]int{x.VPINSRB: 1, x.VPINSRW: 2, x.VPINSRD: 4, x.VPINSRQ: 8}[i.Op]
+		n := elementBytes(i.Op)
 		v, ok := c.vread(b)
 		e, ok2 := c.vread(d)
 		if !ok || !ok2 {
@@ -478,8 +478,16 @@ func (c *CPU) avx() bool {
 		return c.vexWiden()
 	case x.VPCMPESTRI, x.VPCMPESTRM, x.VPCMPISTRI, x.VPCMPISTRM:
 		legacy := *i
-		legacy.Op = map[x.Op]x.Op{x.VPCMPESTRI: x.PCMPESTRI, x.VPCMPESTRM: x.PCMPESTRM,
-			x.VPCMPISTRI: x.PCMPISTRI, x.VPCMPISTRM: x.PCMPISTRM}[i.Op]
+		switch i.Op {
+		case x.VPCMPESTRI:
+			legacy.Op = x.PCMPESTRI
+		case x.VPCMPESTRM:
+			legacy.Op = x.PCMPESTRM
+		case x.VPCMPISTRI:
+			legacy.Op = x.PCMPISTRI
+		default:
+			legacy.Op = x.PCMPISTRM
+		}
 		c.inst = &legacy
 		ok := c.pcmpstr()
 		c.inst = i
@@ -591,4 +599,20 @@ func (c *CPU) vexWiden() bool {
 		setLane(out[j*to:], to, v)
 	}
 	return c.vwrite(i.Args[0], out)
+}
+
+// elementBytes is the size of the element that an instruction extracts,
+// inserts or broadcasts.
+func elementBytes(op x.Op) int {
+	switch op {
+	case x.VPEXTRB, x.VPINSRB, x.VPBROADCASTB:
+		return 1
+	case x.VPEXTRW, x.VPINSRW, x.VPBROADCASTW:
+		return 2
+	case x.VPEXTRD, x.VPINSRD, x.VEXTRACTPS, x.VBROADCASTSS, x.VPBROADCASTD:
+		return 4
+	case x.VPEXTRQ, x.VPINSRQ, x.VBROADCASTSD, x.VPBROADCASTQ:
+		return 8
+	}
+	return 16 // VBROADCASTF128 and VBROADCASTI128
 }

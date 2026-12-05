@@ -9,3 +9,8 @@ func fpBaseline(t *testing.T) {
 	hostFlagM, hostFlagM2, hostAFP = false, false, false
 	t.Cleanup(func() { hostFlagM, hostFlagM2, hostAFP = m, m2, afp })
 }
+
+// Without the alternate handling, the host sees no denormal operand, and a
+// NaN result that the interpreter computes again keeps the exceptions that
+// translated code raised first.
+func init() { fpFlagsDiffer = func() bool { return !hostAFP } }

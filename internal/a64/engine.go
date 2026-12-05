@@ -262,7 +262,7 @@ type Stats struct {
 	Loosened, Changed    uint64 // pages that may have changed, and that had
 	Once                 uint64 // blocks that ran after a look at a page which others stored into
 	Unlinks              uint64
-	Steps                map[uint32]uint64 // by instruction class
+	Steps                map[uint32]uint64 // by instruction class, if not nil
 	Why                  [4]uint64         // returns to the reference: not translated, budget, misaligned, page not filled
 	Flushes, FullFlushes uint64
 	CodeFlushes          uint64 // flushes of pages that code may have run from
@@ -301,10 +301,10 @@ type Engine struct {
 	resets uint64
 	isa    uint64 // the guest's features, as Interpreter.SetISA left them
 
-	jcUsed  []uint32      // entries of jc that may hold something
-	tlbUsed []uint32      // and of tlb
+	jcUsed  usedList      // entries of jc that may hold something
+	tlbUsed usedList      // and of tlb
 	xtab    [xSize]xEntry // executable pages of the current mappings
-	xUsed   []uint32      // entries of xtab that may hold something
+	xUsed   usedList      // entries of xtab that may hold something
 	ran     [1 << 10]uint64
 	ranUsed []uint16 // words of ran that are not zero
 	// What the engine keeps of the address spaces that ran before, and
@@ -353,7 +353,6 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	}
 	e := &Engine{pageTables: pageTables{RAM: ram}, ramBase: uintptr(unsafe.Pointer(&ram[0])), st: new(state), code: code, codeBase: uintptr(unsafe.Pointer(&code[0]))}
 	e.shared = shareAll
-	e.Stats.Steps = map[uint32]uint64{}
 	e.PGD, e.st.pre[slotExcl] = noPage, noPage
 	e.isa = SupportedISA
 	// The tables are large, so that a guest with much memory in use and
@@ -394,19 +393,50 @@ func ranBit(vpn uint64) (word, bit uint64) {
 	return h >> 6, 1 << (h & 63)
 }
 
+// A usedList has the places of a table that may have an entry, so that
+// emptying the table writes only those. A place that is emptied by itself
+// stays on the list, and is put on it again when it is filled again: when
+// the list has grown to twice what it had after it was last tidied, the
+// places that are empty or on it twice leave it.
+type usedList struct {
+	at   []uint32
+	tidy int
+}
+
+func (u *usedList) add(i uint32, empty func(uint32) bool) {
+	u.at = append(u.at, i)
+	if len(u.at) > u.tidy {
+		slices.Sort(u.at)
+		u.at = slices.DeleteFunc(slices.Compact(u.at), empty)
+		u.tidy = max(2*len(u.at), 64)
+	}
+}
+
+// reset empties the list, whose table is empty.
+func (u *usedList) reset() { u.at, u.tidy = u.at[:0], 0 }
+
+// Whether a place of the table of pages, of the executable pages or of
+// the jump cache is empty, for usedList.
+func (e *Engine) tlbEmpty(i uint32) bool {
+	t := &e.st.tlb[i]
+	return noTag(t.rtag, uint64(i)) && noTag(t.wtag, uint64(i))
+}
+func (e *Engine) xEmpty(i uint32) bool  { return e.xtab[i].vpn == noPage }
+func (e *Engine) jcEmpty(i uint32) bool { j := &e.st.jc[i]; return j.host == 0 && j.host2 == 0 }
+
 // forgetCode empties what says where code is: the jump cache and the
 // executable pages. Most of the time few entries are in use, and only those
 // are written.
 func (e *Engine) forgetCode() {
 	e.jcGen++
-	for _, i := range e.jcUsed {
+	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = emptySet(uint64(i))
 	}
-	e.jcUsed = e.jcUsed[:0]
-	for _, i := range e.xUsed {
+	e.jcUsed.reset()
+	for _, i := range e.xUsed.at {
 		e.xtab[i].vpn = noPage
 	}
-	e.xUsed = e.xUsed[:0]
+	e.xUsed.reset()
 	for _, w := range e.ranUsed {
 		e.ran[w] = 0
 	}
@@ -419,10 +449,10 @@ func (e *Engine) forgetCode() {
 // a small address space nothing.
 func (e *Engine) forget() {
 	e.forgetCode()
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		e.st.tlb[i] = tlbEntry{rtag: noPage, wtag: noPage}
 	}
-	e.tlbUsed = e.tlbUsed[:0]
+	e.tlbUsed.reset()
 	if e.closed != nil {
 		e.closed()
 	}
@@ -455,36 +485,44 @@ func (e *Engine) Flush(start, end uint64) {
 		return
 	}
 	in := func(vpn uint64) bool { return vpn-first <= last-first }
-	if last-first < 16 {
-		code := false
+	// The table of pages: by the places of the range's pages, or by its
+	// entries in use if those are fewer.
+	if last-first < 16 || last-first < uint64(len(e.tlbUsed.at)) {
 		for vpn := first; vpn <= last; vpn++ {
 			if t := &e.st.tlb[vpn&(tlbSize-1)]; t.rtag == vpn || t.wtag == vpn {
 				*t = tlbEntry{rtag: noPage, wtag: noPage}
 			}
-			word, bit := ranBit(vpn)
-			code = code || e.ran[word]&bit != 0
 		}
-		if code {
-			e.Stats.CodeFlushes++
-			for vpn := first; vpn <= last; vpn++ {
-				e.unmap(vpn)
-			}
-		}
-		return
 	} else {
-		for _, i := range e.tlbUsed {
+		for _, i := range e.tlbUsed.at {
 			if t := &e.st.tlb[i]; in(t.rtag) || in(t.wtag) {
 				*t = tlbEntry{rtag: noPage, wtag: noPage}
 			}
 		}
 	}
+	// What says where code is, if code ran from one of the pages: most
+	// ranges that are flushed are data.
+	code := false
+	for vpn := first; vpn <= last && !code; vpn++ {
+		word, bit := ranBit(vpn)
+		code = e.ran[word]&bit != 0
+	}
+	if !code {
+		return
+	}
 	e.Stats.CodeFlushes++
-	for _, i := range e.xUsed {
+	if last-first < 16 {
+		for vpn := first; vpn <= last; vpn++ {
+			e.unmap(vpn)
+		}
+		return
+	}
+	for _, i := range e.xUsed.at {
 		if x := &e.xtab[i]; in(x.vpn) {
 			x.vpn = noPage
 		}
 	}
-	for _, i := range e.jcUsed {
+	for _, i := range e.jcUsed.at {
 		j, none := &e.st.jc[i], noPC(uint64(i))
 		if j.host2 != 0 && in(j.pc2>>12) {
 			j.pc2, j.host2 = none, 0
@@ -496,15 +534,16 @@ func (e *Engine) Flush(start, end uint64) {
 }
 
 // FlushSpace is Flush of the address space whose page tables are at pgd,
-// which need not be the one that runs: if the engine kept what it knew of
-// that one, it is the one that runs afterwards.
+// which need not be the one that runs: what the engine kept of another one
+// it forgets. The kernel flushes the address space that it is about to run,
+// as when it switches to one that changed.
 func (e *Engine) FlushSpace(pgd, start, end uint64) {
 	if end != 0 && pgd != e.PGD {
-		if e.keeps(pgd) < 0 {
-			e.Stats.Flushes++
-			return
+		e.Stats.Flushes++
+		if i := e.keeps(pgd); i >= 0 {
+			e.kept[i].pgd = noPage
 		}
-		e.use(pgd)
+		return
 	}
 	e.Flush(start, end)
 }
@@ -513,10 +552,11 @@ func (e *Engine) FlushSpace(pgd, start, end uint64) {
 func (e *Engine) xput(vpn, ppn uint64) {
 	i := vpn & (xSize - 1)
 	x := &e.xtab[i]
-	if x.vpn == noPage {
-		e.xUsed = append(e.xUsed, uint32(i))
-	}
+	listed := x.vpn != noPage
 	x.vpn, x.ppn = vpn, ppn
+	if !listed {
+		e.xUsed.add(uint32(i), e.xEmpty)
+	}
 	word, bit := ranBit(vpn)
 	if e.ran[word] == 0 {
 		e.ranUsed = append(e.ranUsed, uint16(word))
@@ -549,7 +589,7 @@ func (e *Engine) keep(pg *page) bool {
 // shut takes away the entries that let translated code store into the page
 // which the host has at an address.
 func (e *Engine) shut(at uint64) {
-	for _, i := range e.tlbUsed {
+	for _, i := range e.tlbUsed.at {
 		if t := &e.st.tlb[i]; t.wtag != noPage && t.wadd != 0 && t.wtag<<12+t.wadd == at {
 			t.wtag = noPage
 		}
@@ -964,10 +1004,8 @@ func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
 
 func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	vpn := va >> 12
-	t := &e.st.tlb[vpn&(tlbSize-1)]
-	if noTag(t.rtag, vpn) && noTag(t.wtag, vpn) {
-		e.tlbUsed = append(e.tlbUsed, uint32(vpn&(tlbSize-1)))
-	}
+	i := uint32(vpn & (tlbSize - 1))
+	t := &e.st.tlb[i]
 	need := uint64(pteV | pteR | pteU | pteA)
 	if !m.Store {
 		ppn, how := e.WalkHow(va, need)
@@ -976,7 +1014,11 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 			if !noTag(t.rtag, vpn) && t.rtag != vpn {
 				e.Stats.PageEvictions++
 			}
+			listed := !e.tlbEmpty(i)
 			t.rtag, t.radd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
+			if !listed {
+				e.tlbUsed.add(i, e.tlbEmpty)
+			}
 		case how == walkFault && !dcClean(inst):
 			// Whether cleaning a cache faults is the reference's to
 			// say; a load from no page does.
@@ -1012,7 +1054,11 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 	if !noTag(t.wtag, vpn) && t.wtag != vpn {
 		e.Stats.PageEvictions++
 	}
+	listed := !e.tlbEmpty(i)
 	t.wtag, t.wadd = vpn, uint64(e.ramBase)+e.PhysBase+ppn<<12-vpn<<12
+	if !listed {
+		e.tlbUsed.add(i, e.tlbEmpty)
+	}
 	return true
 }
 
@@ -1024,13 +1070,15 @@ func (e *Engine) fillPage(m memOp, va uint64, inst uint32) bool {
 func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	st := e.st
 	regs := e.RAM[regsAt:][:RegV+32*16]
-	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
-		e.Stats.Why[0]++
-		return e.U64(uint64(cpu) + CPUBudget), -1
-	}
+	// The address space first: what the reference does in it may reach
+	// the engine's tables (Flush, Stored).
 	e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
 	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
 		e.use(pgd)
+	}
+	if !hostRunsFPCR(binary.LittleEndian.Uint32(regs[RegFPCR:])) {
+		e.Stats.Why[0]++
+		return e.U64(uint64(cpu) + CPUBudget), -1
 	}
 	budget := e.U64(uint64(cpu) + CPUBudget)
 	st.pre[slotBudget] = budget
@@ -1180,8 +1228,10 @@ func (e *Engine) jump(pc uint64, entry uintptr) {
 	case j.pc2 == pc:
 		j.pc2, j.host2 = j.pc, j.host
 	case j.host == 0 && j.host2 == 0:
-		e.jcUsed = append(e.jcUsed, uint32(i))
 		j.pc2, j.host2 = j.pc, j.host
+		j.pc, j.host = pc, uint64(entry)
+		e.jcUsed.add(uint32(i), e.jcEmpty)
+		return
 	default:
 		if j.host2 != 0 {
 			e.Stats.JumpEvictions++
@@ -1210,7 +1260,7 @@ func (e *Engine) link(id uint64) {
 
 // noteStep counts the instructions that leave translated code.
 func (e *Engine) noteStep(pc uint64) {
-	if pc&3 != 0 {
+	if e.Stats.Steps == nil || pc&3 != 0 {
 		return
 	}
 	// Not exec: nothing here compares the page's blocks with its contents.
@@ -1223,7 +1273,6 @@ func (e *Engine) noteStep(pc uint64) {
 	if e.Stats.StepWords != nil && len(e.Stats.StepWords) < 1<<16 {
 		e.Stats.StepWords[inst&^0x3ff]++
 	}
-
 }
 
 // stepClass names the kind of an instruction left to the reference.

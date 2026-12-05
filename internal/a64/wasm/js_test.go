@@ -975,6 +975,44 @@ func TestWasmSelfModifying(t *testing.T) {
 	}
 }
 
+// TestWasmColdPatch has cold code, which the interpreter runs, store into a
+// block that is translated in its own page and then call it: the block runs
+// as it is after the store.
+func TestWasmColdPatch(t *testing.T) {
+	defer func(h uint32) { wtHot = h }(wtHot)
+	wtHot = 3
+	m := newWMachine(mmu.R | mmu.W | mmu.X | mmu.D)
+	m.code(wtCode, []uint32{
+		0xd2800000, // mov x0, #0
+		0xd2800003, // mov x3, #0
+		// loop:
+		0x9400000a, // bl f
+		0x91000463, // add x3, x3, #1
+		0xf100147f, // cmp x3, #5
+		0x54000040, // b.eq out
+		0x17fffffc, // b loop
+		// out:
+		0x100000a1, // adr x1, f
+		0x180000c2, // ldr w2, insn
+		0xb9000022, // str w2, [x1]
+		0x94000002, // bl f
+		0xd4000001, // svc #0
+		// f:
+		0x91000400, // add x0, x0, #1
+		0xd65f03c0, // ret
+		// insn:
+		0x91002800, // add x0, x0, #10
+	})
+	m.setReg(31, wtStack+0x800)
+	le.PutUint64(m.RAM[wtRegs+a64.RegPC:], wtCode)
+	g := newJSGuest(t, m.RAM)
+	g.JIT.Spec = 0
+	g.Run(wtBudget, a64.RegPC, a64.EvBudget)
+	if x0 := le.Uint64(g.Memory()[wtRegs:]); x0 != 15 {
+		t.Errorf("x0 = %d, want 15", x0)
+	}
+}
+
 // TestWasmTiers runs the random programs with code translated only when
 // hot, as in a browser.
 func TestWasmTiers(t *testing.T) {

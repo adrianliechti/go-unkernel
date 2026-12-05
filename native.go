@@ -654,6 +654,9 @@ func newTier(ram []byte) (*native, error) {
 			return nil, err
 		}
 		n.fast.Timed = n.timed
+		if n.timed {
+			n.fast.Stats.Steps = map[uint32]uint64{}
+		}
 		if os.Getenv("ROOMETTE_NATIVE_STATS") == "2" {
 			n.fast.Stats.StepWords = map[uint32]uint64{}
 		}

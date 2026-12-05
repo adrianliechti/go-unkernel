@@ -109,7 +109,14 @@ func (t *translator) atomic(inst uint32) bool {
 			scratch := [...]uint32{rT0, rT2}[i]
 			if g := uint8(inst >> pos & 31); g != 31 {
 				h := uint32(gmap[g])
-				if gmap[g]&isMem != 0 {
+				switch {
+				case gmap[g]&isMem == 0:
+				case i == 1 && g == uint8(inst>>16&31):
+					// Rt is Rs: one register, as on the guest, or
+					// the copy that is stored last would undo what
+					// the instruction wrote into the other.
+					h = rT0
+				default:
 					slots[i] = memSlot(gmap[g])
 					t.loadSlot(scratch, slots[i])
 					h = scratch

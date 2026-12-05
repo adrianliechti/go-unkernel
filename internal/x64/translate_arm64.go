@@ -68,6 +68,9 @@ type translator struct {
 	// The address that ea computed last is the stack pointer's, with or
 	// without a displacement.
 	sp bool
+	// The instruction being translated is one step among the guest's CPUs
+	// (lockable).
+	locked bool
 	// The guest's control of floating point is known to be in place: an
 	// instruction found it so, and nothing since can have left for Go,
 	// which puts the host's back.
@@ -447,6 +450,9 @@ type place struct {
 	n    int
 	high bool
 	mem  bool
+	// The host's atomic instruction has stored what the guest's does
+	// (openLocked): put has nothing to store.
+	locked bool
 }
 
 // open makes operand a of n bytes ready to be read, and written if write.
@@ -483,6 +489,7 @@ func (t *translator) open(a x.Arg, n int, write bool, tmp uint32) (p place, v ui
 // put writes the low bytes of src to p.
 func (t *translator) put(p place, src uint32) {
 	switch {
+	case p.locked:
 	case p.mem:
 		t.storex(p.n, src, t.page, hOff)
 	case p.n == 8:
@@ -505,6 +512,87 @@ func (t *translator) value(a x.Arg, n int, tmp uint32) (uint32, bool) {
 	}
 	_, v, ok := t.open(a, n, false, tmp)
 	return v, ok
+}
+
+// lockable says whether translated code does i, an instruction that is one
+// step among the guest's CPUs, with one of the host's atomic instructions:
+// LDADD, LDCLR, LDEOR, LDSET, SWP or CAS, ordered both ways as a barrier,
+// as the guest's are. Their operand has to be aligned to its size, or the
+// interpreter does it after all.
+func lockable(i *x.Inst) bool {
+	switch i.Op {
+	case x.ADD, x.SUB, x.AND, x.OR, x.XOR, x.INC, x.DEC, x.NOT, x.XCHG, x.XADD, x.CMPXCHG:
+		return hostLSE
+	case x.BTS, x.BTR, x.BTC:
+		_, constant := i.Args[1].(x.Imm)
+		return hostLSE && constant
+	}
+	return false
+}
+
+// lockedAddress puts the host's address of memory operand m of n bytes in
+// hOff, for one of the host's atomic instructions.
+func (t *translator) lockedAddress(m x.Mem, n int) bool {
+	va, ok := t.ea(m)
+	if !ok {
+		return false
+	}
+	if n > 1 {
+		t.logic(opANDi, opAND, true, hC, va, uint64(n-1), hB)
+		t.late = append(t.late, late{kind: lateStep, at: t.cbnz(true, hC), k: t.n, off: t.ti.off, carry: t.carry})
+	}
+	t.lookup(va, n, true, false)
+	t.rrr(opADD, true, hOff, t.page, hOff)
+	return true
+}
+
+// lseSize is the size field of the host's atomic instructions for n bytes.
+func lseSize(n int) uint32 { return uint32(bits.TrailingZeros(uint(n))) << 30 }
+
+// openLocked is open for the memory operand of i, an ALU instruction that is
+// one step among the guest's CPUs (lockable): the host's atomic instruction
+// stores what i stores, and leaves what the operand had in hT0, from which
+// alu computes the flags.
+func (t *translator) openLocked(i *x.Inst, n int) (place, uint32, bool) {
+	m, ok := i.Args[0].(x.Mem)
+	if !ok {
+		return place{}, 0, false
+	}
+	// What the host's instruction adds (LDADD), clears (LDCLR), flips
+	// (LDEOR) or sets (LDSET).
+	s, opc := uint32(hT1), uint32(0)
+	switch i.Op {
+	case x.INC:
+		t.movImm(hT1, 1)
+	case x.DEC:
+		t.movImm(hT1, ^uint64(0))
+	case x.NOT:
+		t.movImm(hT1, ^uint64(0))
+		opc = 2
+	default:
+		v, ok := t.value(i.Args[1], n, hT1)
+		if !ok {
+			return place{}, 0, false
+		}
+		s = v
+		switch i.Op {
+		case x.SUB:
+			t.rrr(opSUB, true, hT1, zr, v)
+			s = hT1
+		case x.AND:
+			t.rrr(opORN, true, hT1, zr, v)
+			s, opc = hT1, 1
+		case x.XOR:
+			opc = 2
+		case x.OR:
+			opc = 3
+		}
+	}
+	if !t.lockedAddress(m, n) {
+		return place{}, 0, false
+	}
+	t.emit(0x38e00000 | lseSize(n) | s<<16 | opc<<12 | hOff<<5 | hT0) // LDADDAL and its kin
+	return place{n: n, mem: true, locked: true}, hT0, true
 }
 
 // result is the register that an instruction computes into: the guest's
@@ -604,9 +692,20 @@ func (t *translator) alu(i *x.Inst, n int) bool {
 	case x.SBB:
 		t.inverted()
 	}
-	p, a, ok := t.open(dst, n, writes, hT0)
+	var p place
+	var a uint32
+	var ok bool
+	if t.locked {
+		p, a, ok = t.openLocked(i, n)
+	} else {
+		p, a, ok = t.open(dst, n, writes, hT0)
+	}
 	if !ok {
 		return false
+	}
+	if p.locked && (op == x.NOT || t.need == 0) {
+		// Stored, and nothing reads the flags that it sets.
+		return true
 	}
 	b, imm := uint32(noReg), int64(0)
 	if v, isImm := src.(x.Imm); isImm {
@@ -1563,6 +1662,26 @@ func (t *translator) bit(i *x.Inst, n int) bool {
 	if mem && !constant {
 		return false
 	}
+	if t.locked {
+		// LDSET, LDCLR or LDEOR of the bit, which leaves what the
+		// operand had for the carry.
+		k := uint32(uint64(imm) & (w - 1))
+		opc := uint32(3) // BTS
+		switch i.Op {
+		case x.BTR:
+			opc = 1
+		case x.BTC:
+			opc = 2
+		}
+		t.movImm(hT1, 1<<k)
+		if !t.lockedAddress(i.Args[0].(x.Mem), n) {
+			return false
+		}
+		t.emit(0x38e00000 | lseSize(n) | hT1<<16 | opc<<12 | hOff<<5 | hT0) // LDSETAL and its kin
+		t.flagBit(flagC, hT0, k)
+		t.carry = true
+		return true
+	}
 	p, a, ok := t.open(i.Args[0], n, i.Op != x.BT, hT0)
 	if !ok {
 		return false
@@ -1691,6 +1810,9 @@ func (t *translator) exchange(i *x.Inst, n int) bool {
 		return false
 	}
 	sp := place{reg: sg, n: n, high: shigh}
+	if t.locked {
+		return t.exchangeLocked(i, dst, n, sg, shigh, sp)
+	}
 	switch i.Op {
 	case x.XCHG:
 		p, a, ok := t.open(dst, n, true, hT0)
@@ -1742,6 +1864,53 @@ func (t *translator) exchange(i *x.Inst, n int) bool {
 		t.bind(differ)
 		t.put(place{reg: 0, n: n}, a)
 		t.bind(same)
+	}
+	return true
+}
+
+// exchangeLocked is exchange for an instruction that is one step among the
+// guest's CPUs (lockable): with SWP, LDADD and CAS of the host. sg is the
+// source register, sp its place.
+func (t *translator) exchangeLocked(i *x.Inst, dst x.Arg, n int, sg uint32, shigh bool, sp place) bool {
+	m, ok := dst.(x.Mem)
+	if !ok {
+		return false
+	}
+	b := sg
+	if shigh {
+		t.ubfx(false, hT1, sg, 8, 8)
+		b = hT1
+	}
+	switch i.Op {
+	case x.XCHG:
+		if !t.lockedAddress(m, n) {
+			return false
+		}
+		t.emit(0x38e08000 | lseSize(n) | b<<16 | hOff<<5 | hT0) // SWPAL
+		t.put(sp, hT0)
+	case x.XADD:
+		if !t.lockedAddress(m, n) {
+			return false
+		}
+		t.emit(0x38e00000 | lseSize(n) | b<<16 | hOff<<5 | hT0) // LDADDAL
+		t.compute(n, false, hT2, hT0, b)
+		t.mov(true, hPF, hT2)
+		t.put(sp, hT0)
+	case x.CMPXCHG:
+		// CASAL compares the accumulator's copy with the operand, which
+		// takes the source if they are equal, and leaves what the
+		// operand had in the copy: the accumulator's if not.
+		t.mov(true, hT0, 0)
+		if !t.lockedAddress(m, n) {
+			return false
+		}
+		t.emit(0x08e0fc00 | lseSize(n) | hT0<<16 | hOff<<5 | b) // CASAL
+		t.compute(n, true, hPF, 0, hT0)
+		same := t.bcond(cEQ)
+		t.put(place{reg: 0, n: n}, hT0)
+		t.bind(same)
+	default:
+		return false
 	}
 	return true
 }
@@ -2029,7 +2198,9 @@ func (t *translator) jump(target int64) {
 		t.probe()
 		return
 	}
-	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && !t.pg.loose {
+	// A block that ends in the page after is looked at before it
+	// runs (find), which a branch straight to it would pass by.
+	if b := t.pg.block(uint16(target)); b != nil && b.direct != 0 && b.tail == nil && !t.pg.loose {
 		at := t.pos()
 		t.jumpAbs(b.direct)
 		t.late = append(t.late, late{kind: lateChain, at: at, target: target, linked: true})
@@ -2053,7 +2224,7 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		// The instruction before may have started again from Go.
 		t.fpOn = false
 	}
-	t.looked, t.again, t.sp = false, false, false
+	t.looked, t.again, t.sp, t.locked = false, false, false, false
 	t.need, t.parity = ti.need, ti.need&(fP|fA) != 0
 	t.grouped, t.page = noReg, hB
 	i := &ti.inst
@@ -2078,9 +2249,12 @@ func (t *translator) one(ti *tinst) (ok, end bool) {
 		}
 	}
 	if t.e.c.shared && Atomic(i) {
-		// Among several CPUs it is the interpreter's, which has the
-		// host's atomic accesses for it.
-		return false, false
+		if !lockable(i) {
+			// Among several CPUs it is the interpreter's, which has
+			// the host's atomic accesses for it.
+			return false, false
+		}
+		t.locked = true
 	}
 	dst, src := i.Args[0], i.Args[1]
 	n := widthOf(i, dst)

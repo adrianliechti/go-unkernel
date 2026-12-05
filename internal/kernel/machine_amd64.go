@@ -27,7 +27,6 @@ const (
 	tmpReg       = reg(r11)
 	tmpReg2      = reg(r10)
 	tmpF         = reg(32 + 15)
-	tmpF2        = reg(32 + 14)
 	iresultReg   = reg(rax)
 	fresultReg   = reg(32)
 	rMem         = r14

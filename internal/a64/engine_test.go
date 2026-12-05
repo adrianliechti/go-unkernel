@@ -34,6 +34,7 @@ func newMachine(t testing.TB) *machine {
 		t.Fatal(err)
 	}
 	t.Cleanup(e.Close)
+	e.Stats.Steps = map[uint32]uint64{}
 	m.e = e
 	binary.LittleEndian.PutUint64(m.ram[testCPU+cpuPGD:], testPGD)
 	m.mapPage(codeVA, pteR|pteX)

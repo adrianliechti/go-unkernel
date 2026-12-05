@@ -36,7 +36,7 @@ const (
 
 type jsHost struct {
 	rt, table, imports js.Value
-	mem                js.Value // a Uint8Array of the runtime's memory
+	excl               js.Value // a Uint8Array of the runtime's exclusive monitor, in its memory
 	// loader compiles the module in its stage and puts the module's
 	// functions in the table, in JavaScript: a value of syscall/js has a
 	// finalizer, and a module made with them takes a dozen.
@@ -89,7 +89,7 @@ func NewJS(memory js.Value, ram []byte, touch func(off, n uint64, write bool), i
 		"rt":  map[string]any{"fill": rt.Get("fill")},
 	})
 	isa.SetFeatures(HostFeatures())
-	h := &jsHost{rt: rt, table: table, imports: imports, mem: js.Global().Get("Uint8Array").New(mem.Get("buffer"))}
+	h := &jsHost{rt: rt, table: table, imports: imports, excl: js.Global().Get("Uint8Array").New(mem.Get("buffer"), wjExcl, 8)}
 	h.loader = js.Global().Get("Function").New("imports", "table", loaderJS).Invoke(imports, table)
 	h.load = h.loader.Get("load")
 	return &JS{JIT: New(ram, touch, isa, h), Run: rt.Get("run"), Clear: rt.Get("clear"), FlushRuntime: rt.Get("flush"),
@@ -163,12 +163,12 @@ func (h *jsHost) Call(name string, args ...uint32) {
 
 func (h *jsHost) Monitor() uint64 {
 	var b [8]byte
-	js.CopyBytesToGo(b[:], h.mem.Call("subarray", wjExcl, wjExcl+8))
+	js.CopyBytesToGo(b[:], h.excl)
 	return le.Uint64(b[:])
 }
 
 func (h *jsHost) SetMonitor(v uint64) {
 	var b [8]byte
 	le.PutUint64(b[:], v)
-	js.CopyBytesToJS(h.mem.Call("subarray", wjExcl, wjExcl+8), b[:])
+	js.CopyBytesToJS(h.excl, b[:])
 }

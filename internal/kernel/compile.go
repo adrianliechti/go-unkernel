@@ -193,7 +193,7 @@ func (mode memMode) reserve() uint64 {
 	if mode.wide {
 		return 1<<mode.maskBits + 1<<32 + 1<<16
 	}
-	return 8 << 30
+	return 8<<30 + 1<<16
 }
 
 // Reserve is how much address space a memory of size bytes needs from its
@@ -1236,6 +1236,11 @@ func (c *compiler) instruction(op byte) {
 			c.fail("indirect call through another table, or of an unknown type")
 			return
 		}
+		if c.typeIDs[ti] >= 1<<12 {
+			// An ARM64 host compares it with an immediate of 12 bits.
+			c.fail("indirect call of type %d: more signatures than an indirect call tells apart", ti)
+			return
+		}
 		ft := &c.m.Types[ti]
 		x, ox := c.popReg()
 		// The slot of the index keeps the address while the arguments move.
@@ -1297,6 +1302,12 @@ func (c *compiler) instruction(op byte) {
 			}
 			c.into(r, v, len(c.st))
 			c.storeSlot(r, h.off, h.t)
+		}
+		if op == 0x22 && h.r == noReg {
+			// The value stays where it was, and is not loaded again from
+			// the frame.
+			c.push(v)
+			return
 		}
 		if v.k == vReg {
 			c.release(v.r)
@@ -1594,6 +1605,15 @@ func (c *compiler) condition(cc cond) {
 		case 0x04:
 			c.pc++
 			c.open(c.blockType(), cc^1)
+			return
+		case 0x1b: // select on the outcome: no 0 or 1 in between
+			c.pc++
+			y, oy := c.popReg()
+			t := c.top().t
+			x, ox := c.popReg()
+			d := c.dst(t, x, ox, y, oy)
+			c.selCond(d.r, cc, x, y, t)
+			c.done(d, t, x, ox, y, oy)
 			return
 		}
 	}
