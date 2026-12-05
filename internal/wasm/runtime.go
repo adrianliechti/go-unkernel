@@ -815,7 +815,7 @@ func rtRun(tBlock uint32, fTLBClear, fJCClear, fXClear, fWalk, fPCheck, regPC ui
 		f.LocalGet(regs)
 		f.Mem(I32Load, 0, 2, uint32(guard))
 		f.If(Void)
-		f.I32Const(runStep)
+		f.I32Const(runShort)
 		f.LocalSet(r)
 		f.Else()
 	}

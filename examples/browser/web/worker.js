@@ -140,6 +140,7 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
   const files = new Map(); // descriptor to position in the initramfs
   let nextFile = 4;
 
+  const yielder = new MessageChannel();
   const wasi = {
     args_sizes_get(count, size) {
       const d = data();
@@ -283,7 +284,13 @@ async function boot({ memoryMiB = 256, cmdline = "console=hvc0 rdinit=/init", ji
         if (wait !== Infinity) timer = setTimeout(done, wait);
       });
     })),
-    sched_yield: () => WASI.ok,
+    // The kernel yields every 20 ms of user code: a turn of the event
+    // loop, without the 4 ms that a timer waits at least, has this worker
+    // take its messages (input) while the guest computes.
+    sched_yield: new WebAssembly.Suspending(() => new Promise((resolve) => {
+      yielder.port1.onmessage = () => resolve(WASI.ok);
+      yielder.port2.postMessage(0);
+    })),
     proc_exit: new WebAssembly.Suspending((code) => {
       postMessage({ type: "exit", code });
       return new Promise(() => {}); // the kernel stops here

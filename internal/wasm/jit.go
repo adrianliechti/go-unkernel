@@ -243,7 +243,11 @@ func (j *JIT) Written(page []byte) {
 		pg.hashed = false
 		j.host.Call("phash", uint32(hp), 0, 0, 0)
 	}
-	j.forgetCode()
+	// Code leads to the page's translated blocks only: none, none to
+	// forget.
+	if pg.code {
+		j.forgetCode()
+	}
 }
 
 // hostPage is the number of the page of ram that page is.
@@ -322,14 +326,6 @@ func (j *JIT) Miss(cpu, regs uint32, why int) int {
 	}
 	budget := j.u64(uint64(cpu) + cpuBudget)
 	pc := j.u64(uint64(regs) + uint64(j.isa.PC()))
-	if g := j.isa.Guard(); g >= 0 && why == runMiss {
-		if j.touch != nil {
-			j.touch(uint64(regs)+uint64(g), 4, false)
-		}
-		if le.Uint32(j.ram[uint64(regs)+uint64(g):]) != 0 {
-			why = runShort
-		}
-	}
 	hp := int64(-1)
 	if why == runMiss && pc&(j.isa.Align()-1) == 0 {
 		if h, ok := j.walk(pc); ok {
@@ -375,7 +371,7 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 	j.Stats.Why[min(-why, 4)]++
 	interp := func(limit uint64, stop func(uint64) bool, first []byte) int {
 		j.Stats.Interpreted++
-		if len(first) >= 4 {
+		if j.Timed && len(first) >= 4 {
 			j.Stats.Untranslated[le.Uint32(first)]++
 		}
 		began := j.now()
@@ -408,9 +404,11 @@ func (j *JIT) miss(cpu, regs uint32, why int, pc uint64, hp int64, budget uint64
 	began := j.now()
 	pg := j.page(uint64(hp))
 	j.since(began, &j.Stats.PageMS)
-	// The page is good now: the runtime may find its blocks.
+	// The page is good now: the runtime may find its blocks. Not if the
+	// interpreter stored into it meanwhile (Written): its blocks are
+	// looked at first.
 	put := func(r int) int {
-		if r == -1 {
+		if r == -1 && !pg.stale {
 			return missPut
 		}
 		return r
@@ -556,7 +554,7 @@ func (j *JIT) translate(pg *wpage, hp, start uint64) {
 		// Start again, with what was just made.
 		old := pg.blocks
 		j.Reset()
-		pg.blocks, pg.code = map[uint16]*wblock{}, false
+		pg.blocks, pg.code, pg.hashed = map[uint16]*wblock{}, false, false
 		for off, b := range old {
 			if b.n == 0 || slices.Contains(made, b) {
 				pg.blocks[off] = b
