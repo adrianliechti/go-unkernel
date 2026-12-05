@@ -201,8 +201,6 @@ func (v *vcpu) switchTo(t *kernel.Task, a []uint64) {
 	} else if to == nil {
 		panic(fmt.Sprintf("guest kernel switched to unknown task %#x on CPU %d", next, v.id))
 	}
-	// The task that runs next may have another address space.
-	v.tier.switched()
 	// The stack that this runs on is free only once the other runs.
 	if uint32(a[3]) == 0 {
 		v.parked[prev] = t
@@ -548,7 +546,7 @@ func Run(parent context.Context, c Config) error {
 					tier.leave()
 				})
 			case "cpu_flush":
-				return adapt(ft, func(s []uint64) { tier.flush(s[1], s[2]) })
+				return adapt(ft, func(s []uint64) { tier.flush(s[0], s[1], s[2]) })
 			case "cpu_clear":
 				return adapt(ft, func(s []uint64) { tier.ref.ClearReservation() })
 			case "cpu_set_isa":

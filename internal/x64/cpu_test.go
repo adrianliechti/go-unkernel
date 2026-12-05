@@ -22,7 +22,7 @@ func (m *testMemory) UserPage(addr uint64, access uint32) []byte {
 	return m.page[n][:]
 }
 
-func testCPU(t *testing.T) (*CPU, *testMemory, *registers) {
+func testCPU(t testing.TB) (*CPU, *testMemory, *registers) {
 	t.Helper()
 	c, m, r := bareCPU()
 	// Only what the test has not closed itself: a processor that it

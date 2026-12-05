@@ -31,12 +31,6 @@ type native struct {
 	timed   bool
 	guest   time.Duration
 	began   time.Time
-	// Where the kernel keeps the CPU (struct kw_cpu), the address space
-	// that its translators and interpreters know the mappings of, and
-	// whether the kernel had another since (space).
-	at    uint64
-	space [2]uint64
-	moved bool
 
 	// For a guest with several CPUs, whose translators have to hear of
 	// each other (siblings).
@@ -711,44 +705,22 @@ func (n *native) close() {
 	}
 }
 
-// The translators of AArch64 and of x86-64 code and the interpreters each
-// know mappings of one address space, and the kernel counts on a CPU to
-// know nothing of an address space that it left: it flushes what changes
-// in one only on the CPUs that have it. What says which address space is
-// current is where its page tables start, and the next address space may
-// have its page tables where one that ended had them. So the address space
-// is looked at each time the kernel switches tasks (switched) and before
-// guest code runs (look), and all of them forget what they know when it is
-// another: also the translator of the code that did not run meanwhile, and
-// when no code of the guest ran in between at all.
+// The translators of AArch64 and of x86-64 code each know the mappings of
+// the address space that runs, and keep what they know of a few others, by
+// where their page tables are (internal/a64, Engine.use): the kernel tells
+// them, when it switches to one of those again, whether anything of it
+// changed meanwhile (kw_switch_pgd), and flushes the one that its struct
+// kw_cpu names. The interpreters know one address space at a time, and
+// forget it when they see another.
 
-// addressSpace is the one that the kernel has for the CPU: where its
-// physical memory starts and where its page tables do.
-func (n *native) addressSpace() [2]uint64 {
-	c := n.ram[n.at:][:16]
-	return [2]uint64{binary.LittleEndian.Uint64(c), binary.LittleEndian.Uint64(c[8:])}
-}
-
-// switched is for the kernel's switch from one task to another on the CPU.
-func (n *native) switched() {
-	if n.at != 0 && n.addressSpace() != n.space {
-		n.space, n.moved = n.addressSpace(), true
-	}
-}
-
-// look is for the start of a stretch of the guest's code on the CPU whose
-// state is at cpu.
-func (n *native) look(cpu uint64) {
-	n.at = cpu
-	if space := n.addressSpace(); space != n.space || n.moved {
-		n.space, n.moved = space, false
-		n.ref.Flush(0, 0)
-		n.x86.Flush(0, 0)
-	}
+// addressSpace is the one that the kernel has for the CPU whose state is at
+// cpu: where its physical memory starts and where its page tables do.
+func (n *native) addressSpace(cpu uint64) (base, pgd uint64) {
+	c := n.ram[cpu:][:16]
+	return binary.LittleEndian.Uint64(c), binary.LittleEndian.Uint64(c[8:])
 }
 
 func (n *native) runX64(cpu, regs uint64) uint64 {
-	n.look(cpu)
 	if !n.timed {
 		return n.x86.Run(cpu, regs)
 	}
@@ -799,11 +771,13 @@ func (n *native) kicked(cpu, event uint64) bool {
 		atomic.CompareAndSwapUint32((*uint32)(unsafe.Pointer(&n.ram[word])), kick, 0)
 }
 
-// flush tells both guests' translators that the kernel changed mappings.
-func (n *native) flush(start, end uint64) {
+// flush tells both guests' translators that the kernel changed mappings
+// of the address space that the CPU whose state is at cpu has.
+func (n *native) flush(cpu, start, end uint64) {
 	n.enter(0)
-	n.ref.Flush(start, end)
-	n.x86.Flush(start, end)
+	base, pgd := n.addressSpace(cpu)
+	n.ref.FlushSpace(pgd, start, end)
+	n.x86.FlushSpace(base, pgd, start, end)
 	n.leave()
 }
 
@@ -816,6 +790,7 @@ func reportX64(s *x64.Stats) {
 		s.Blocks, s.Insts, s.Bytes, s.Untranslated, s.Enters, s.Misses, s.Fills, s.Links, s.Resets-1)
 	fmt.Fprintf(os.Stderr, "native: x86-64: interpreter exits: %d at a block's start, %d budget, %d inside a block, %d for an access (%d of them for two pages with one place in the table); %d flushes (%d full), %d finds, %d pages compared, %d loosened, %d changed, %d blocks dropped, %d unlinked; %d blocks ran after a look at a page that another CPU stored into\n",
 		s.Why[0], s.Why[1], s.Why[2], s.Why[3], s.Turns, s.Flushes, s.FullFlushes, s.Finds, s.Compares, s.Loosened, s.Changed, s.Drops, s.Unlinks, s.Once)
+	fmt.Fprintf(os.Stderr, "native: x86-64: %d switches to another address space, %d of them to one whose tables were kept; %d accesses into two pages\n", s.Switches, s.Kept, s.Straddles)
 	fmt.Fprintf(os.Stderr, "native: x86-64: %.2f s in and around translated code, %.2f s of it making blocks\n", s.Code.Seconds(), s.Translating.Seconds())
 	type step struct {
 		name string
@@ -844,7 +819,6 @@ func (n *native) run(cpu, regs uint64) uint64 {
 		start := time.Now()
 		defer func() { n.guest += time.Since(start) }()
 	}
-	n.look(cpu)
 	c := n.ram[cpu:][:64]
 	budget := func() uint64 { return binary.LittleEndian.Uint64(c[24:]) }
 	irq := binary.LittleEndian.Uint64(c[16:])

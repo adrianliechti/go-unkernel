@@ -110,6 +110,46 @@ exec /bin/busybox poweroff -f
 	}
 }
 
+// Programs whose mappings change while their threads run on other CPUs,
+// four at once on the guest's CPUs (testdata/spaces.c): no CPU goes on with
+// what it knew of an address space that changed, also not one that left
+// the address space for another and took it up again (kw_switch_pgd).
+func TestGuestAddressSpaces(t *testing.T) {
+	if testing.Short() {
+		t.Skip("guest boot")
+	}
+	args := "4 20000 200" // threads, moves of a page, forks
+	if raceEnabled {
+		args = "4 2000 20"
+	}
+	files := map[string][]byte{"init": []byte(`#!/bin/busybox sh
+for p in arm64 amd64 arm64 amd64; do (/spaces-$p ` + args + ` || echo "FAILED $p: $?") & done
+wait
+echo SPACES-DONE
+exec /bin/busybox poweroff -f
+`)}
+	for _, name := range []string{"arm64", "amd64"} {
+		elf, err := os.ReadFile("testdata/spaces-" + name + ".elf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["spaces-"+name] = elf
+	}
+	// One CPU runs the address space that a page moves in, and finds
+	// nothing that it kept of it changed; more than four take long on a
+	// host with four, and catch less.
+	for _, cpus := range []int{2, 4} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		var console bytes.Buffer
+		err := Run(ctx, Config{Kernel: Bundle, CPUs: cpus, Console: &console, InitFiles: files})
+		cancel()
+		out := strings.ReplaceAll(console.String(), "\r", "")
+		if err != nil || strings.Count(out, "spaces ok\n") != 4 || strings.Contains(out, "FAIL") || !strings.Contains(out, "SPACES-DONE") {
+			t.Fatalf("%d CPUs: %v\n%s", cpus, err, out)
+		}
+	}
+}
+
 // Cancel while every CPU of the guest is busy: with programs that never
 // call the kernel, with ones that do nothing else, and with ones that
 // sleep.

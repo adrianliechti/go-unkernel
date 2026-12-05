@@ -190,6 +190,16 @@ func (s *Interpreter) Flush(start, end uint64) {
 	}
 }
 
+// FlushSpace is Flush of the address space whose page tables are at pgd,
+// which need not be the one that runs: the translator may keep what it
+// knows of several.
+func (s *Interpreter) FlushSpace(pgd, start, end uint64) {
+	s.mem.Flush()
+	if s.fast != nil {
+		s.fast.FlushSpace(pgd, start, end)
+	}
+}
+
 // SetISA enables the implemented features of mask and disables the others,
 // and returns those it enabled.
 func (s *Interpreter) SetISA(mask uint64) uint64 {

@@ -32,3 +32,5 @@ wasm-kwvsock-an-AF_VSOCK-transport-to-the-JavaScript.patch
 wasm-kwshm-host-access-to-the-pages-of-shmem-files.patch
 wasm-emit-module-info-as-a-custom-section.patch
 wasm-export-only-what-the-host-reads.patch
+wasm-no-flush-for-a-PTE-that-only-gains-access.patch
+wasm-let-the-host-keep-the-translations-of-recent-ad.patch

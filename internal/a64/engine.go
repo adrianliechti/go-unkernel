@@ -153,6 +153,7 @@ type page struct {
 
 	loose    bool
 	writable []uint64 // a loose page: the guest pages with an entry to store through
+	led      uint64   // the jump cache's generation that find last put the blocks in
 	links    []uint64 // the exits whose branches go straight to a block of the page
 }
 
@@ -265,6 +266,7 @@ type Stats struct {
 	Why                  [4]uint64         // returns to the reference: not translated, budget, misaligned, page not filled
 	Flushes, FullFlushes uint64
 	CodeFlushes          uint64 // flushes of pages that code may have run from
+	Switches, Kept       uint64 // switches to another address space, and of them those to one whose entries were kept
 	Finds, Sums          uint64
 	// Entries of the jump cache and of the page table that made room for
 	// another while they were still good.
@@ -305,6 +307,12 @@ type Engine struct {
 	xUsed   []uint32      // entries of xtab that may hold something
 	ran     [1 << 10]uint64
 	ranUsed []uint16 // words of ran that are not zero
+	// What the engine keeps of the address spaces that ran before, and
+	// how often code that their tables may lead to changed (unseen).
+	kept    [keptSpaces]keptSpace
+	changes uint64
+	jcGen   uint64   // one more each time the jump cache is emptied
+	memos   [64]memo // of accesses that left translated code
 
 	// fault is the page fault that fill found the access of an exit to
 	// be, if faulted is set: the kernel gets it as the reference would
@@ -358,6 +366,9 @@ func New(ram []byte, codeSize int) (*Engine, error) {
 	for i := range e.xtab {
 		e.xtab[i].vpn = noPage
 	}
+	for i := range e.kept {
+		e.kept[i].pgd = noPage
+	}
 	e.emitStubs()
 	e.reset()
 	return e, nil
@@ -372,7 +383,7 @@ func (e *Engine) reset() {
 	e.exits.n = 0
 	e.resets++
 	e.Stats.Resets++
-	e.forget()
+	e.forgetAll()
 }
 
 // ran is a set of guest pages, by a hash of their number: a page that code
@@ -387,6 +398,7 @@ func ranBit(vpn uint64) (word, bit uint64) {
 // executable pages. Most of the time few entries are in use, and only those
 // are written.
 func (e *Engine) forgetCode() {
+	e.jcGen++
 	for _, i := range e.jcUsed {
 		e.st.jc[i] = emptySet(uint64(i))
 	}
@@ -401,9 +413,10 @@ func (e *Engine) forgetCode() {
 	e.ranUsed = e.ranUsed[:0]
 }
 
-// forget empties every table of the current mappings. Only the entries in
-// use are written, so that a large table costs a small address space
-// nothing.
+// forget empties every table of the mappings of the address space that
+// runs: what the engine keeps of others stays, which has no entry to store
+// through. Only the entries in use are written, so that a large table costs
+// a small address space nothing.
 func (e *Engine) forget() {
 	e.forgetCode()
 	for _, i := range e.tlbUsed {
@@ -415,21 +428,28 @@ func (e *Engine) forget() {
 	}
 }
 
-// SetPGD switches to another address space.
+// SetPGD switches to the address space whose page tables are at pgd, and
+// forgets everything it knew of every address space.
 func (e *Engine) SetPGD(pgd uint64) {
 	e.Stats.FullFlushes++
+	e.forgetAll()
 	e.PGD = pgd
-	e.forget()
 }
 
-// Flush drops what is known of the mappings in [start, end), or of all if
-// end is 0. Code that ran from a flushed page is looked at again before it
-// runs from there again, which is also all that the reference promises: a
-// flush of a page is how the kernel says that it changed the code in it.
+// Flush drops what is known of the mappings in [start, end) of the address
+// space that runs, or of every address space if end is 0. Code that ran
+// from a flushed page is looked at again before it runs from there again,
+// which is also all that the reference promises: a flush of a page is how
+// the kernel says that it changed the code in it.
 func (e *Engine) Flush(start, end uint64) {
 	e.Stats.Flushes++
 	first, last := start>>12, (end-1)>>12
-	if end == 0 || end <= start || last-first >= 1<<12 {
+	if end == 0 {
+		e.Stats.FullFlushes++
+		e.forgetAll()
+		return
+	}
+	if end <= start || last-first >= 1<<12 {
 		e.Stats.FullFlushes++
 		e.forget()
 		return
@@ -473,6 +493,20 @@ func (e *Engine) Flush(start, end uint64) {
 			j.pc, j.host, j.pc2, j.host2 = j.pc2, j.host2, none, 0
 		}
 	}
+}
+
+// FlushSpace is Flush of the address space whose page tables are at pgd,
+// which need not be the one that runs: if the engine kept what it knew of
+// that one, it is the one that runs afterwards.
+func (e *Engine) FlushSpace(pgd, start, end uint64) {
+	if end != 0 && pgd != e.PGD {
+		if e.keeps(pgd) < 0 {
+			e.Stats.Flushes++
+			return
+		}
+		e.use(pgd)
+	}
+	e.Flush(start, end)
 }
 
 // xput records that guest page vpn is physical page ppn and may be run.
@@ -626,8 +660,10 @@ func (e *Engine) snapshot(now []byte) []byte {
 func (e *Engine) Shut(page []byte) { e.shut(uint64(uintptr(unsafe.Pointer(&page[0])))) }
 
 // unseen takes the page out of what says where code is, at every guest
-// page that it was found at.
+// page that it was found at. What the engine keeps of other address spaces
+// may have it too, and is not taken up again (changes).
 func (e *Engine) unseen(pg *page) {
+	e.changes++
 	if pg.many {
 		e.forgetCode()
 	} else {
@@ -790,16 +826,12 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 		// goes when the page's contents may change.
 		e.xput(vpn, ppn)
 		pg.note(vpn)
-		// Code gets to the page's other blocks next: they are good
-		// too, and it need not come here for each. They take no place
-		// that another block has.
-		for _, b := range pg.blocks {
-			at := pc&^0xfff | uint64(b.key)&0xfff
-			if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host2 == 0 {
-				e.jump(at, b.entry)
-			}
-		}
+		e.lead(pg, pc)
 		b = pg.block(pc & 0xfff)
+	} else if pg.led != e.jcGen {
+		// The jump cache was emptied since, and the executable pages
+		// were not (a switch to an address space that the engine kept).
+		e.lead(pg, pc)
 	}
 	if b == nil {
 		b = e.make(pc, pg)
@@ -813,6 +845,19 @@ func (e *Engine) find(pc uint64) (b *block, once bool) {
 	}
 	pg.note(vpn)
 	return b, false
+}
+
+// lead puts the blocks of page pg in the jump cache, for the guest page of
+// pc: code gets to them next, and they are good too, so that it need not
+// come to find for each. They take no place that another block has.
+func (e *Engine) lead(pg *page, pc uint64) {
+	pg.led = e.jcGen
+	for _, b := range pg.blocks {
+		at := pc&^0xfff | uint64(b.key)&0xfff
+		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host2 == 0 {
+			e.jump(at, b.entry)
+		}
+	}
 }
 
 // findLoose is find for a page that something stores into unheard: the
@@ -878,11 +923,30 @@ func (e *Engine) address(regs []byte, m memOp, pc uint64) uint64 {
 	return base + index<<m.Shift
 }
 
+// A memo is the access of an instruction that left translated code for an
+// access: most of those leave again, as each that reaches into two pages
+// does.
+type memo struct {
+	inst uint32
+	ok   bool
+	m    memOp
+}
+
+// access is the package's access of inst, from the engine's memos.
+func (e *Engine) access(inst uint32) memOp {
+	mm := &e.memos[(inst^inst>>10^inst>>21)%uint32(len(e.memos))]
+	if !mm.ok || mm.inst != inst {
+		m, _ := access(inst)
+		*mm = memo{inst: inst, ok: true, m: m}
+	}
+	return mm.m
+}
+
 // fill makes the table hold the page that the access of d missed and
 // returns where translated code goes on, or 0 if the access is the
 // reference's to make.
 func (e *Engine) fill(regs []byte, d *exitDesc) uintptr {
-	m, _ := access(d.inst)
+	m := e.access(d.inst)
 	va := e.address(regs, m, e.pcOf(d))
 	if va>>12 == (va+uint64(m.Total)-1)>>12 {
 		if e.fillPage(m, va, d.inst) {
@@ -966,7 +1030,7 @@ func (e *Engine) Run(cpu, regsAt uint64, fresh bool) (steps uint64, event int) {
 	}
 	e.PhysBase = e.U64(uint64(cpu) + cpuPhysBase)
 	if pgd := e.U64(uint64(cpu) + cpuPGD); pgd != e.PGD {
-		e.SetPGD(pgd)
+		e.use(pgd)
 	}
 	budget := e.U64(uint64(cpu) + CPUBudget)
 	st.pre[slotBudget] = budget

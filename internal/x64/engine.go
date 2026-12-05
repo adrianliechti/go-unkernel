@@ -107,6 +107,7 @@ type page struct {
 	loose    bool
 	writable []uint64 // a loose page: the guest pages with an entry to store through
 	links    []uint64 // the exits whose branches go straight to a block of the page
+	led      uint64   // the jump cache's generation that find last put the blocks in
 
 	tails int     // its blocks that end in the page after
 	heads []*page // the pages with a block that ends in this one
@@ -254,6 +255,11 @@ type engine struct {
 	// after: a flush of that page is one of theirs too.
 	tailed     [1 << 10]uint64
 	tailedUsed []uint16
+	// What the engine keeps of the address spaces that ran before, and
+	// how often code that their tables may lead to changed (unseen).
+	kept    [keptSpaces]keptSpace
+	changes uint64
+	jcGen   uint64 // one more each time the jump cache is emptied
 
 	base, pgd uint64 // the address space that the tables describe
 	// The access that the table was last filled in for: which instruction
@@ -302,6 +308,9 @@ func (e *engine) ready() bool {
 	for i := range e.xtab {
 		e.xtab[i].vpn = noPage
 	}
+	for i := range e.kept {
+		e.kept[i].pgd = noPage
+	}
 	e.base, e.pgd = noPage, noPage
 	e.emitStubs()
 	e.reset()
@@ -315,14 +324,18 @@ func (e *engine) close() {
 }
 
 // space says which address space the task that runs next has: the tables
-// describe one at a time.
+// describe one at a time, and the engine keeps the entries of a few others
+// (use).
 func (e *engine) space(base, pgd uint64) {
 	if !e.ready() {
 		return
 	}
-	if e.base != base || e.pgd != pgd {
+	switch {
+	case e.base != base:
 		e.base, e.pgd = base, pgd
-		e.forget()
+		e.forgetAll()
+	case e.pgd != pgd:
+		e.use(pgd)
 	}
 }
 
@@ -349,7 +362,7 @@ func (e *engine) reset() {
 	e.exits.n = 0
 	e.resets++
 	e.stats.Resets++
-	e.forget()
+	e.forgetAll()
 }
 
 func ranBit(vpn uint64) (word, bit uint64) {
@@ -360,6 +373,7 @@ func ranBit(vpn uint64) (word, bit uint64) {
 // forgetCode empties what says where code is: the jump cache and the
 // executable pages. Only the entries in use are written.
 func (e *engine) forgetCode() {
+	e.jcGen++
 	for _, i := range e.jcUsed.at {
 		e.st.jc[i] = jcEntry{neg: emptyNeg(uint64(i))}
 	}
@@ -378,7 +392,9 @@ func (e *engine) forgetCode() {
 	e.tailedUsed = e.tailedUsed[:0]
 }
 
-// forget empties every table of the current mappings.
+// forget empties every table of the mappings of the address space that
+// runs: what the engine keeps of others stays, which has no entry to store
+// through.
 func (e *engine) forget() {
 	e.forgetCode()
 	e.unstack()
@@ -397,9 +413,9 @@ func (e *engine) dropTLB(i uint64) {
 	e.st.tlb[i] = tlbEntry{rtag: tag, wtag: tag}
 }
 
-// flush drops what is known of the mappings in [start, end), or of all if
-// end is 0. Code that ran from a flushed page is looked at again before it
-// runs from there again.
+// flush drops what is known of the mappings in [start, end) of the address
+// space that runs, or of every address space if end is 0. Code that ran
+// from a flushed page is looked at again before it runs from there again.
 func (e *engine) flush(start, end uint64) {
 	if e.st == nil {
 		return
@@ -407,7 +423,12 @@ func (e *engine) flush(start, end uint64) {
 	e.stats.Flushes++
 	e.unstack()
 	first, last := start>>12, (end-1)>>12
-	if end == 0 || end <= start || last-first >= 1<<12 {
+	if end == 0 {
+		e.stats.FullFlushes++
+		e.forgetAll()
+		return
+	}
+	if end <= start || last-first >= 1<<12 {
 		e.stats.FullFlushes++
 		e.forget()
 		return
@@ -450,6 +471,24 @@ func (e *engine) flush(start, end uint64) {
 			*j = jcEntry{neg: emptyNeg(uint64(i))}
 		}
 	}
+}
+
+// flushSpace is flush of the address space whose page tables are at pgd,
+// in the physical memory at base, which need not be the one that runs: if
+// the engine kept what it knew of that one, it is the one that runs
+// afterwards.
+func (e *engine) flushSpace(base, pgd, start, end uint64) {
+	if e.st == nil {
+		return
+	}
+	if end != 0 && (base != e.base || pgd != e.pgd) {
+		if base != e.base || e.keeps(pgd) < 0 {
+			e.stats.Flushes++
+			return
+		}
+		e.use(pgd)
+	}
+	e.flush(start, end)
 }
 
 func (e *engine) xput(vpn uint64, mem []byte) {
@@ -506,6 +545,7 @@ func (e *engine) shut(mem []byte) {
 // unseen takes the page out of what says where code is, at every guest page
 // that it was found at.
 func (e *engine) unseen(pg *page) {
+	e.changes++ // what the engine keeps of other address spaces may have it too
 	if pg.many {
 		e.forgetCode()
 	} else {
@@ -831,15 +871,12 @@ func (e *engine) find(pc uint64) (b *block, once bool) {
 		// goes when the page's contents may change.
 		e.xput(vpn, mem)
 		pg.note(vpn)
-		// Code gets to the page's other blocks next: they are good too,
-		// and take no place that another block has.
-		for _, b := range pg.blocks {
-			at := pc&^0xfff | uint64(b.off)
-			if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 {
-				e.jump(at, b.entry)
-			}
-		}
+		e.lead(pg, pc)
 		b = pg.block(uint16(pc & 0xfff))
+	} else if pg.led != e.jcGen {
+		// The jump cache was emptied since, and the executable pages
+		// were not (a switch to an address space that the engine kept).
+		e.lead(pg, pc)
 	}
 	if b == nil {
 		b = e.make(pc, pg)
@@ -884,6 +921,19 @@ func (e *engine) tailKept(next uint64) bool {
 // findLoose is find for a page that something stores into unheard, or
 // whose blocks end in such a page: the block that starts at pc, if it is
 // what the guest has there now.
+// lead puts the blocks of page pg in the jump cache, for the guest page of
+// pc: code gets to them next, and they are good too. They take no place
+// that another block has.
+func (e *engine) lead(pg *page, pc uint64) {
+	pg.led = e.jcGen
+	for _, b := range pg.blocks {
+		at := pc&^0xfff | uint64(b.off)
+		if j := &e.st.jc[jcIndex(at)]; b.entry != 0 && j.host == 0 {
+			e.jump(at, b.entry)
+		}
+	}
+}
+
 func (e *engine) findLoose(pc uint64, pg *page) *block {
 	off := uint16(pc & 0xfff)
 	for range 2 {
@@ -1107,7 +1157,11 @@ func (e *engine) fill(d *exitDesc) uintptr {
 		e.turn.resume, e.turn.index, e.turn.n = d.resume, i, 0
 	}
 	e.turn.vpn = vpn
-	if va>>47 != 0 || vpn&(tlbSize-1) != i || vpn != (va+uint64(d.size)-1)>>12 || d.align && va&(uint64(d.size)-1) != 0 {
+	if vpn != (va+uint64(d.size)-1)>>12 {
+		e.stats.Straddles++
+		return 0
+	}
+	if va>>47 != 0 || vpn&(tlbSize-1) != i || d.align && va&(uint64(d.size)-1) != 0 {
 		return 0
 	}
 	// A store is the translated code's to make, later: the engine tells

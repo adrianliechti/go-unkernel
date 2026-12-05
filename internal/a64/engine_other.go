@@ -34,3 +34,5 @@ func (e *Engine) Share()                  {}
 func (e *Engine) Flush(start, end uint64) {}
 func (e *Engine) loosen(*page)            {}
 func (e *Engine) icache(va uint64)        {}
+
+func (e *Engine) FlushSpace(pgd, start, end uint64) {}
